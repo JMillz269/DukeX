@@ -16,6 +16,7 @@
 #include "hw/hw.h"
 #include "hw/xbox/nv2a/nv2a_int.h"
 #include "hw/xbox/nv2a/pgraph/prim_rewrite.h"
+#include "hw/xbox/nv2a/pgraph/texture.h"
 #include "hw/xbox/nv2a/pgraph/glsl/shaders.h"
 #include "backend.h"
 #include "translate.h"
@@ -60,6 +61,29 @@ typedef struct MtlProgram {
     MtlGuestShader *vsh, *psh; /* Owned by the shader tables */
 } MtlProgram;
 
+typedef struct MtlCachedTexture MtlCachedTexture;
+
+/* What a texture stage currently reads */
+typedef struct MtlTextureSlot {
+    bool valid;
+    uint64_t flip;
+    unsigned int surface_generation;
+    hwaddr addr;
+    size_t length;
+    uint8_t kind; /* MtlSamplerKind, NONE if nothing usable */
+    TextureShape shape;
+
+    MtlCachedTexture *entry; /* From video memory, or: */
+    MtlSurface *surface;     /* a render target */
+    uint8_t swizzle[4];
+    MtlTexture *view;
+    bool view_of_copy;
+    /* Used when the target being drawn to is also sampled */
+    MtlImage *copy;
+    unsigned int copy_width, copy_height;
+    MtlImageFormat copy_format;
+} MtlTextureSlot;
+
 /* Counts since the last statistics line. */
 typedef struct MtlStats {
     int64_t start_us;
@@ -69,6 +93,12 @@ typedef struct MtlStats {
     int64_t flip_wait_us;
     unsigned int draws, clears, skipped_clears, blits;
     unsigned int uploads, downloads;
+    unsigned int evict_downloads, cpu_downloads, read_downloads;
+    unsigned int swizzled_targets;
+    unsigned int texture_uploads, surface_textures, surface_copies;
+    unsigned int depth_textures, unsupported_textures, missing_textures;
+    uint64_t texture_upload_bytes;
+    int64_t texture_us;
     int64_t upload_us, download_us;
     unsigned int shader_states, vertex_shaders, fragment_shaders;
     unsigned int failed_shaders;
@@ -95,6 +125,12 @@ struct PGRAPHMtlState {
     QemuEvent dirty_surfaces_download_complete;
 
     QTAILQ_HEAD(, MtlDepthSurface) depth_surfaces;
+    unsigned int surface_generation; /* Changes when surfaces come or go */
+
+    GHashTable *textures;
+    GHashTable *samplers;
+    size_t texture_bytes;
+    MtlTextureSlot texture_slots[NV2A_MAX_TEXTURES];
 
     /* For showing a framebuffer that no surface covers */
     MtlImage *vram_image;
@@ -146,6 +182,13 @@ void pgraph_mtl_write_uniforms(PGRAPHState *pg, const MtlProgram *program,
 void pgraph_mtl_log_shader_failure(PGRAPHMtlState *r, const char *what,
                                    const char *error, const char *glsl,
                                    const char *msl);
+
+/* texture.c */
+void pgraph_mtl_init_textures(PGRAPHState *pg);
+void pgraph_mtl_finalize_textures(PGRAPHState *pg);
+void pgraph_mtl_expire_textures(NV2AState *d);
+void pgraph_mtl_bind_textures(NV2AState *d, const MtlProgram *program,
+                              const MtlSurface *target, MtlDraw *draw);
 
 /* draw.c */
 void pgraph_mtl_init_draw(PGRAPHState *pg);

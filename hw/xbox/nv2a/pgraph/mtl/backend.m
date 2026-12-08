@@ -62,6 +62,14 @@ struct MtlDepthState {
     id<MTLDepthStencilState> state;
 };
 
+struct MtlTexture {
+    id<MTLTexture> texture;
+};
+
+struct MtlSampler {
+    id<MTLSamplerState> state;
+};
+
 struct MtlImage {
     id<MTLTexture> texture;
     MtlImageFormat format;
@@ -81,7 +89,10 @@ struct MtlBackend {
     id<MTLRenderPipelineState> depth_fill_pipeline;
     id<MTLDepthStencilState> depth_fill_states[4];
 
-    /* Stand-ins until textures are implemented, by MtlSamplerKind */
+    bool supports_bc;
+    bool supports_border_color;
+
+    /* Stand-ins for textures that cannot be provided, by MtlSamplerKind */
     id<MTLTexture> dummy_textures[MTL_SAMPLER_CUBE + 1];
     id<MTLSamplerState> dummy_sampler;
 
@@ -393,11 +404,20 @@ MtlBackend *mtl_backend_create(void *metal_layer, void *vram, size_t vram_size,
             return NULL;
         }
 
+        if (@available(iOS 16.4, macOS 11.0, *)) {
+            backend->supports_bc = backend->device.supportsBCTextureCompression;
+        }
+        backend->supports_border_color =
+            [backend->device supportsFamily:MTLGPUFamilyApple7];
+
         layer.device = backend->device;
         layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
 
-        fprintf(stderr, "xemu_ios: metal: device %s, %zu MiB video memory\n",
-                backend->device.name.UTF8String, vram_size >> 20);
+        fprintf(stderr,
+                "xemu_ios: metal: device %s, %zu MiB video memory, "
+                "bc_textures=%d border_color=%d\n",
+                backend->device.name.UTF8String, vram_size >> 20,
+                backend->supports_bc, backend->supports_border_color);
         return backend;
     }
 }
@@ -978,9 +998,13 @@ void mtl_draw(MtlBackend *backend, const MtlDraw *draw)
         for (unsigned int i = 0; i < MTL_NUM_TEXTURE_SLOTS; i++) {
             unsigned int kind = draw->samplers[i];
             if (kind != MTL_SAMPLER_NONE && kind <= MTL_SAMPLER_CUBE) {
-                [pass setFragmentTexture:backend->dummy_textures[kind]
+                bool real = draw->textures[i] && draw->texture_samplers[i];
+                [pass setFragmentTexture:real ? draw->textures[i]->texture :
+                                                backend->dummy_textures[kind]
                                  atIndex:MTL_FIRST_TEXTURE_INDEX + i];
-                [pass setFragmentSamplerState:backend->dummy_sampler
+                [pass setFragmentSamplerState:
+                          real ? draw->texture_samplers[i]->state :
+                                 backend->dummy_sampler
                                       atIndex:MTL_FIRST_TEXTURE_INDEX + i];
             }
         }
@@ -1001,6 +1025,232 @@ void mtl_draw(MtlBackend *backend, const MtlDraw *draw)
                      vertexCount:draw->vertex_count];
         }
     }
+}
+
+bool mtl_backend_supports_bc(MtlBackend *backend)
+{
+    return backend->supports_bc;
+}
+
+static MTLPixelFormat texture_format(MtlTexFormat format)
+{
+    switch (format) {
+    case MTL_TEX_RGBA8:
+        return MTLPixelFormatRGBA8Unorm;
+    case MTL_TEX_RGBA8_SNORM:
+        return MTLPixelFormatRGBA8Snorm;
+    case MTL_TEX_B5G6R5:
+        return MTLPixelFormatB5G6R5Unorm;
+    case MTL_TEX_BGR5A1:
+        return MTLPixelFormatBGR5A1Unorm;
+    case MTL_TEX_R8:
+        return MTLPixelFormatR8Unorm;
+    case MTL_TEX_RG8:
+        return MTLPixelFormatRG8Unorm;
+    case MTL_TEX_R16:
+        return MTLPixelFormatR16Unorm;
+    case MTL_TEX_R32_UINT:
+        return MTLPixelFormatR32Uint;
+    case MTL_TEX_BC1:
+    case MTL_TEX_BC2:
+    case MTL_TEX_BC3:
+        /* Only reached when mtl_backend_supports_bc */
+        if (@available(iOS 16.4, macOS 10.11, *)) {
+            return format == MTL_TEX_BC1 ? MTLPixelFormatBC1_RGBA :
+                   format == MTL_TEX_BC2 ? MTLPixelFormatBC2_RGBA :
+                                           MTLPixelFormatBC3_RGBA;
+        }
+        return MTLPixelFormatInvalid;
+    default:
+        return MTLPixelFormatBGRA8Unorm;
+    }
+}
+
+static MTLTextureSwizzle channel(uint8_t swizzle, MTLTextureSwizzle identity)
+{
+    switch (swizzle) {
+    case MTL_SWIZZLE_ZERO:
+        return MTLTextureSwizzleZero;
+    case MTL_SWIZZLE_ONE:
+        return MTLTextureSwizzleOne;
+    case MTL_SWIZZLE_R:
+        return MTLTextureSwizzleRed;
+    case MTL_SWIZZLE_G:
+        return MTLTextureSwizzleGreen;
+    case MTL_SWIZZLE_B:
+        return MTLTextureSwizzleBlue;
+    case MTL_SWIZZLE_A:
+        return MTLTextureSwizzleAlpha;
+    default:
+        return identity;
+    }
+}
+
+static MTLTextureSwizzleChannels swizzle_channels(const uint8_t swizzle[4])
+{
+    return MTLTextureSwizzleChannelsMake(
+        channel(swizzle[0], MTLTextureSwizzleRed),
+        channel(swizzle[1], MTLTextureSwizzleGreen),
+        channel(swizzle[2], MTLTextureSwizzleBlue),
+        channel(swizzle[3], MTLTextureSwizzleAlpha));
+}
+
+static MtlTexture *wrap_texture(id<MTLTexture> texture)
+{
+    if (!texture) {
+        return NULL;
+    }
+    MtlTexture *wrapper = calloc(1, sizeof(*wrapper));
+    wrapper->texture = texture;
+    return wrapper;
+}
+
+MtlTexture *mtl_texture_create(MtlBackend *backend, const MtlTextureDesc *info)
+{
+    @autoreleasepool {
+        MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
+        desc.textureType = info->type == MTL_TEXTURE_CUBE ? MTLTextureTypeCube :
+                           info->type == MTL_TEXTURE_3D   ? MTLTextureType3D :
+                                                            MTLTextureType2D;
+        desc.pixelFormat = texture_format(info->format);
+        desc.width = info->width;
+        desc.height = info->height;
+        desc.depth = info->type == MTL_TEXTURE_3D ? info->depth : 1;
+        desc.mipmapLevelCount = info->levels;
+        desc.storageMode = MTLStorageModeShared;
+        desc.usage = MTLTextureUsageShaderRead;
+        desc.swizzle = swizzle_channels(info->swizzle);
+
+        id<MTLTexture> texture =
+            [backend->device newTextureWithDescriptor:desc];
+        [desc release];
+        return wrap_texture(texture);
+    }
+}
+
+void mtl_texture_write(MtlTexture *texture, unsigned int level,
+                       unsigned int face, const void *data, unsigned int width,
+                       unsigned int height, unsigned int depth,
+                       size_t bytes_per_row, size_t bytes_per_image)
+{
+    bool volume = texture->texture.textureType == MTLTextureType3D;
+
+    [texture->texture
+        replaceRegion:MTLRegionMake3D(0, 0, 0, width, height,
+                                      volume ? depth : 1)
+          mipmapLevel:level
+                slice:face
+            withBytes:data
+          bytesPerRow:bytes_per_row
+        bytesPerImage:volume ? bytes_per_image : 0];
+}
+
+MtlTexture *mtl_texture_from_image(MtlBackend *backend, MtlImage *image,
+                                   const uint8_t swizzle[4])
+{
+    @autoreleasepool {
+        id<MTLTexture> view = [image->texture
+            newTextureViewWithPixelFormat:image->texture.pixelFormat
+                              textureType:MTLTextureType2D
+                                   levels:NSMakeRange(0, 1)
+                                   slices:NSMakeRange(0, 1)
+                                  swizzle:swizzle_channels(swizzle)];
+        return wrap_texture(view);
+    }
+}
+
+void mtl_texture_destroy(MtlTexture *texture)
+{
+    if (!texture) {
+        return;
+    }
+
+    /* Command buffers keep their own references to the texture. */
+    [texture->texture release];
+    free(texture);
+}
+
+void mtl_image_copy(MtlBackend *backend, MtlImage *dst, MtlImage *src)
+{
+    @autoreleasepool {
+        end_pass(backend);
+        id<MTLBlitCommandEncoder> blit =
+            [open_commands(backend) blitCommandEncoder];
+        [blit copyFromTexture:src->texture
+                  sourceSlice:0
+                  sourceLevel:0
+                 sourceOrigin:MTLOriginMake(0, 0, 0)
+                   sourceSize:MTLSizeMake(src->width, src->height, 1)
+                    toTexture:dst->texture
+             destinationSlice:0
+             destinationLevel:0
+            destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [blit endEncoding];
+    }
+}
+
+static MTLSamplerAddressMode address_mode(MtlBackend *backend,
+                                          unsigned int mode)
+{
+    switch (mode) {
+    case 1:
+        return MTLSamplerAddressModeRepeat;
+    case 2:
+        return MTLSamplerAddressModeMirrorRepeat;
+    case 4:
+        return backend->supports_border_color ?
+                   MTLSamplerAddressModeClampToBorderColor :
+                   MTLSamplerAddressModeClampToEdge;
+    default:
+        return MTLSamplerAddressModeClampToEdge;
+    }
+}
+
+MtlSampler *mtl_sampler_create(MtlBackend *backend, const MtlSamplerDesc *info)
+{
+    @autoreleasepool {
+        MTLSamplerDescriptor *desc = [[MTLSamplerDescriptor alloc] init];
+        desc.minFilter = info->min_linear ? MTLSamplerMinMagFilterLinear :
+                                            MTLSamplerMinMagFilterNearest;
+        desc.magFilter = info->mag_linear ? MTLSamplerMinMagFilterLinear :
+                                            MTLSamplerMinMagFilterNearest;
+        desc.mipFilter = info->mip == 2 ? MTLSamplerMipFilterLinear :
+                         info->mip == 1 ? MTLSamplerMipFilterNearest :
+                                          MTLSamplerMipFilterNotMipmapped;
+        desc.sAddressMode = address_mode(backend, info->address_u);
+        desc.tAddressMode = address_mode(backend, info->address_v);
+        desc.rAddressMode = address_mode(backend, info->address_w);
+        desc.lodMinClamp = info->lod_min;
+        desc.lodMaxClamp = info->lod_max;
+        desc.maxAnisotropy = info->anisotropy ? info->anisotropy : 1;
+        if (backend->supports_border_color) {
+            desc.borderColor =
+                info->border == 2 ? MTLSamplerBorderColorOpaqueWhite :
+                info->border == 1 ? MTLSamplerBorderColorOpaqueBlack :
+                                    MTLSamplerBorderColorTransparentBlack;
+        }
+
+        id<MTLSamplerState> state =
+            [backend->device newSamplerStateWithDescriptor:desc];
+        [desc release];
+        if (!state) {
+            return NULL;
+        }
+
+        MtlSampler *sampler = calloc(1, sizeof(*sampler));
+        sampler->state = state;
+        return sampler;
+    }
+}
+
+void mtl_sampler_destroy(MtlSampler *sampler)
+{
+    if (!sampler) {
+        return;
+    }
+
+    [sampler->state release];
+    free(sampler);
 }
 
 static float env_float(const char *name, float fallback, float min, float max)

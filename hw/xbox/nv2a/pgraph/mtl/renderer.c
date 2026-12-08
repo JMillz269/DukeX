@@ -1,8 +1,8 @@
 /*
  * Geforce NV2A PGRAPH Metal Renderer
  *
- * Phase 3b of the native Metal backend: surfaces, clears, image blits, showing
- * the guest framebuffer and untextured draws with depth and stencil testing. A
+ * Phase 4a of the native Metal backend: surfaces, clears, image blits, showing
+ * the guest framebuffer and textured draws with depth and stencil testing. A
  * small pulsing square marks that this renderer is active.
  *
  * This library is free software; you can redistribute it and/or
@@ -67,6 +67,22 @@ static void pgraph_mtl_log_stats(PGRAPHMtlState *r)
             s->failed_pipelines, s->pipeline_us / 1000.0,
             g_hash_table_size(r->programs), g_hash_table_size(r->pipelines),
             r->total_failed_shaders, r->total_failed_pipelines);
+
+    fprintf(stderr,
+            "xemu_ios: metal: textures: uploads=%u/%.1fMiB/%.0fms cached=%u/"
+            "%.0fMiB from_surface=%u copies=%u depth_unsupported=%u "
+            "unsupported=%u stand_in=%u\n",
+            s->texture_uploads,
+            s->texture_upload_bytes / (1024.0 * 1024.0),
+            s->texture_us / 1000.0, g_hash_table_size(r->textures),
+            r->texture_bytes / (1024.0 * 1024.0), s->surface_textures,
+            s->surface_copies, s->depth_textures, s->unsupported_textures,
+            s->missing_textures);
+    fprintf(stderr,
+            "xemu_ios: metal: surface_io: downloads_evict=%u downloads_cpu=%u "
+            "downloads_read=%u swizzled_target_draws=%u\n",
+            s->evict_downloads, s->cpu_downloads, s->read_downloads,
+            s->swizzled_targets);
 
     memset(s, 0, sizeof(*s));
     s->start_us = now;
@@ -286,6 +302,7 @@ static void pgraph_mtl_flip_stall(NV2AState *d)
     r->stats.flip_wait_us += g_get_monotonic_time() - start;
 
     pgraph_mtl_expire_surfaces(d);
+    pgraph_mtl_expire_textures(d);
 
     r->guest_flips++;
     r->stats.flips++;
@@ -364,6 +381,7 @@ static void pgraph_mtl_init(NV2AState *d, Error **errp)
     pg->surface_scale_factor = 1;
     pgraph_mtl_init_surfaces(pg);
     pgraph_mtl_init_shaders(pg);
+    pgraph_mtl_init_textures(pg);
     pgraph_mtl_init_draw(pg);
 }
 
@@ -376,6 +394,7 @@ static void pgraph_mtl_finalize(NV2AState *d)
         return;
     }
 
+    pgraph_mtl_finalize_textures(pg);
     pgraph_mtl_finalize_surfaces(pg);
     pgraph_mtl_finalize_draw(pg);
     pgraph_mtl_finalize_shaders(pg);

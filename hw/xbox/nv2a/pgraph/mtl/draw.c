@@ -3,7 +3,7 @@
  *
  * Follows the Vulkan renderer's handling of the four ways a guest can feed
  * vertices. All vertex data is copied when the draw is made, so the guest may
- * reuse its memory right away. Textures are not implemented yet.
+ * reuse its memory right away.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -730,6 +730,7 @@ static DrawResult draw_current(NV2AState *d)
     if (color) {
         pgraph_mtl_surface_upload_if_pending(d, color);
     }
+    pgraph_mtl_bind_textures(d, program, color, &out);
 
     CopyPlan plan;
     plan_copies(&draw, &plan);

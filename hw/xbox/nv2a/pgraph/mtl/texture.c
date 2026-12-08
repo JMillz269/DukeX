@@ -1,0 +1,908 @@
+/*
+ * Geforce NV2A PGRAPH Metal Renderer: textures
+ *
+ * Decoding follows the Vulkan renderer. Textures are cached by their layout in
+ * video memory and re-read when that memory changes. A texture that matches a
+ * color render target samples the target's image directly. Depth buffers
+ * cannot be sampled yet.
+ *
+ * This library is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2 of the License, or (at your option) any later version.
+ */
+
+#include "renderer.h"
+#include "qemu/fast-hash.h"
+#include "hw/xbox/nv2a/pgraph/swizzle.h"
+#include "hw/xbox/nv2a/pgraph/s3tc.h"
+
+#define MAX_TEXTURE_FRAME_AGE 60
+#define MAX_TEXTURE_BYTES (192 * 1024 * 1024)
+#define MAX_TEXTURE_SIZE 8192
+#define MAX_LEVELS 16
+
+typedef enum Conversion {
+    CONVERT_NONE,
+    CONVERT_SHARED, /* pgraph_convert_texture_data */
+    CONVERT_R6G5B5,
+    CONVERT_A4R4G4B4,
+    CONVERT_DXT,
+} Conversion;
+
+typedef struct Format {
+    bool supported;
+    MtlTexFormat format;
+    Conversion conversion;
+    uint8_t swizzle[4]; /* MtlSwizzle */
+} Format;
+
+#define S_ID MTL_SWIZZLE_IDENTITY
+#define S_0 MTL_SWIZZLE_ZERO
+#define S_1 MTL_SWIZZLE_ONE
+#define S_R MTL_SWIZZLE_R
+#define S_G MTL_SWIZZLE_G
+#define S_B MTL_SWIZZLE_B
+#define S_A MTL_SWIZZLE_A
+
+#define F(nv, fmt, conv, r, g, b, a)                                          \
+    [NV097_SET_TEXTURE_FORMAT_COLOR_##nv] = { true, MTL_TEX_##fmt,            \
+                                              CONVERT_##conv,                 \
+                                              { S_##r, S_##g, S_##b, S_##a } }
+
+/* The same channel mappings as kelvin_color_format_vk_map */
+static const Format formats[66] = {
+    F(SZ_Y8, R8, NONE, R, R, R, 1),
+    F(SZ_AY8, R8, NONE, R, R, R, R),
+    F(SZ_A1R5G5B5, BGR5A1, NONE, ID, ID, ID, ID),
+    F(SZ_X1R5G5B5, BGR5A1, NONE, ID, ID, ID, 1),
+    F(SZ_A4R4G4B4, BGRA8, A4R4G4B4, ID, ID, ID, ID),
+    F(SZ_R5G6B5, B5G6R5, NONE, ID, ID, ID, ID),
+    F(SZ_A8R8G8B8, BGRA8, NONE, ID, ID, ID, ID),
+    F(SZ_X8R8G8B8, BGRA8, NONE, ID, ID, ID, 1),
+    F(SZ_I8_A8R8G8B8, BGRA8, SHARED, ID, ID, ID, ID),
+    F(L_DXT1_A1R5G5B5, BC1, DXT, ID, ID, ID, ID),
+    F(L_DXT23_A8R8G8B8, BC2, DXT, ID, ID, ID, ID),
+    F(L_DXT45_A8R8G8B8, BC3, DXT, ID, ID, ID, ID),
+    F(LU_IMAGE_A1R5G5B5, BGR5A1, NONE, ID, ID, ID, ID),
+    F(LU_IMAGE_R5G6B5, B5G6R5, NONE, ID, ID, ID, ID),
+    F(LU_IMAGE_A8R8G8B8, BGRA8, NONE, ID, ID, ID, ID),
+    F(LU_IMAGE_Y8, R8, NONE, R, R, R, 1),
+    F(LU_IMAGE_G8B8, RG8, NONE, R, G, R, G),
+    F(SZ_A8, R8, NONE, 1, 1, 1, R),
+    F(SZ_A8Y8, RG8, NONE, R, R, R, G),
+    F(LU_IMAGE_AY8, R8, NONE, R, R, R, R),
+    F(LU_IMAGE_X1R5G5B5, BGR5A1, NONE, ID, ID, ID, 1),
+    F(LU_IMAGE_A4R4G4B4, BGRA8, A4R4G4B4, ID, ID, ID, ID),
+    F(LU_IMAGE_X8R8G8B8, BGRA8, NONE, ID, ID, ID, 1),
+    F(LU_IMAGE_A8, R8, NONE, 1, 1, 1, R),
+    F(LU_IMAGE_A8Y8, RG8, NONE, R, R, R, G),
+    F(SZ_R6G5B5, RGBA8_SNORM, R6G5B5, ID, ID, ID, ID),
+    F(SZ_G8B8, RG8, NONE, R, G, R, G),
+    F(SZ_R8B8, RG8, NONE, G, R, R, G),
+    F(LC_IMAGE_CR8YB8CB8YA8, RGBA8, SHARED, ID, ID, ID, ID),
+    F(LC_IMAGE_YB8CR8YA8CB8, RGBA8, SHARED, ID, ID, ID, ID),
+    F(SZ_DEPTH_Y16_FIXED, R16, NONE, R, 0, 0, 0),
+    F(LU_IMAGE_DEPTH_X8_Y24_FIXED, R32_UINT, NONE, R, 1, 0, 0),
+    F(LU_IMAGE_DEPTH_X8_Y24_FLOAT, R32_UINT, NONE, R, 1, 0, 0),
+    F(LU_IMAGE_DEPTH_Y16_FIXED, R16, NONE, R, 0, 0, 0),
+    F(LU_IMAGE_DEPTH_Y16_FLOAT, R16, NONE, R, 0, 1, 0),
+    F(LU_IMAGE_Y16, R16, NONE, R, R, R, 1),
+    F(SZ_A8B8G8R8, RGBA8, NONE, ID, ID, ID, ID),
+    F(SZ_B8G8R8A8, RGBA8, NONE, G, B, A, R),
+    F(SZ_R8G8B8A8, RGBA8, NONE, A, B, G, R),
+    F(LU_IMAGE_A8B8G8R8, RGBA8, NONE, ID, ID, ID, ID),
+    F(LU_IMAGE_B8G8R8A8, RGBA8, NONE, G, B, A, R),
+    F(LU_IMAGE_R8G8B8A8, RGBA8, NONE, A, B, G, R),
+};
+
+/* Everything that determines a decoded texture. Hashed and compared as bytes. */
+typedef struct TextureKey {
+    TextureShape shape;
+    uint64_t addr, length, palette_addr, palette_length;
+} TextureKey;
+
+struct MtlCachedTexture {
+    TextureKey key;
+    MtlTexture *texture;
+    uint64_t hash;
+    size_t bytes; /* Approximate GPU memory */
+    bool possibly_dirty;
+    int frame_time;
+};
+
+static guint key_hash(gconstpointer key)
+{
+    return fast_hash(key, sizeof(TextureKey));
+}
+
+static gboolean key_equal(gconstpointer a, gconstpointer b)
+{
+    return !memcmp(a, b, sizeof(TextureKey));
+}
+
+static void destroy_entry(gpointer value)
+{
+    MtlCachedTexture *entry = value;
+
+    mtl_texture_destroy(entry->texture);
+    g_free(entry);
+}
+
+static guint sampler_hash(gconstpointer key)
+{
+    return fast_hash(key, sizeof(MtlSamplerDesc));
+}
+
+static gboolean sampler_equal(gconstpointer a, gconstpointer b)
+{
+    return !memcmp(a, b, sizeof(MtlSamplerDesc));
+}
+
+static void destroy_sampler(gpointer sampler)
+{
+    mtl_sampler_destroy(sampler);
+}
+
+static void clear_slot(MtlTextureSlot *slot)
+{
+    mtl_texture_destroy(slot->view);
+    mtl_image_destroy(slot->copy);
+    memset(slot, 0, sizeof(*slot));
+}
+
+static void drop_textures(PGRAPHMtlState *r)
+{
+    for (int i = 0; i < NV2A_MAX_TEXTURES; i++) {
+        clear_slot(&r->texture_slots[i]);
+    }
+    g_hash_table_remove_all(r->textures);
+    r->texture_bytes = 0;
+}
+
+void pgraph_mtl_init_textures(PGRAPHState *pg)
+{
+    PGRAPHMtlState *r = pg->mtl_renderer_state;
+
+    /* The key is the one held inside the entry */
+    r->textures = g_hash_table_new_full(key_hash, key_equal, NULL,
+                                        destroy_entry);
+    r->samplers = g_hash_table_new_full(sampler_hash, sampler_equal, g_free,
+                                        destroy_sampler);
+}
+
+void pgraph_mtl_finalize_textures(PGRAPHState *pg)
+{
+    PGRAPHMtlState *r = pg->mtl_renderer_state;
+
+    drop_textures(r);
+    g_hash_table_destroy(r->textures);
+    g_hash_table_destroy(r->samplers);
+}
+
+static gboolean entry_expired(gpointer key, gpointer value, gpointer opaque)
+{
+    PGRAPHState *pg = opaque;
+    PGRAPHMtlState *r = pg->mtl_renderer_state;
+    MtlCachedTexture *entry = value;
+
+    if ((int)(pg->frame_time - entry->frame_time) < MAX_TEXTURE_FRAME_AGE) {
+        return false;
+    }
+    r->texture_bytes -= entry->bytes;
+    return true;
+}
+
+/* Called between frames. */
+void pgraph_mtl_expire_textures(NV2AState *d)
+{
+    PGRAPHState *pg = &d->pgraph;
+    PGRAPHMtlState *r = pg->mtl_renderer_state;
+
+    if (r->texture_bytes > MAX_TEXTURE_BYTES) {
+        drop_textures(r);
+        return;
+    }
+    if (g_hash_table_foreach_remove(r->textures, entry_expired, pg)) {
+        /* A slot may point at a removed entry */
+        for (int i = 0; i < NV2A_MAX_TEXTURES; i++) {
+            r->texture_slots[i].valid = false;
+        }
+    }
+}
+
+static unsigned int block_size(unsigned int color_format)
+{
+    return color_format == NV097_SET_TEXTURE_FORMAT_COLOR_L_DXT1_A1R5G5B5 ? 8 :
+                                                                           16;
+}
+
+/* Sizes of the stored data, which a border makes larger than the texture */
+typedef struct Extent {
+    unsigned int width, height, depth;
+} Extent;
+
+static Extent stored_extent(const TextureShape *s, bool linear)
+{
+    Extent e = { s->width, s->height, s->dimensionality == 3 ? s->depth : 1 };
+
+    if (!linear && s->border) {
+        e.width = MAX(16, e.width * 2);
+        e.height = MAX(16, e.height * 2);
+        if (s->dimensionality == 3) {
+            e.depth = MAX(16, s->depth * 2);
+        }
+    }
+    return e;
+}
+
+static size_t level_size(const TextureShape *s, unsigned int width,
+                         unsigned int height, unsigned int depth,
+                         bool compressed)
+{
+    if (compressed) {
+        return (size_t)((width + 3) / 4) * ((height + 3) / 4) *
+               block_size(s->color_format) * depth;
+    }
+    return (size_t)width * height * depth *
+           kelvin_color_format_info_map[s->color_format].bytes_per_pixel;
+}
+
+/* Bytes between cube faces */
+static size_t face_size(const TextureShape *s, bool compressed)
+{
+    Extent e = stored_extent(s, false);
+    unsigned int w = e.width, h = e.height;
+    size_t length = 0;
+
+    for (unsigned int level = 0; level < s->levels; level++) {
+        if (compressed) {
+            length += (size_t)(w / 4) * (h / 4) * block_size(s->color_format);
+        } else {
+            length += level_size(s, w, h, 1, false);
+        }
+        w /= 2;
+        h /= 2;
+    }
+    return ROUND_UP(length, NV2A_CUBEMAP_FACE_ALIGNMENT);
+}
+
+/* How much video memory decoding will read, or 0 if it cannot be decoded. */
+static size_t data_length(const TextureShape *s, bool compressed)
+{
+    bool linear = kelvin_color_format_info_map[s->color_format].linear;
+    unsigned int bpp =
+        kelvin_color_format_info_map[s->color_format].bytes_per_pixel;
+    Extent e = stored_extent(s, linear);
+
+    if (!e.width || !e.height || !e.depth || e.width > MAX_TEXTURE_SIZE ||
+        e.height > MAX_TEXTURE_SIZE || e.depth > 512 || !s->levels ||
+        s->levels > MAX_LEVELS) {
+        return 0;
+    }
+
+    if (linear) {
+        if (s->pitch < s->width * bpp || s->pitch % bpp) {
+            return 0;
+        }
+        return (size_t)s->pitch * (s->height - 1) + (size_t)s->width * bpp;
+    }
+
+    size_t length = 0;
+    unsigned int w = e.width, h = e.height, depth = e.depth;
+    for (unsigned int level = 0; level < s->levels; level++) {
+        w = MAX(w, 1);
+        h = MAX(h, 1);
+        depth = MAX(depth, 1);
+        length += level_size(s, w, h, depth, compressed);
+        w /= 2;
+        h /= 2;
+        depth /= 2;
+    }
+    if (s->cubemap) {
+        length = face_size(s, compressed) * 5 + length;
+    }
+    return length;
+}
+
+static void expand_a4r4g4b4(uint32_t *dst, const uint8_t *src, size_t pixels)
+{
+    for (size_t i = 0; i < pixels; i++) {
+        uint16_t p = lduw_le_p(src + i * 2);
+        dst[i] = ((p >> 12) & 0xF) * 0x11u << 24 |
+                 ((p >> 8) & 0xF) * 0x11u << 16 |
+                 ((p >> 4) & 0xF) * 0x11u << 8 |
+                 (p & 0xF) * 0x11u;
+    }
+}
+
+/*
+ * Convert one level of unpacked guest pixels. Returns NULL if the pixels can
+ * be used as they are.
+ */
+static uint8_t *convert_pixels(const TextureShape *s, const Format *format,
+                               const uint8_t *pixels, const uint8_t *palette,
+                               unsigned int width, unsigned int height,
+                               unsigned int depth, unsigned int pitch,
+                               unsigned int *out_bpp)
+{
+    switch (format->conversion) {
+    case CONVERT_SHARED:
+        *out_bpp = 4;
+        return pgraph_convert_texture_data(*s, pixels, palette, width, height,
+                                           depth, pitch, pitch * height, NULL);
+    case CONVERT_A4R4G4B4: {
+        uint32_t *out = g_malloc_n((size_t)width * height * depth, 4);
+        for (size_t row = 0; row < (size_t)height * depth; row++) {
+            expand_a4r4g4b4(out + row * width, pixels + row * pitch, width);
+        }
+        *out_bpp = 4;
+        return (uint8_t *)out;
+    }
+    case CONVERT_R6G5B5: {
+        if (depth != 1) {
+            return NULL;
+        }
+        uint8_t *rgb = pgraph_convert_texture_data(
+            *s, pixels, palette, width, height, 1, pitch, 0, NULL);
+        uint8_t *rgba = g_malloc_n((size_t)width * height, 4);
+        for (size_t i = 0; i < (size_t)width * height; i++) {
+            memcpy(rgba + i * 4, rgb + i * 3, 3);
+            rgba[i * 4 + 3] = 127;
+        }
+        g_free(rgb);
+        *out_bpp = 4;
+        return rgba;
+    }
+    default:
+        return NULL;
+    }
+}
+
+static enum S3TC_DECOMPRESS_FORMAT s3tc_format(unsigned int color_format)
+{
+    switch (color_format) {
+    case NV097_SET_TEXTURE_FORMAT_COLOR_L_DXT1_A1R5G5B5:
+        return S3TC_DECOMPRESS_FORMAT_DXT1;
+    case NV097_SET_TEXTURE_FORMAT_COLOR_L_DXT23_A8R8G8B8:
+        return S3TC_DECOMPRESS_FORMAT_DXT3;
+    default:
+        return S3TC_DECOMPRESS_FORMAT_DXT5;
+    }
+}
+
+/*
+ * Decode guest data into a new Metal texture. A new one is made for every
+ * change, since queued draws may still be reading the old one.
+ */
+static MtlTexture *decode_texture(NV2AState *d, const TextureKey *key,
+                                  size_t *bytes)
+{
+    PGRAPHMtlState *r = d->pgraph.mtl_renderer_state;
+    const TextureShape *s = &key->shape;
+    const Format *format = &formats[s->color_format];
+    BasicColorFormatInfo basic = kelvin_color_format_info_map[s->color_format];
+    bool compressed = format->conversion == CONVERT_DXT;
+    /* Metal takes compressed blocks directly for 2D and cube textures */
+    bool use_blocks = compressed && s->dimensionality == 2 &&
+                      mtl_backend_supports_bc(r->backend);
+    const uint8_t *base = d->vram_ptr + key->addr;
+    const uint8_t *palette = d->vram_ptr + key->palette_addr;
+    Extent e = stored_extent(s, basic.linear);
+
+    MtlTextureDesc desc = {
+        .type = s->cubemap ? MTL_TEXTURE_CUBE :
+                s->dimensionality == 3 ? MTL_TEXTURE_3D : MTL_TEXTURE_2D,
+        /* Cube borders cannot be addressed and are dropped */
+        .width = s->cubemap ? s->width : e.width,
+        .height = s->cubemap ? s->height : e.height,
+        .depth = e.depth,
+        .levels = basic.linear ? 1 : s->levels,
+        .format = compressed && !use_blocks ? MTL_TEX_RGBA8 : format->format,
+    };
+    memcpy(desc.swizzle, format->swizzle, sizeof(desc.swizzle));
+
+    /* Metal rejects more levels than the size allows */
+    unsigned int max_levels = 1;
+    while ((MAX(MAX(desc.width, desc.height), desc.depth) >> max_levels) &&
+           max_levels < desc.levels) {
+        max_levels++;
+    }
+    desc.levels = max_levels;
+
+    MtlTexture *texture = mtl_texture_create(r->backend, &desc);
+    if (!texture) {
+        return NULL;
+    }
+    *bytes = 0;
+
+    if (basic.linear) {
+        unsigned int bpp = basic.bytes_per_pixel;
+        uint8_t *converted = convert_pixels(s, format, base, palette,
+                                            s->width, s->height, 1, s->pitch,
+                                            &bpp);
+        size_t row = converted ? (size_t)s->width * bpp : s->pitch;
+        mtl_texture_write(texture, 0, 0, converted ? converted : base,
+                          s->width, s->height, 1, row, row * s->height);
+        *bytes = (size_t)s->width * s->height * bpp;
+        g_free(converted);
+        return texture;
+    }
+
+    unsigned int faces = s->cubemap ? 6 : 1;
+    size_t stride = s->cubemap ? face_size(s, compressed) : 0;
+
+    for (unsigned int face = 0; face < faces; face++) {
+        const uint8_t *data = base + face * stride;
+        unsigned int w = e.width, h = e.height, depth = e.depth;
+
+        for (unsigned int level = 0; level < desc.levels; level++) {
+            w = MAX(w, 1);
+            h = MAX(h, 1);
+            depth = MAX(depth, 1);
+
+            unsigned int out_w = MIN(w, MAX(desc.width >> level, 1));
+            unsigned int out_h = MIN(h, MAX(desc.height >> level, 1));
+
+            if (use_blocks) {
+                size_t row = (size_t)((w + 3) / 4) *
+                             block_size(s->color_format);
+                mtl_texture_write(texture, level, face, data, out_w, out_h, 1,
+                                  row, row * ((h + 3) / 4));
+                *bytes += level_size(s, w, h, 1, true);
+            } else if (compressed) {
+                uint8_t *pixels =
+                    s->dimensionality == 3 ?
+                        s3tc_decompress_3d(s3tc_format(s->color_format), data,
+                                           w, h, depth) :
+                        s3tc_decompress_2d(s3tc_format(s->color_format), data,
+                                           w, h);
+                size_t row = (size_t)w * 4;
+                mtl_texture_write(texture, level, face, pixels, out_w, out_h,
+                                  depth, row, row * h);
+                *bytes += row * h * depth;
+                g_free(pixels);
+            } else {
+                unsigned int bpp = basic.bytes_per_pixel;
+                unsigned int pitch = w * bpp;
+                uint8_t *unswizzled = g_malloc((size_t)pitch * h * depth);
+                unswizzle_box(data, w, h, depth, unswizzled, pitch, pitch * h,
+                              bpp);
+
+                uint8_t *converted = convert_pixels(s, format, unswizzled,
+                                                    palette, w, h, depth,
+                                                    pitch, &bpp);
+                size_t row = (size_t)w * bpp;
+                mtl_texture_write(texture, level, face,
+                                  converted ? converted : unswizzled, out_w,
+                                  out_h, depth, row, row * h);
+                *bytes += row * h * depth;
+                g_free(converted);
+                g_free(unswizzled);
+            }
+
+            data += level_size(s, w, h, depth, compressed);
+            w /= 2;
+            h /= 2;
+            depth /= 2;
+        }
+    }
+    return texture;
+}
+
+static bool test_and_clear_dirty(NV2AState *d, hwaddr addr, size_t length)
+{
+    hwaddr start = addr & TARGET_PAGE_MASK;
+    hwaddr end = MIN(TARGET_PAGE_ALIGN(addr + length),
+                     memory_region_size(d->vram));
+
+    return memory_region_test_and_clear_dirty(d->vram, start, end - start,
+                                              DIRTY_MEMORY_NV2A_TEX);
+}
+
+static bool ranges_touch(uint64_t a, uint64_t a_len, uint64_t b,
+                         uint64_t b_len)
+{
+    /* Dirty bits are per page */
+    return a_len && b_len &&
+           (a & TARGET_PAGE_MASK) < TARGET_PAGE_ALIGN(b + b_len) &&
+           (b & TARGET_PAGE_MASK) < TARGET_PAGE_ALIGN(a + a_len);
+}
+
+/*
+ * Clearing a page's dirty bit hides the change from other textures on that
+ * page, so tell all of them now.
+ */
+static void check_memory(NV2AState *d, hwaddr addr, size_t length)
+{
+    PGRAPHMtlState *r = d->pgraph.mtl_renderer_state;
+
+    if (!length || !test_and_clear_dirty(d, addr, length)) {
+        return;
+    }
+
+    GHashTableIter iter;
+    gpointer value;
+    g_hash_table_iter_init(&iter, r->textures);
+    while (g_hash_table_iter_next(&iter, NULL, &value)) {
+        MtlCachedTexture *entry = value;
+        const TextureKey *key = &entry->key;
+        if (ranges_touch(addr, length, key->addr, key->length) ||
+            ranges_touch(addr, length, key->palette_addr,
+                         key->palette_length)) {
+            entry->possibly_dirty = true;
+        }
+    }
+}
+
+static uint64_t content_hash(NV2AState *d, const TextureKey *key)
+{
+    uint64_t hash = fast_hash(d->vram_ptr + key->addr, key->length);
+
+    if (key->palette_length) {
+        hash ^= fast_hash(d->vram_ptr + key->palette_addr,
+                          key->palette_length);
+    }
+    return hash;
+}
+
+static MtlCachedTexture *cached_texture(NV2AState *d, const TextureKey *key)
+{
+    PGRAPHState *pg = &d->pgraph;
+    PGRAPHMtlState *r = pg->mtl_renderer_state;
+
+    check_memory(d, key->addr, key->length);
+    check_memory(d, key->palette_addr, key->palette_length);
+
+    MtlCachedTexture *entry = g_hash_table_lookup(r->textures, key);
+    if (entry && !entry->possibly_dirty) {
+        entry->frame_time = pg->frame_time;
+        return entry;
+    }
+
+    uint64_t hash = content_hash(d, key);
+    if (entry && entry->hash == hash) {
+        entry->possibly_dirty = false;
+        entry->frame_time = pg->frame_time;
+        return entry;
+    }
+
+    int64_t start = g_get_monotonic_time();
+    size_t bytes = 0;
+    MtlTexture *texture = decode_texture(d, key, &bytes);
+    r->stats.texture_us += g_get_monotonic_time() - start;
+    if (!texture) {
+        return NULL;
+    }
+    r->stats.texture_uploads++;
+    r->stats.texture_upload_bytes += bytes;
+
+    if (entry) {
+        mtl_texture_destroy(entry->texture);
+        r->texture_bytes -= entry->bytes;
+    } else {
+        entry = g_new0(MtlCachedTexture, 1);
+        memcpy(&entry->key, key, sizeof(*key));
+        g_hash_table_insert(r->textures, &entry->key, entry);
+    }
+    entry->texture = texture;
+    entry->bytes = bytes;
+    entry->hash = hash;
+    entry->possibly_dirty = false;
+    entry->frame_time = pg->frame_time;
+    r->texture_bytes += bytes;
+    return entry;
+}
+
+/* Whether a render target's pixels can be sampled as this texture */
+static bool surface_matches(const MtlSurface *surface, const TextureShape *s,
+                            uint8_t swizzle[4])
+{
+    if (s->cubemap || s->dimensionality != 2 ||
+        !kelvin_color_format_info_map[s->color_format].linear ||
+        surface->pitch != s->pitch || surface->width != s->width ||
+        surface->height != s->height) {
+        return false;
+    }
+
+    const Format *format = &formats[s->color_format];
+    bool match;
+    switch (surface->format) {
+    case MTL_IMAGE_BGRA8:
+        match = format->format == MTL_TEX_BGRA8 &&
+                format->conversion == CONVERT_NONE;
+        break;
+    case MTL_IMAGE_B5G6R5:
+        match = format->format == MTL_TEX_B5G6R5;
+        break;
+    case MTL_IMAGE_BGR5A1:
+        match = format->format == MTL_TEX_BGR5A1;
+        break;
+    default:
+        match = false;
+    }
+    if (match) {
+        memcpy(swizzle, format->swizzle, 4);
+    }
+    return match;
+}
+
+/* Work out what a texture stage reads. Leaves the slot empty if unsupported. */
+static void look_up(NV2AState *d, int i, MtlTextureSlot *slot)
+{
+    PGRAPHState *pg = &d->pgraph;
+    PGRAPHMtlState *r = pg->mtl_renderer_state;
+    size_t vram_size = memory_region_size(d->vram);
+
+    /* A view is only good for the surface it was made from */
+    mtl_texture_destroy(slot->view);
+    slot->view = NULL;
+    slot->entry = NULL;
+    slot->surface = NULL;
+    slot->length = 0;
+    slot->kind = MTL_SAMPLER_NONE;
+
+    TextureShape s = pgraph_get_texture_shape(pg, i);
+    const Format *format = &formats[s.color_format];
+    BasicColorFormatInfo basic = kelvin_color_format_info_map[s.color_format];
+    slot->shape = s;
+
+    if (!format->supported || s.dimensionality < 2 || s.dimensionality > 3 ||
+        (basic.linear && (s.dimensionality != 2 || s.cubemap)) ||
+        (s.cubemap && s.dimensionality != 2) ||
+        (format->conversion == CONVERT_R6G5B5 && s.dimensionality == 3)) {
+        r->stats.unsupported_textures++;
+        return;
+    }
+
+    hwaddr addr = pgraph_get_texture_phys_addr(pg, i);
+    size_t length = data_length(&s, format->conversion == CONVERT_DXT);
+    if (!length || addr >= vram_size || length > vram_size - addr) {
+        r->stats.unsupported_textures++;
+        return;
+    }
+
+    MtlSamplerKind kind =
+        s.cubemap ? MTL_SAMPLER_CUBE :
+        s.dimensionality == 3 ? MTL_SAMPLER_3D :
+        format->format == MTL_TEX_R32_UINT ? MTL_SAMPLER_2D_UINT :
+                                             MTL_SAMPLER_2D;
+    slot->addr = addr;
+    slot->length = length;
+
+    uint8_t swizzle[4];
+    MtlSurface *surface = pgraph_mtl_surface_get(d, addr);
+    if (surface && s.levels == 1 && surface_matches(surface, &s, swizzle)) {
+        slot->surface = surface;
+        memcpy(slot->swizzle, swizzle, sizeof(slot->swizzle));
+        slot->kind = kind;
+        return;
+    }
+
+    MtlDepthSurface *depth;
+    QTAILQ_FOREACH(depth, &r->depth_surfaces, entry) {
+        if (depth->vram_addr == addr) {
+            /* Video memory does not hold what was drawn */
+            r->stats.depth_textures++;
+            return;
+        }
+    }
+
+    /* Write back any render target that this texture reads */
+    pgraph_mtl_download_surfaces_in_range(d, addr, length);
+
+    TextureKey key;
+    memset(&key, 0, sizeof(key));
+    /* Field by field, so that padding stays zero */
+    key.shape.cubemap = s.cubemap;
+    key.shape.dimensionality = s.dimensionality;
+    key.shape.color_format = s.color_format;
+    key.shape.levels = s.levels;
+    key.shape.width = s.width;
+    key.shape.height = s.height;
+    key.shape.depth = s.depth;
+    key.shape.border = s.border;
+    key.shape.min_mipmap_level = s.min_mipmap_level;
+    key.shape.max_mipmap_level = s.max_mipmap_level;
+    key.shape.pitch = s.pitch;
+    key.addr = addr;
+    key.length = length;
+    if (s.color_format == NV097_SET_TEXTURE_FORMAT_COLOR_SZ_I8_A8R8G8B8) {
+        size_t palette_length;
+        key.palette_addr = pgraph_get_texture_palette_phys_addr_length(
+            pg, i, &palette_length);
+        key.palette_length = palette_length;
+        if (key.palette_addr + 1024 > vram_size) {
+            r->stats.unsupported_textures++;
+            return;
+        }
+        pgraph_mtl_download_surfaces_in_range(d, key.palette_addr,
+                                              palette_length);
+    }
+
+    slot->entry = cached_texture(d, &key);
+    if (slot->entry) {
+        slot->kind = kind;
+    }
+}
+
+/* Register encodings: 1 wrap, 2 mirror, 3 clamp to edge, 4 border, 5 clamp */
+static MtlSampler *sampler_for(PGRAPHState *pg, int i, const TextureShape *s)
+{
+    PGRAPHMtlState *r = pg->mtl_renderer_state;
+    uint32_t filter = pgraph_reg_r(pg, NV_PGRAPH_TEXFILTER0 + i * 4);
+    uint32_t address = pgraph_reg_r(pg, NV_PGRAPH_TEXADDRESS0 + i * 4);
+    uint32_t control = pgraph_reg_r(pg, NV_PGRAPH_TEXCTL0_0 + i * 4);
+    uint32_t border = pgraph_reg_r(pg, NV_PGRAPH_BORDERCOLOR0 + i * 4);
+    bool linear = kelvin_color_format_info_map[s->color_format].linear;
+    bool integer = formats[s->color_format].format == MTL_TEX_R32_UINT;
+
+    unsigned int min = GET_MASK(filter, NV_PGRAPH_TEXFILTER0_MIN);
+    unsigned int mag = GET_MASK(filter, NV_PGRAPH_TEXFILTER0_MAG);
+
+    MtlSamplerDesc desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.min_linear = !integer && (min == 2 || min == 4 || min >= 6);
+    desc.mag_linear = !integer && (mag == 2 || mag == 4);
+
+    /* 1, 2 and 7 sample only the base level */
+    bool mipmaps = !linear && s->levels > 1 && min >= 3 && min <= 6;
+    if (mipmaps) {
+        desc.mip = !integer && (min == 5 || min == 6) ? 2 : 1;
+        desc.lod_min = MIN(s->min_mipmap_level, s->levels - 1);
+        desc.lod_max = MAX(MIN(s->max_mipmap_level, s->levels - 1),
+                           desc.lod_min);
+    }
+
+    desc.address_u = GET_MASK(address, NV_PGRAPH_TEXADDRESS0_ADDRU);
+    desc.address_v = GET_MASK(address, NV_PGRAPH_TEXADDRESS0_ADDRV);
+    desc.address_w = s->dimensionality > 2 ?
+                         GET_MASK(address, NV_PGRAPH_TEXADDRESS0_ADDRP) : 3;
+    desc.anisotropy = MIN(
+        1u << GET_MASK(control, NV_PGRAPH_TEXCTL0_0_MAX_ANISOTROPY), 16u);
+    /* Metal offers only these three border colors */
+    desc.border = integer || border == 0x00000000 ? 0 :
+                  border == 0xff000000 ? 1 : 2;
+
+    MtlSampler *sampler = g_hash_table_lookup(r->samplers, &desc);
+    if (!sampler) {
+        sampler = mtl_sampler_create(r->backend, &desc);
+        if (sampler) {
+            g_hash_table_insert(r->samplers,
+                                g_memdup2(&desc, sizeof(desc)), sampler);
+        }
+    }
+    return sampler;
+}
+
+static bool drawn_surface_overlaps(PGRAPHMtlState *r, hwaddr addr,
+                                   size_t length)
+{
+    MtlSurface *surface;
+
+    QTAILQ_FOREACH(surface, &r->surfaces, entry) {
+        if (surface->draw_dirty && surface->vram_addr < addr + length &&
+            addr < surface->vram_addr + surface->size) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* The image to sample for a stage that reads a render target */
+static MtlTexture *surface_texture(NV2AState *d, MtlTextureSlot *slot,
+                                   const MtlSurface *target)
+{
+    PGRAPHMtlState *r = d->pgraph.mtl_renderer_state;
+    MtlSurface *surface = slot->surface;
+
+    pgraph_mtl_surface_upload_if_pending(d, surface);
+    surface->frame_time = d->pgraph.frame_time;
+    r->stats.surface_textures++;
+
+    if (surface != target) {
+        if (!slot->view || slot->view_of_copy) {
+            mtl_texture_destroy(slot->view);
+            slot->view = mtl_texture_from_image(r->backend, surface->image,
+                                                slot->swizzle);
+            slot->view_of_copy = false;
+        }
+        return slot->view;
+    }
+
+    /* Metal cannot sample the image being drawn to, so sample a copy */
+    if (!slot->copy || slot->copy_width != surface->width ||
+        slot->copy_height != surface->height ||
+        slot->copy_format != surface->format) {
+        mtl_texture_destroy(slot->view);
+        slot->view = NULL;
+        mtl_image_destroy(slot->copy);
+        slot->copy = mtl_image_create(r->backend, surface->format,
+                                      surface->width, surface->height);
+        slot->copy_width = surface->width;
+        slot->copy_height = surface->height;
+        slot->copy_format = surface->format;
+    }
+    if (!slot->copy) {
+        return NULL;
+    }
+    mtl_image_copy(r->backend, slot->copy, surface->image);
+    r->stats.surface_copies++;
+
+    if (!slot->view || !slot->view_of_copy) {
+        mtl_texture_destroy(slot->view);
+        slot->view = mtl_texture_from_image(r->backend, slot->copy,
+                                            slot->swizzle);
+        slot->view_of_copy = true;
+    }
+    return slot->view;
+}
+
+static bool slot_stale(PGRAPHState *pg, const MtlTextureSlot *slot, int i)
+{
+    PGRAPHMtlState *r = pg->mtl_renderer_state;
+
+    if (!slot->valid || pg->texture_dirty[i] ||
+        slot->surface_generation != r->surface_generation ||
+        slot->flip != r->guest_flips) {
+        return true;
+    }
+    if (slot->surface) {
+        return false;
+    }
+    return (slot->entry && slot->entry->possibly_dirty) ||
+           (slot->length &&
+            drawn_surface_overlaps(r, slot->addr, slot->length));
+}
+
+/*
+ * Fill in the textures and samplers a draw uses. May wait for the GPU. Stages
+ * left NULL are drawn with a stand-in.
+ */
+void pgraph_mtl_bind_textures(NV2AState *d, const MtlProgram *program,
+                              const MtlSurface *target, MtlDraw *draw)
+{
+    PGRAPHState *pg = &d->pgraph;
+    PGRAPHMtlState *r = pg->mtl_renderer_state;
+    bool used[NV2A_MAX_TEXTURES];
+
+    /*
+     * Look everything up before taking any pointers: one stage's lookup can
+     * replace the texture another stage uses.
+     */
+    for (int i = 0; i < NV2A_MAX_TEXTURES; i++) {
+        MtlTextureSlot *slot = &r->texture_slots[i];
+
+        used[i] = program->psh->layout.samplers[i] != MTL_SAMPLER_NONE &&
+                  pgraph_is_texture_enabled(pg, i);
+        if (!used[i] || !slot_stale(pg, slot, i)) {
+            continue;
+        }
+        look_up(d, i, slot);
+        pg->texture_dirty[i] = false;
+        slot->valid = true;
+        slot->flip = r->guest_flips;
+        slot->surface_generation = r->surface_generation;
+    }
+
+    for (int i = 0; i < NV2A_MAX_TEXTURES; i++) {
+        MtlTextureSlot *slot = &r->texture_slots[i];
+
+        if (!used[i]) {
+            continue;
+        }
+        if (slot->kind != program->psh->layout.samplers[i]) {
+            r->stats.missing_textures++;
+            continue;
+        }
+
+        MtlTexture *texture =
+            slot->surface ? surface_texture(d, slot, target) :
+                            slot->entry->texture;
+        MtlSampler *sampler = sampler_for(pg, i, &slot->shape);
+        if (texture && sampler) {
+            draw->textures[i] = texture;
+            draw->texture_samplers[i] = sampler;
+        }
+    }
+}

@@ -99,6 +99,7 @@ void pgraph_mtl_process_pending_downloads(NV2AState *d)
 
     QTAILQ_FOREACH(surface, &r->surfaces, entry) {
         if (surface->download_pending) {
+            r->stats.cpu_downloads++;
             download_surface(d, surface);
         }
     }
@@ -165,12 +166,14 @@ static void remove_surface(NV2AState *d, MtlSurface *surface)
     }
     QTAILQ_REMOVE(&r->surfaces, surface, entry);
     r->num_surfaces--;
+    r->surface_generation++;
     mtl_image_destroy(surface->image);
     g_free(surface);
 }
 
 static void evict_surface(NV2AState *d, MtlSurface *surface)
 {
+    d->pgraph.mtl_renderer_state->stats.evict_downloads += surface->draw_dirty;
     pgraph_mtl_surface_download_if_dirty(d, surface);
     remove_surface(d, surface);
 }
@@ -182,6 +185,8 @@ void pgraph_mtl_download_surfaces_in_range(NV2AState *d, hwaddr start,
 
     QTAILQ_FOREACH(surface, &d->pgraph.mtl_renderer_state->surfaces, entry) {
         if (overlaps(surface, start, len)) {
+            d->pgraph.mtl_renderer_state->stats.read_downloads +=
+                surface->draw_dirty;
             pgraph_mtl_surface_download_if_dirty(d, surface);
         }
     }
@@ -190,6 +195,7 @@ void pgraph_mtl_download_surfaces_in_range(NV2AState *d, hwaddr start,
 static void remove_depth_surface(PGRAPHMtlState *r, MtlDepthSurface *surface)
 {
     QTAILQ_REMOVE(&r->depth_surfaces, surface, entry);
+    r->surface_generation++;
     mtl_image_destroy(surface->image);
     g_free(surface);
 }
@@ -312,6 +318,7 @@ static MtlSurface *color_surface(NV2AState *d)
 
     QTAILQ_INSERT_HEAD(&r->surfaces, surface, entry);
     r->num_surfaces++;
+    r->surface_generation++;
     return surface;
 }
 
@@ -383,6 +390,7 @@ static MtlDepthSurface *depth_surface(NV2AState *d, unsigned int width,
         surface->height = height;
         surface->image = image;
         QTAILQ_INSERT_HEAD(&r->depth_surfaces, surface, entry);
+        r->surface_generation++;
     }
 
     surface->frame_time = pg->frame_time;
@@ -409,6 +417,8 @@ bool pgraph_mtl_bind_targets(NV2AState *d, bool want_color, bool want_zeta,
     if (want_color) {
         *color = color_surface(d);
         if (!*color) {
+            pg->mtl_renderer_state->stats.swizzled_targets +=
+                pg->surface_type == NV097_SET_SURFACE_FORMAT_TYPE_SWIZZLE;
             return false;
         }
         *width = (*color)->width;

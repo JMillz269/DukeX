@@ -21,6 +21,8 @@ typedef struct MtlImage MtlImage;
 typedef struct MtlShader MtlShader;
 typedef struct MtlPipeline MtlPipeline;
 typedef struct MtlDepthState MtlDepthState;
+typedef struct MtlTexture MtlTexture;
+typedef struct MtlSampler MtlSampler;
 
 typedef enum MtlImageFormat {
     MTL_IMAGE_BGRA8,
@@ -80,6 +82,71 @@ void mtl_image_clear_depth(MtlBackend *backend, MtlImage *image,
                            unsigned int x, unsigned int y, unsigned int width,
                            unsigned int height, bool clear_depth, float depth,
                            bool clear_stencil, unsigned int stencil);
+
+typedef enum MtlTexFormat {
+    MTL_TEX_BGRA8,
+    MTL_TEX_RGBA8,
+    MTL_TEX_RGBA8_SNORM,
+    MTL_TEX_B5G6R5,
+    MTL_TEX_BGR5A1,
+    MTL_TEX_R8,
+    MTL_TEX_RG8,
+    MTL_TEX_R16,
+    MTL_TEX_R32_UINT,
+    MTL_TEX_BC1,
+    MTL_TEX_BC2,
+    MTL_TEX_BC3,
+} MtlTexFormat;
+
+typedef enum MtlTextureKind {
+    MTL_TEXTURE_2D,
+    MTL_TEXTURE_3D,
+    MTL_TEXTURE_CUBE,
+} MtlTextureKind;
+
+typedef enum MtlSwizzle {
+    MTL_SWIZZLE_IDENTITY,
+    MTL_SWIZZLE_ZERO,
+    MTL_SWIZZLE_ONE,
+    MTL_SWIZZLE_R,
+    MTL_SWIZZLE_G,
+    MTL_SWIZZLE_B,
+    MTL_SWIZZLE_A,
+} MtlSwizzle;
+
+typedef struct MtlTextureDesc {
+    unsigned int type; /* MtlTextureKind */
+    MtlTexFormat format;
+    unsigned int width, height, depth, levels;
+    uint8_t swizzle[4];
+} MtlTextureDesc;
+
+bool mtl_backend_supports_bc(MtlBackend *backend);
+MtlTexture *mtl_texture_create(MtlBackend *backend, const MtlTextureDesc *desc);
+/* Only before the texture is first drawn with */
+void mtl_texture_write(MtlTexture *texture, unsigned int level,
+                       unsigned int face, const void *data, unsigned int width,
+                       unsigned int height, unsigned int depth,
+                       size_t bytes_per_row, size_t bytes_per_image);
+/* Another view of a render target's pixels */
+MtlTexture *mtl_texture_from_image(MtlBackend *backend, MtlImage *image,
+                                   const uint8_t swizzle[4]);
+void mtl_texture_destroy(MtlTexture *texture);
+/* Queued; both images have the same size and format. */
+void mtl_image_copy(MtlBackend *backend, MtlImage *dst, MtlImage *src);
+
+/* Compared and hashed as bytes: zero it before filling it in. */
+typedef struct MtlSamplerDesc {
+    uint8_t min_linear, mag_linear;
+    uint8_t mip; /* 0 none, 1 nearest, 2 linear */
+    uint8_t address_u, address_v, address_w; /* Register encodings */
+    uint8_t lod_min, lod_max, anisotropy;
+    uint8_t border; /* 0 transparent, 1 black, 2 white */
+} MtlSamplerDesc;
+
+MtlSampler *mtl_sampler_create(MtlBackend *backend,
+                               const MtlSamplerDesc *desc);
+void mtl_sampler_destroy(MtlSampler *sampler);
 
 #define MTL_NUM_ATTRIBUTES 16
 #define MTL_NUM_TEXTURE_SLOTS 4
@@ -162,6 +229,9 @@ typedef struct MtlDraw {
     bool has_vertex_uniforms, has_fragment_uniforms;
     size_t vertex_uniforms, fragment_uniforms;
     uint8_t samplers[MTL_NUM_TEXTURE_SLOTS]; /* MtlSamplerKind */
+    /* A used slot with no texture gets a stand-in */
+    MtlTexture *textures[MTL_NUM_TEXTURE_SLOTS];
+    MtlSampler *texture_samplers[MTL_NUM_TEXTURE_SLOTS];
 
     MtlPrimitive primitive;
     unsigned int index_count; /* Zero to draw consecutive vertices */
