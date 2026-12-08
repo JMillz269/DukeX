@@ -186,7 +186,7 @@ static void pgraph_mtl_present(NV2AState *d)
 
     MtlSurface *surface = pgraph_mtl_surface_get_within(
         d, d->pcrtc.start + params.line_offset);
-    if (surface) {
+    if (surface && !surface->swizzled) {
         surface->frame_time = pg->frame_time;
         pgraph_mtl_surface_upload_if_pending(d, surface);
         image = surface->image;

@@ -61,6 +61,12 @@ void mtl_image_load(MtlBackend *backend, MtlImage *image, size_t vram_offset,
 void mtl_image_store(MtlBackend *backend, MtlImage *image, size_t vram_offset,
                      size_t pitch);
 
+/* The same, to and from ordinary memory holding rows pitch bytes apart. */
+void mtl_image_load_pixels(MtlBackend *backend, MtlImage *image,
+                           const void *pixels, size_t pitch);
+void mtl_image_store_pixels(MtlBackend *backend, MtlImage *image, void *pixels,
+                            size_t pitch);
+
 /* Queued; the rectangle must lie within the image. */
 void mtl_image_clear(MtlBackend *backend, MtlImage *image, unsigned int x,
                      unsigned int y, unsigned int width, unsigned int height,

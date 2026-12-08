@@ -30,6 +30,7 @@ typedef struct MtlSurface {
     unsigned int width, height, pitch, bytes_per_pixel;
     MtlImageFormat format;
 
+    bool swizzled; /* Layout in video memory; pitch is then width * bpp */
     bool draw_dirty;       /* The GPU copy is newer than video memory */
     bool upload_pending;   /* Video memory is newer than the GPU copy */
     bool download_pending; /* The CPU is waiting for video memory */
@@ -94,7 +95,7 @@ typedef struct MtlStats {
     unsigned int draws, clears, skipped_clears, blits;
     unsigned int uploads, downloads;
     unsigned int evict_downloads, cpu_downloads, read_downloads;
-    unsigned int swizzled_targets;
+    unsigned int swizzled_targets; /* Draws and clears into them */
     unsigned int texture_uploads, surface_textures, surface_copies;
     unsigned int depth_textures, unsupported_textures, missing_textures;
     uint64_t texture_upload_bytes;
@@ -126,6 +127,7 @@ struct PGRAPHMtlState {
 
     QTAILQ_HEAD(, MtlDepthSurface) depth_surfaces;
     unsigned int surface_generation; /* Changes when surfaces come or go */
+    GHashTable *noted; /* Layout messages already logged */
 
     GHashTable *textures;
     GHashTable *samplers;
@@ -182,6 +184,10 @@ void pgraph_mtl_write_uniforms(PGRAPHState *pg, const MtlProgram *program,
 void pgraph_mtl_log_shader_failure(PGRAPHMtlState *r, const char *what,
                                    const char *error, const char *glsl,
                                    const char *msl);
+
+/* Logs a message the first time it occurs, to describe how a game uses memory */
+void pgraph_mtl_note(PGRAPHMtlState *r, const char *format, ...)
+    G_GNUC_PRINTF(2, 3);
 
 /* texture.c */
 void pgraph_mtl_init_textures(PGRAPHState *pg);

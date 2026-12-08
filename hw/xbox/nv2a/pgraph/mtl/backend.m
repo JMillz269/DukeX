@@ -92,6 +92,10 @@ struct MtlBackend {
     bool supports_bc;
     bool supports_border_color;
 
+    /* For image copies that need the CPU to rearrange pixels */
+    id<MTLBuffer> staging;
+    size_t staging_size;
+
     /* Stand-ins for textures that cannot be provided, by MtlSamplerKind */
     id<MTLTexture> dummy_textures[MTL_SAMPLER_CUBE + 1];
     id<MTLSamplerState> dummy_sampler;
@@ -444,6 +448,7 @@ void mtl_backend_destroy(MtlBackend *backend)
     }
     [backend->dummy_sampler release];
     [backend->ring release];
+    [backend->staging release];
     [backend->library release];
     [backend->vram release];
     [backend->queue release];
@@ -545,6 +550,77 @@ void mtl_image_store(MtlBackend *backend, MtlImage *image, size_t vram_offset,
          destinationBytesPerImage:pitch * image->height];
         [blit endEncoding];
         mtl_backend_wait(backend);
+    }
+}
+
+/* Only used by copies that wait, so the GPU is never still reading it. */
+static bool reserve_staging(MtlBackend *backend, size_t size)
+{
+    if (size <= backend->staging_size) {
+        return true;
+    }
+
+    [backend->staging release];
+    backend->staging =
+        [backend->device newBufferWithLength:size
+                                     options:MTLResourceStorageModeShared];
+    backend->staging_size = backend->staging ? size : 0;
+    return backend->staging != nil;
+}
+
+void mtl_image_load_pixels(MtlBackend *backend, MtlImage *image,
+                           const void *pixels, size_t pitch)
+{
+    @autoreleasepool {
+        size_t size = pitch * image->height;
+
+        if (!reserve_staging(backend, size)) {
+            return;
+        }
+        memcpy(backend->staging.contents, pixels, size);
+
+        end_pass(backend);
+        id<MTLBlitCommandEncoder> blit =
+            [open_commands(backend) blitCommandEncoder];
+        [blit copyFromBuffer:backend->staging
+                   sourceOffset:0
+              sourceBytesPerRow:pitch
+            sourceBytesPerImage:size
+                     sourceSize:MTLSizeMake(image->width, image->height, 1)
+                      toTexture:image->texture
+               destinationSlice:0
+               destinationLevel:0
+              destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [blit endEncoding];
+        mtl_backend_wait(backend);
+    }
+}
+
+void mtl_image_store_pixels(MtlBackend *backend, MtlImage *image, void *pixels,
+                            size_t pitch)
+{
+    @autoreleasepool {
+        size_t size = pitch * image->height;
+
+        if (!reserve_staging(backend, size)) {
+            return;
+        }
+
+        end_pass(backend);
+        id<MTLBlitCommandEncoder> blit =
+            [open_commands(backend) blitCommandEncoder];
+        [blit copyFromTexture:image->texture
+                      sourceSlice:0
+                      sourceLevel:0
+                     sourceOrigin:MTLOriginMake(0, 0, 0)
+                       sourceSize:MTLSizeMake(image->width, image->height, 1)
+                         toBuffer:backend->staging
+                destinationOffset:0
+           destinationBytesPerRow:pitch
+         destinationBytesPerImage:size];
+        [blit endEncoding];
+        mtl_backend_wait(backend);
+        memcpy(pixels, backend->staging.contents, size);
     }
 }
 

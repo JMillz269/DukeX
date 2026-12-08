@@ -12,10 +12,32 @@
  */
 
 #include "renderer.h"
+#include "hw/xbox/nv2a/pgraph/swizzle.h"
 #include "system/tcg.h"
 
 #define MAX_SURFACE_FRAME_AGE 5
 #define MAX_SURFACE_DIMENSION 8192
+
+#define MAX_NOTES 160
+
+void pgraph_mtl_note(PGRAPHMtlState *r, const char *format, ...)
+{
+    if (g_hash_table_size(r->noted) >= MAX_NOTES) {
+        return;
+    }
+
+    va_list args;
+    va_start(args, format);
+    char *line = g_strdup_vprintf(format, args);
+    va_end(args);
+
+    if (g_hash_table_contains(r->noted, line)) {
+        g_free(line);
+        return;
+    }
+    fprintf(stderr, "xemu_ios: metal: layout: %s\n", line);
+    g_hash_table_add(r->noted, line);
+}
 
 static bool overlaps(const MtlSurface *surface, hwaddr start, hwaddr len)
 {
@@ -57,8 +79,18 @@ void pgraph_mtl_surface_upload_if_pending(NV2AState *d, MtlSurface *surface)
     }
 
     int64_t start = g_get_monotonic_time();
-    mtl_image_load(r->backend, surface->image, surface->vram_addr,
-                   surface->pitch);
+    if (surface->swizzled) {
+        uint8_t *linear = g_malloc(surface->size);
+        unswizzle_rect(d->vram_ptr + surface->vram_addr, surface->width,
+                       surface->height, linear, surface->pitch,
+                       surface->bytes_per_pixel);
+        mtl_image_load_pixels(r->backend, surface->image, linear,
+                              surface->pitch);
+        g_free(linear);
+    } else {
+        mtl_image_load(r->backend, surface->image, surface->vram_addr,
+                       surface->pitch);
+    }
     r->stats.upload_us += g_get_monotonic_time() - start;
     r->stats.uploads++;
     surface->upload_pending = false;
@@ -69,8 +101,18 @@ static void download_surface(NV2AState *d, MtlSurface *surface)
     PGRAPHMtlState *r = d->pgraph.mtl_renderer_state;
     int64_t start = g_get_monotonic_time();
 
-    mtl_image_store(r->backend, surface->image, surface->vram_addr,
-                    surface->pitch);
+    if (surface->swizzled) {
+        uint8_t *linear = g_malloc0(surface->size);
+        mtl_image_store_pixels(r->backend, surface->image, linear,
+                               surface->pitch);
+        swizzle_rect(linear, surface->width, surface->height,
+                     d->vram_ptr + surface->vram_addr, surface->pitch,
+                     surface->bytes_per_pixel);
+        g_free(linear);
+    } else {
+        mtl_image_store(r->backend, surface->image, surface->vram_addr,
+                        surface->pitch);
+    }
 
     memory_region_set_client_dirty(d->vram, surface->vram_addr,
                                    surface->pitch * surface->height,
@@ -245,6 +287,29 @@ static bool color_format_info(unsigned int color_format,
     }
 }
 
+/* The pixel size of the current render targets */
+static bool target_size(PGRAPHState *pg, unsigned int *width,
+                        unsigned int *height)
+{
+    bool swizzled = pg->surface_type == NV097_SET_SURFACE_FORMAT_TYPE_SWIZZLE;
+
+    if (swizzled) {
+        *width = 1 << pg->surface_shape.log_width;
+        *height = 1 << pg->surface_shape.log_height;
+    } else {
+        *width = pg->surface_shape.clip_width;
+        *height = pg->surface_shape.clip_height;
+    }
+    pgraph_apply_anti_aliasing_factor(pg, width, height);
+    if (!swizzled) {
+        *width += pg->surface_shape.clip_x;
+        *height += pg->surface_shape.clip_y;
+    }
+
+    return *width && *height && *width <= MAX_SURFACE_DIMENSION &&
+           *height <= MAX_SURFACE_DIMENSION;
+}
+
 /* Find or create the surface for the current color render target. */
 static MtlSurface *color_surface(NV2AState *d)
 {
@@ -253,25 +318,25 @@ static MtlSurface *color_surface(NV2AState *d)
     MtlImageFormat format;
     unsigned int bpp;
 
-    if (pg->surface_type == NV097_SET_SURFACE_FORMAT_TYPE_SWIZZLE ||
-        !color_format_info(pg->surface_shape.color_format, &format, &bpp)) {
+    bool swizzled = pg->surface_type == NV097_SET_SURFACE_FORMAT_TYPE_SWIZZLE;
+    unsigned int width, height;
+
+    if (!color_format_info(pg->surface_shape.color_format, &format, &bpp)) {
+        pgraph_mtl_note(r, "unsupported color format %u",
+                        pg->surface_shape.color_format);
+        return NULL;
+    }
+    if (!target_size(pg, &width, &height)) {
         return NULL;
     }
 
-    unsigned int width = pg->surface_shape.clip_width;
-    unsigned int height = pg->surface_shape.clip_height;
-    pgraph_apply_anti_aliasing_factor(pg, &width, &height);
-    width += pg->surface_shape.clip_x;
-    height += pg->surface_shape.clip_y;
-
     DMAObject dma = nv_dma_load(d, pg->dma_color);
     hwaddr offset = pg->surface_color.offset;
-    unsigned int pitch = pg->surface_color.pitch;
+    unsigned int pitch = swizzled ? width * bpp : pg->surface_color.pitch;
     hwaddr addr = dma.address + offset;
     size_t size = (size_t)height * pitch;
 
-    if (dma.dma_class != NV_DMA_IN_MEMORY_CLASS || !width || !height ||
-        width > MAX_SURFACE_DIMENSION || height > MAX_SURFACE_DIMENSION ||
+    if (dma.dma_class != NV_DMA_IN_MEMORY_CLASS ||
         pitch < width * bpp || pitch % bpp || addr % bpp ||
         offset + size > dma.limit + 1 ||
         addr + size > memory_region_size(d->vram)) {
@@ -280,10 +345,19 @@ static MtlSurface *color_surface(NV2AState *d)
 
     MtlSurface *surface = pgraph_mtl_surface_get(d, addr);
     if (surface) {
-        if (surface->format == format && surface->pitch == pitch &&
-            surface->width >= width && surface->height >= height) {
+        /* A swizzled layout depends on the exact size */
+        if (surface->format == format && surface->swizzled == swizzled &&
+            surface->pitch == pitch &&
+            (swizzled ? surface->width == width && surface->height == height :
+                        surface->width >= width &&
+                            surface->height >= height)) {
             return surface;
         }
+        pgraph_mtl_note(r, "target %08x changes from %ux%u pitch %u%s to "
+                        "%ux%u pitch %u%s", (unsigned)addr, surface->width,
+                        surface->height, surface->pitch,
+                        surface->swizzled ? " swizzled" : "", width, height,
+                        pitch, swizzled ? " swizzled" : "");
         evict_surface(d, surface);
     }
 
@@ -295,6 +369,10 @@ static MtlSurface *color_surface(NV2AState *d)
     MtlSurface *other, *next;
     QTAILQ_FOREACH_SAFE(other, &r->surfaces, entry, next) {
         if (overlaps(other, addr, size)) {
+            pgraph_mtl_note(r, "target %08x %ux%u pitch %u evicts overlapping "
+                            "%08x %ux%u pitch %u", (unsigned)addr, width,
+                            height, pitch, (unsigned)other->vram_addr,
+                            other->width, other->height, other->pitch);
             evict_surface(d, other);
         }
     }
@@ -307,6 +385,7 @@ static MtlSurface *color_surface(NV2AState *d)
     surface->pitch = pitch;
     surface->bytes_per_pixel = bpp;
     surface->format = format;
+    surface->swizzled = swizzled;
     surface->upload_pending = true;
     surface->frame_time = pg->frame_time;
     surface->image = image;
@@ -316,28 +395,14 @@ static MtlSurface *color_surface(NV2AState *d)
             qemu_get_cpu(0), d->vram, addr, size, &surface_access_callback, d);
     }
 
+    pgraph_mtl_note(r, "color target %08x %ux%u pitch %u bpp %u%s",
+                    (unsigned)addr, width, height, pitch, bpp,
+                    swizzled ? " swizzled" : "");
+
     QTAILQ_INSERT_HEAD(&r->surfaces, surface, entry);
     r->num_surfaces++;
     r->surface_generation++;
     return surface;
-}
-
-/* The size a render target needs to cover the surface clip */
-static bool target_size(PGRAPHState *pg, unsigned int *width,
-                        unsigned int *height)
-{
-    if (pg->surface_type == NV097_SET_SURFACE_FORMAT_TYPE_SWIZZLE) {
-        return false;
-    }
-
-    *width = pg->surface_shape.clip_width;
-    *height = pg->surface_shape.clip_height;
-    pgraph_apply_anti_aliasing_factor(pg, width, height);
-    *width += pg->surface_shape.clip_x;
-    *height += pg->surface_shape.clip_y;
-
-    return *width && *height && *width <= MAX_SURFACE_DIMENSION &&
-           *height <= MAX_SURFACE_DIMENSION;
 }
 
 static bool has_zeta_format(PGRAPHState *pg)
@@ -389,6 +454,8 @@ static MtlDepthSurface *depth_surface(NV2AState *d, unsigned int width,
         surface->width = width;
         surface->height = height;
         surface->image = image;
+        pgraph_mtl_note(r, "depth buffer %08x %ux%u", (unsigned)addr, width,
+                        height);
         QTAILQ_INSERT_HEAD(&r->depth_surfaces, surface, entry);
         r->surface_generation++;
     }
@@ -417,8 +484,6 @@ bool pgraph_mtl_bind_targets(NV2AState *d, bool want_color, bool want_zeta,
     if (want_color) {
         *color = color_surface(d);
         if (!*color) {
-            pg->mtl_renderer_state->stats.swizzled_targets +=
-                pg->surface_type == NV097_SET_SURFACE_FORMAT_TYPE_SWIZZLE;
             return false;
         }
         *width = (*color)->width;
@@ -437,6 +502,8 @@ bool pgraph_mtl_bind_targets(NV2AState *d, bool want_color, bool want_zeta,
     if (!*color && !*depth) {
         return false;
     }
+    pg->mtl_renderer_state->stats.swizzled_targets +=
+        pg->surface_type == NV097_SET_SURFACE_FORMAT_TYPE_SWIZZLE;
 
     pg->surface_binding_dim.width = *width;
     pg->surface_binding_dim.clip_x = pg->surface_shape.clip_x;
@@ -611,6 +678,7 @@ void pgraph_mtl_init_surfaces(PGRAPHState *pg)
 {
     PGRAPHMtlState *r = pg->mtl_renderer_state;
 
+    r->noted = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     QTAILQ_INIT(&r->surfaces);
     QTAILQ_INIT(&r->depth_surfaces);
     qemu_event_init(&r->downloads_complete, false);
@@ -622,6 +690,7 @@ void pgraph_mtl_finalize_surfaces(PGRAPHState *pg)
     PGRAPHMtlState *r = pg->mtl_renderer_state;
 
     pgraph_mtl_surface_flush(container_of(pg, NV2AState, pgraph));
+    g_hash_table_destroy(r->noted);
     qemu_event_destroy(&r->downloads_complete);
     qemu_event_destroy(&r->dirty_surfaces_download_complete);
 }

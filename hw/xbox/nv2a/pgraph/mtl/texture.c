@@ -598,10 +598,13 @@ static MtlCachedTexture *cached_texture(NV2AState *d, const TextureKey *key)
 static bool surface_matches(const MtlSurface *surface, const TextureShape *s,
                             uint8_t swizzle[4])
 {
+    bool linear = kelvin_color_format_info_map[s->color_format].linear;
+
+    /* The texture and the target must lay out memory the same way */
     if (s->cubemap || s->dimensionality != 2 ||
-        !kelvin_color_format_info_map[s->color_format].linear ||
-        surface->pitch != s->pitch || surface->width != s->width ||
-        surface->height != s->height) {
+        surface->swizzled == linear ||
+        (linear ? surface->pitch != s->pitch : s->border != 0) ||
+        surface->width != s->width || surface->height != s->height) {
         return false;
     }
 
@@ -685,6 +688,19 @@ static void look_up(NV2AState *d, int i, MtlTextureSlot *slot)
             /* Video memory does not hold what was drawn */
             r->stats.depth_textures++;
             return;
+        }
+    }
+
+    MtlSurface *other;
+    QTAILQ_FOREACH(other, &r->surfaces, entry) {
+        if (other->vram_addr < addr + length &&
+            addr < other->vram_addr + other->size) {
+            pgraph_mtl_note(r, "texture %08x %ux%u format 0x%x pitch %u reads "
+                            "target %08x %ux%u pitch %u%s through memory",
+                            (unsigned)addr, s.width, s.height, s.color_format,
+                            s.pitch, (unsigned)other->vram_addr, other->width,
+                            other->height, other->pitch,
+                            other->swizzled ? " swizzled" : "");
         }
     }
 

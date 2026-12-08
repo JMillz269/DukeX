@@ -31,6 +31,7 @@ final class ManicSkinTouchControlsView: UIView {
     private var lastLayoutSignature = ""
     private var controllerObservers: [NSObjectProtocol] = []
     private var activeTouches: [TouchTrackingKey: ActiveTouch] = [:]
+    private var staleTouchLink: CADisplayLink?
     private var touchControlsActive = false
 
     init?(
@@ -294,7 +295,7 @@ final class ManicSkinTouchControlsView: UIView {
         let handled: Bool
         switch touch.phase {
         case .began:
-            handled = beginTracking(key: key, point: point)
+            handled = beginTracking(key: key, point: point, uiTouch: touch)
         case .moved:
             handled = updateTracking(key: key, point: point)
         case .ended:
@@ -505,12 +506,13 @@ final class ManicSkinTouchControlsView: UIView {
     private func beginTracking(_ touch: UITouch) {
         _ = beginTracking(
             key: .ui(ObjectIdentifier(touch)),
-            point: touch.location(in: self)
+            point: touch.location(in: self),
+            uiTouch: touch
         )
     }
 
     @discardableResult
-    private func beginTracking(key: TouchTrackingKey, point: CGPoint) -> Bool {
+    private func beginTracking(key: TouchTrackingKey, point: CGPoint, uiTouch: UITouch? = nil) -> Bool {
         guard touchControlsActive,
               !isHidden,
               alpha > 0.01 else {
@@ -528,7 +530,18 @@ final class ManicSkinTouchControlsView: UIView {
             return false
         }
 
-        let activeTouch = ActiveTouch(item: item)
+        // A missed lift must not hold a control down forever.
+        releaseStaleTouches()
+        if let existing = activeTouches[key] {
+            // The same touch can be delivered by more than one route.
+            if existing.item.id == item.id {
+                return updateTracking(key: key, point: point)
+            }
+            endTracking(key: key, cancelled: true)
+        }
+
+        let activeTouch = ActiveTouch(item: item, uiTouch: uiTouch, fromUIKit: uiTouch != nil)
+        defer { updateStaleTouchLink() }
         NativeMetalDiagnostics.log(
             "SKIN_BEGIN",
             "point=\(NativeMetalDiagnostics.point(point)) item=\(describeItem(item)) activeTouches=\(activeTouches.count)"
@@ -545,6 +558,15 @@ final class ManicSkinTouchControlsView: UIView {
             activeTouches[key] = activeTouch
             updateDirectionalPad(item: item, key: key, point: point)
         case .thumbstick(let element):
+            // One finger owns a stick. The newest one wins, except that a
+            // bridged or fallback touch never displaces a real finger.
+            let owners = activeTouches.filter { $0.value.thumbstickElement == element }
+            if uiTouch == nil && owners.values.contains(where: { $0.fromUIKit }) {
+                return true
+            }
+            for owner in owners.keys {
+                activeTouches.removeValue(forKey: owner)
+            }
             activeTouches[key] = activeTouch
             playTouchHaptic()
             updateThumbstick(item: item, element: element, point: point)
@@ -590,6 +612,7 @@ final class ManicSkinTouchControlsView: UIView {
             return false
         }
 
+        defer { updateStaleTouchLink() }
         NativeMetalDiagnostics.log(
             "SKIN_END",
             "cancelled=\(cancelled ? 1 : 0) item=\(describeItem(activeTouch.item)) activeTouches=\(activeTouches.count)"
@@ -673,12 +696,35 @@ final class ManicSkinTouchControlsView: UIView {
         }
         activeTouches.removeAll()
         controllerBridge.releaseAllInputs()
+        updateStaleTouchLink()
+    }
+
+    /// Releases controls whose finger has lifted without us being told.
+    @objc private func releaseStaleTouches() {
+        let stale = activeTouches.filter { $0.value.isStale }.map { $0.key }
+        for key in stale {
+            NSLog("DukeX touch: released a control whose touch had already ended")
+            endTracking(key: key, cancelled: true)
+        }
+    }
+
+    /// Checks for stale touches a few times a second while any control is held.
+    private func updateStaleTouchLink() {
+        if activeTouches.isEmpty {
+            staleTouchLink?.invalidate()
+            staleTouchLink = nil
+        } else if staleTouchLink == nil {
+            let link = CADisplayLink(target: self, selector: #selector(releaseStaleTouches))
+            link.preferredFramesPerSecond = 4
+            link.add(to: .main, forMode: .common)
+            staleTouchLink = link
+        }
     }
 
     private func updateDirectionalPad(item: ManicSkinResolvedItem, key: TouchTrackingKey, point: CGPoint) {
         let previousInputs = activeTouches[key]?.directionalInputs ?? []
         let nextInputs = directionalPadInputs(for: item, point: point)
-        activeTouches[key] = ActiveTouch(item: item, directionalInputs: nextInputs)
+        activeTouches[key]?.directionalInputs = nextInputs
 
         let newlyPressedInputs = nextInputs.subtracting(previousInputs)
         for input in newlyPressedInputs {
@@ -878,6 +924,25 @@ final class ManicSkinTouchControlsView: UIView {
 private struct ActiveTouch {
     let item: ManicSkinResolvedItem
     var directionalInputs = Set<String>()
+    weak var uiTouch: UITouch?
+    var fromUIKit = false
+
+    var isStale: Bool {
+        guard fromUIKit else {
+            return false
+        }
+        guard let uiTouch else {
+            return true
+        }
+        return uiTouch.phase == .ended || uiTouch.phase == .cancelled
+    }
+
+    var thumbstickElement: String? {
+        if case .thumbstick(let element) = item.kind {
+            return element
+        }
+        return nil
+    }
 }
 
 struct ManicSkinFallbackTarget {
