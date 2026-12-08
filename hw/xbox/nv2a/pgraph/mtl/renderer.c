@@ -1,9 +1,9 @@
 /*
  * Geforce NV2A PGRAPH Metal Renderer
  *
- * Phase 1 of the native Metal backend: it consumes guest GPU work without
- * drawing it and shows a solid color, to prove that the renderer can start
- * and reach the screen. The color pulses as the guest finishes frames.
+ * Phase 2 of the native Metal backend: color surfaces, color clears, image
+ * blits and showing the guest framebuffer. Draws are counted but not yet
+ * rendered. A small pulsing square marks that this renderer is active.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -11,12 +11,9 @@
  * version 2 of the License, or (at your option) any later version.
  */
 
-#include "qemu/osdep.h"
-#include "qemu/thread.h"
+#include "renderer.h"
 #include "qapi/error.h"
-#include "hw/hw.h"
-#include "hw/xbox/nv2a/nv2a_int.h"
-#include "presenter.h"
+#include "ui/xemu-widescreen.h"
 
 bool xemu_ios_vulkan_presenter_enabled(void);
 void *xemu_ios_get_metal_layer(void);
@@ -24,55 +21,167 @@ void *xemu_ios_get_metal_layer(void);
 #define STATS_INTERVAL_US (5 * G_USEC_PER_SEC)
 #define PULSE_PERIOD_FLIPS 120
 
-/* All fields are only touched from the PFIFO thread. */
-struct PGRAPHMtlState {
-    MtlPresenter *presenter;
-    uint64_t guest_flips;
-
-    /* Counts since the last statistics line. */
-    int64_t stats_start_us;
-    unsigned presents;
-    unsigned failed_presents;
-    unsigned flips;
-    unsigned draws;
-    unsigned clears;
-};
-
 static void pgraph_mtl_log_stats(PGRAPHMtlState *r)
 {
+    MtlStats *s = &r->stats;
     int64_t now = g_get_monotonic_time();
-    int64_t elapsed = now - r->stats_start_us;
+    int64_t elapsed = now - s->start_us;
 
     if (elapsed < STATS_INTERVAL_US) {
         return;
     }
 
     double seconds = elapsed / (double)G_USEC_PER_SEC;
+    unsigned int attempts = s->presents + s->failed_presents;
+
     fprintf(stderr,
             "xemu_ios: metal: %.1fs presents=%.1f/s guest_flips=%.1f/s "
-            "draws=%u clears=%u failed_presents=%u\n",
-            seconds, r->presents / seconds, r->flips / seconds,
-            r->draws, r->clears, r->failed_presents);
+            "draws=%u clears=%u skipped_clears=%u blits=%u surfaces=%u "
+            "failed_presents=%u\n",
+            seconds, s->presents / seconds, s->flips / seconds, s->draws,
+            s->clears, s->skipped_clears, s->blits, r->num_surfaces,
+            s->failed_presents);
+    fprintf(stderr,
+            "xemu_ios: metal: present_block=%.1f%% (avg %.2fms) "
+            "uploads=%u/%.0fms downloads=%u/%.0fms flip_wait=%.0fms "
+            "vram_presents=%u blank_presents=%u\n",
+            100.0 * s->present_us / elapsed,
+            attempts ? s->present_us / 1000.0 / attempts : 0.0,
+            s->uploads, s->upload_us / 1000.0,
+            s->downloads, s->download_us / 1000.0,
+            s->flip_wait_us / 1000.0,
+            s->vram_presents, s->blank_presents);
 
-    r->stats_start_us = now;
-    r->presents = r->failed_presents = r->flips = r->draws = r->clears = 0;
+    memset(s, 0, sizeof(*s));
+    s->start_us = now;
+}
+
+/*
+ * The guest may show a framebuffer that nothing rendered to, for example one
+ * written by the CPU. Copy it out of video memory.
+ */
+static MtlImage *framebuffer_from_vram(NV2AState *d, unsigned int pitch,
+                                       unsigned int *width_out,
+                                       unsigned int *height_out)
+{
+    PGRAPHMtlState *r = d->pgraph.mtl_renderer_state;
+    MtlImageFormat format;
+    unsigned int bytes_per_pixel;
+
+    switch (d->vga.get_bpp(&d->vga)) {
+    case 32:
+        format = MTL_IMAGE_BGRA8;
+        bytes_per_pixel = 4;
+        break;
+    case 16:
+        format = MTL_IMAGE_B5G6R5;
+        bytes_per_pixel = 2;
+        break;
+    case 15:
+        format = MTL_IMAGE_BGR5A1;
+        bytes_per_pixel = 2;
+        break;
+    default:
+        return NULL;
+    }
+
+    int width = 0, height = 0;
+    d->vga.get_resolution(&d->vga, &width, &height);
+
+    /* Interlaced mode, used only in 1080i */
+    if (d->vga.cr[NV_PRMCIO_INTERLACE_MODE] !=
+        NV_PRMCIO_INTERLACE_MODE_DISABLED) {
+        height *= 2;
+    }
+
+    hwaddr addr = d->pcrtc.start;
+    if (!addr || width <= 0 || height <= 0 || width > 4096 || height > 4096 ||
+        pitch < width * bytes_per_pixel || pitch % bytes_per_pixel ||
+        addr % bytes_per_pixel ||
+        addr + (hwaddr)pitch * height > memory_region_size(d->vram)) {
+        return NULL;
+    }
+
+    if (!r->vram_image || r->vram_image_format != format ||
+        r->vram_image_width != (unsigned int)width ||
+        r->vram_image_height != (unsigned int)height) {
+        mtl_image_destroy(r->vram_image);
+        r->vram_image = mtl_image_create(r->backend, format, width, height);
+        r->vram_image_format = format;
+        r->vram_image_width = width;
+        r->vram_image_height = height;
+    }
+    if (!r->vram_image) {
+        return NULL;
+    }
+
+    mtl_image_load(r->backend, r->vram_image, addr, pitch);
+    *width_out = width;
+    *height_out = height;
+    return r->vram_image;
+}
+
+static float display_aspect(unsigned int width, unsigned int height)
+{
+    const char *env = getenv("XEMU_IOS_PRESENTER_ASPECT");
+
+    if (env) {
+        if (!strcmp(env, "16:9")) {
+            return 16.0f / 9.0f;
+        }
+        if (!strcmp(env, "4:3")) {
+            return 4.0f / 3.0f;
+        }
+        if (!strcmp(env, "native") && width && height) {
+            return width / (float)height;
+        }
+    }
+    return xemu_get_widescreen() ? 16.0f / 9.0f : 4.0f / 3.0f;
 }
 
 static void pgraph_mtl_present(NV2AState *d)
 {
-    PGRAPHMtlState *r = d->pgraph.mtl_renderer_state;
+    PGRAPHState *pg = &d->pgraph;
+    PGRAPHMtlState *r = pg->mtl_renderer_state;
+    int64_t start = g_get_monotonic_time();
+
+    VGADisplayParams params;
+    d->vga.get_params(&d->vga, &params);
+
+    MtlImage *image = NULL;
+    unsigned int width = 0, height = 0;
+    bool from_vram = false;
+
+    MtlSurface *surface = pgraph_mtl_surface_get_within(
+        d, d->pcrtc.start + params.line_offset);
+    if (surface) {
+        surface->frame_time = pg->frame_time;
+        pgraph_mtl_surface_upload_if_pending(d, surface);
+        image = surface->image;
+        width = surface->width;
+        height = surface->height;
+    } else {
+        image = framebuffer_from_vram(d, params.line_offset, &width, &height);
+        from_vram = image != NULL;
+    }
 
     /* Triangle wave from 0.4 to 1.0 and back, driven by guest frames. */
-    unsigned step = r->guest_flips % PULSE_PERIOD_FLIPS;
-    unsigned half = PULSE_PERIOD_FLIPS / 2;
-    double level = 0.4 + 0.6 * (step < half ? step : PULSE_PERIOD_FLIPS - step)
-                             / (double)half;
+    unsigned int step = r->guest_flips % PULSE_PERIOD_FLIPS;
+    unsigned int half = PULSE_PERIOD_FLIPS / 2;
+    float level = 0.4f + 0.6f * (step < half ? step : PULSE_PERIOD_FLIPS - step)
+                             / (float)half;
 
-    if (mtl_presenter_clear(r->presenter, 0.35 * level, 0.05, 0.6 * level)) {
-        r->presents++;
+    if (mtl_backend_present(r->backend, image, display_aspect(width, height),
+                            level)) {
+        r->stats.presents++;
+        r->stats.vram_presents += from_vram;
+        r->stats.blank_presents += image == NULL;
     } else {
-        r->failed_presents++;
+        r->stats.failed_presents++;
     }
+
+    /* Includes the wait for a drawable and for the GPU */
+    r->stats.present_us += g_get_monotonic_time() - start;
     pgraph_mtl_log_stats(r);
 }
 
@@ -85,16 +194,27 @@ static void pgraph_mtl_sync(NV2AState *d)
 
 static void pgraph_mtl_flush(NV2AState *d)
 {
+    pgraph_mtl_surface_flush(d);
     qatomic_set(&d->pgraph.flush_pending, false);
     qemu_event_set(&d->pgraph.flush_complete);
 }
 
 static void pgraph_mtl_process_pending(NV2AState *d)
 {
-    if (qatomic_read(&d->pgraph.sync_pending) ||
+    PGRAPHMtlState *r = d->pgraph.mtl_renderer_state;
+
+    if (qatomic_read(&r->downloads_pending) ||
+        qatomic_read(&r->download_dirty_surfaces_pending) ||
+        qatomic_read(&d->pgraph.sync_pending) ||
         qatomic_read(&d->pgraph.flush_pending)) {
         qemu_mutex_unlock(&d->pfifo.lock);
         qemu_mutex_lock(&d->pgraph.lock);
+        if (qatomic_read(&r->downloads_pending)) {
+            pgraph_mtl_process_pending_downloads(d);
+        }
+        if (qatomic_read(&r->download_dirty_surfaces_pending)) {
+            pgraph_mtl_download_dirty_surfaces(d);
+        }
         if (qatomic_read(&d->pgraph.sync_pending)) {
             pgraph_mtl_sync(d);
         }
@@ -130,26 +250,27 @@ static void pgraph_mtl_clear_report_value(NV2AState *d)
 {
 }
 
-static void pgraph_mtl_clear_surface(NV2AState *d, uint32_t parameter)
-{
-    d->pgraph.mtl_renderer_state->clears++;
-}
-
 static void pgraph_mtl_draw_begin(NV2AState *d)
 {
 }
 
 static void pgraph_mtl_draw_end(NV2AState *d)
 {
-    d->pgraph.mtl_renderer_state->draws++;
+    d->pgraph.mtl_renderer_state->stats.draws++;
 }
 
 static void pgraph_mtl_flip_stall(NV2AState *d)
 {
     PGRAPHMtlState *r = d->pgraph.mtl_renderer_state;
 
+    int64_t start = g_get_monotonic_time();
+    mtl_backend_wait(r->backend);
+    r->stats.flip_wait_us += g_get_monotonic_time() - start;
+
+    pgraph_mtl_expire_surfaces(d);
+
     r->guest_flips++;
-    r->flips++;
+    r->stats.flips++;
 }
 
 static void pgraph_mtl_flush_draw(NV2AState *d)
@@ -161,16 +282,25 @@ static void pgraph_mtl_get_report(NV2AState *d, uint32_t parameter)
     pgraph_write_zpass_pixel_cnt_report(d, parameter, 0);
 }
 
-static void pgraph_mtl_image_blit(NV2AState *d)
+static void pgraph_mtl_blit(NV2AState *d)
 {
+    d->pgraph.mtl_renderer_state->stats.blits++;
+    pgraph_mtl_image_blit(d);
 }
 
 static void pgraph_mtl_pre_savevm_trigger(NV2AState *d)
 {
+    PGRAPHMtlState *r = d->pgraph.mtl_renderer_state;
+
+    qemu_event_reset(&r->dirty_surfaces_download_complete);
+    qatomic_set(&r->download_dirty_surfaces_pending, true);
 }
 
 static void pgraph_mtl_pre_savevm_wait(NV2AState *d)
 {
+    PGRAPHMtlState *r = d->pgraph.mtl_renderer_state;
+
+    qemu_event_wait(&r->dirty_surfaces_download_complete);
 }
 
 static void pgraph_mtl_pre_shutdown_trigger(NV2AState *d)
@@ -188,6 +318,7 @@ static void pgraph_mtl_process_pending_reports(NV2AState *d)
 static void pgraph_mtl_surface_update(NV2AState *d, bool upload,
                                       bool color_write, bool zeta_write)
 {
+    /* Surfaces are bound when cleared; draws are not rendered yet. */
 }
 
 /* On failure PGRAPH falls back to the default renderer. */
@@ -202,28 +333,36 @@ static void pgraph_mtl_init(NV2AState *d, Error **errp)
     }
 
     const char *error = NULL;
-    MtlPresenter *presenter =
-        mtl_presenter_create(xemu_ios_get_metal_layer(), &error);
-    if (!presenter) {
+    MtlBackend *backend = mtl_backend_create(xemu_ios_get_metal_layer(),
+                                             d->vram_ptr,
+                                             memory_region_size(d->vram),
+                                             &error);
+    if (!backend) {
         error_setg(errp, "%s", error);
         return;
     }
 
     PGRAPHMtlState *r = g_new0(PGRAPHMtlState, 1);
-    r->presenter = presenter;
-    r->stats_start_us = g_get_monotonic_time();
+    r->backend = backend;
+    r->stats.start_us = g_get_monotonic_time();
     pg->mtl_renderer_state = r;
+    pgraph_mtl_init_surfaces(pg);
 }
 
 static void pgraph_mtl_finalize(NV2AState *d)
 {
     PGRAPHState *pg = &d->pgraph;
+    PGRAPHMtlState *r = pg->mtl_renderer_state;
 
-    if (pg->mtl_renderer_state) {
-        mtl_presenter_destroy(pg->mtl_renderer_state->presenter);
-        g_free(pg->mtl_renderer_state);
-        pg->mtl_renderer_state = NULL;
+    if (!r) {
+        return;
     }
+
+    pgraph_mtl_finalize_surfaces(pg);
+    mtl_image_destroy(r->vram_image);
+    mtl_backend_destroy(r->backend);
+    g_free(r);
+    pg->mtl_renderer_state = NULL;
 }
 
 static PGRAPHRenderer pgraph_mtl_renderer = {
@@ -239,7 +378,7 @@ static PGRAPHRenderer pgraph_mtl_renderer = {
         .flip_stall = pgraph_mtl_flip_stall,
         .flush_draw = pgraph_mtl_flush_draw,
         .get_report = pgraph_mtl_get_report,
-        .image_blit = pgraph_mtl_image_blit,
+        .image_blit = pgraph_mtl_blit,
         .pre_savevm_trigger = pgraph_mtl_pre_savevm_trigger,
         .pre_savevm_wait = pgraph_mtl_pre_savevm_wait,
         .pre_shutdown_trigger = pgraph_mtl_pre_shutdown_trigger,

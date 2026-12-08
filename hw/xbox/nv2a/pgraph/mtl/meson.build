@@ -1,7 +1,9 @@
 specific_ss.add([
 	dependency('appleframeworks', modules: ['Foundation', 'Metal', 'QuartzCore']),
 	files(
-		'presenter.m',
+		'backend.m',
+		'blit.c',
 		'renderer.c',
+		'surface.c',
 		)
 	])
