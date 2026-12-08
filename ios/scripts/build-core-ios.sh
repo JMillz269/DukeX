@@ -80,6 +80,21 @@ export PKG_CONFIG_SYSROOT_DIR="/"
 export AR RANLIB NM STRIP PKG_CONFIG
 
 mkdir -p "${BUILD_DIR}"
+
+# Meson only knows this target as "darwin" and passes that on to CMake, which
+# would build SDL and the other CMake subprojects as macOS software. Name the
+# real platform so they use the iOS SDK, UIKit and the iOS drivers.
+CMAKE_MACHINE_FILE="${BUILD_DIR}/ios-cmake.ini"
+cat > "${CMAKE_MACHINE_FILE}" <<EOF
+[cmake]
+CMAKE_SYSTEM_NAME = 'iOS'
+CMAKE_OSX_SYSROOT = '${SDKROOT}'
+CMAKE_OSX_ARCHITECTURES = 'arm64'
+CMAKE_OSX_DEPLOYMENT_TARGET = '${IOS_DEPLOYMENT_TARGET}'
+CMAKE_MACOSX_BUNDLE = 'OFF'
+EOF
+export XEMU_MESON_EXTRA_MACHINE_FILE="${CMAKE_MACHINE_FILE}"
+
 cd "${BUILD_DIR}"
 
 "${SOURCE_DIR}/configure" \

@@ -1970,6 +1970,9 @@ if test "$skip_meson" = no; then
   fi
   mv $cross config-meson.cross
   meson_add_machine_file config-meson.cross
+  if test -n "$XEMU_MESON_EXTRA_MACHINE_FILE"; then
+    meson_add_machine_file "$XEMU_MESON_EXTRA_MACHINE_FILE"
+  fi
   if test -f "$source_path/configs/meson/$host_os.txt"; then
     meson_add_machine_file $source_path/configs/meson/$host_os.txt
   fi
@@ -2059,6 +2062,7 @@ preserve_env SMBD
 preserve_env STRIP
 preserve_env WIDL
 preserve_env WINDRES
+preserve_env XEMU_MESON_EXTRA_MACHINE_FILE
 preserve_env WINDMC
 
 printf "exec" >>config.status
