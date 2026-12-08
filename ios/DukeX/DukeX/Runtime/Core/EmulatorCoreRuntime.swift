@@ -623,6 +623,7 @@ final class EmulatorCoreRuntime: ObservableObject {
             ("XEMU_IOS_DMA_TRACE", "0"),
             ("XEMU_IOS_COROUTINE_TRACE", "0"),
             ("XEMU_IOS_VK_SUBMIT_TRACE", "0"),
+            ("XEMU_IOS_GPU_WAIT_STATS", "1"),
             ("XEMU_IOS_RR_RETURN_TRACE", "0"),
             ("XEMU_IOS_IDE_TRACE", "0"),
             ("XEMU_IOS_PVIDEO_TRACE", xboxCameraEnabled ? "1" : "0"),

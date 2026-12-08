@@ -658,7 +658,9 @@ enum PresentPacingMode: String, CaseIterable, Identifiable {
     var presentFPS: String {
         switch self {
         case .speed, .smooth:
-            return "0"
+            // Cap the presenter loop at the fastest display refresh. With no
+            // cap it re-presents as fast as it can and only adds heat.
+            return "120"
         case .accurate:
             return "60"
         }

@@ -1,0 +1,41 @@
+version: 2.1
+
+jobs:
+  build-ios:
+    macos:
+      xcode: "26.4.1"
+    resource_class: m4pro.medium
+    environment:
+      DUKEX_DEPS_DIR: /Users/distiller/dukex-deps
+    steps:
+      - checkout
+      - restore_cache:
+          keys:
+            - deps-v1-{{ checksum "ios/ci/install-deps.sh" }}-{{ checksum "ios/ci/triplets/arm64-ios.cmake" }}
+      - run:
+          name: Install dependencies
+          command: ios/ci/install-deps.sh
+          no_output_timeout: 30m
+      - save_cache:
+          key: deps-v1-{{ checksum "ios/ci/install-deps.sh" }}-{{ checksum "ios/ci/triplets/arm64-ios.cmake" }}
+          paths:
+            - /Users/distiller/dukex-deps
+            - /Users/distiller/.cache/vcpkg
+      - run:
+          name: Build IPA
+          command: ios/ci/build-ipa.sh
+          no_output_timeout: 30m
+      - run:
+          name: Collect build logs
+          when: on_fail
+          command: |
+            mkdir -p build-artifacts/logs
+            cp build-ios-arm64/meson-logs/meson-log.txt build-ios-arm64/config.log build-artifacts/logs/ 2>/dev/null || true
+            cp "$DUKEX_DEPS_DIR"/vcpkg/buildtrees/*/*.log build-artifacts/logs/ 2>/dev/null || true
+      - store_artifacts:
+          path: build-artifacts
+
+workflows:
+  ios:
+    jobs:
+      - build-ios

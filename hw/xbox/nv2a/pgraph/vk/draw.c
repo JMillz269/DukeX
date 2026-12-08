@@ -1478,6 +1478,74 @@ const enum NV2A_PROF_COUNTERS_ENUM finish_reason_to_counter_enum[] = {
     [VK_FINISH_REASON_STALLED] = NV2A_PROF_FINISH_STALLED,
 };
 
+#ifdef CONFIG_IOS
+/*
+ * Baseline measurement: how long the PFIFO thread blocks on the GPU, and why.
+ * Prints a summary to the launch log about every five seconds.
+ */
+static void ios_record_gpu_wait(FinishReason reason, gint64 wait_us)
+{
+    static const char *const names[] = {
+        [VK_FINISH_REASON_VERTEX_BUFFER_DIRTY] = "vertex_dirty",
+        [VK_FINISH_REASON_SURFACE_CREATE] = "surface_create",
+        [VK_FINISH_REASON_SURFACE_DOWN] = "surface_download",
+        [VK_FINISH_REASON_NEED_BUFFER_SPACE] = "buffer_space",
+        [VK_FINISH_REASON_FRAMEBUFFER_DIRTY] = "framebuffer_dirty",
+        [VK_FINISH_REASON_PRESENTING] = "presenting",
+        [VK_FINISH_REASON_FLIP_STALL] = "flip_stall",
+        [VK_FINISH_REASON_FLUSH] = "flush",
+        [VK_FINISH_REASON_STALLED] = "report_stall",
+    };
+    static uint64_t count[ARRAY_SIZE(names)];
+    static gint64 total_us[ARRAY_SIZE(names)];
+    static gint64 window_start_us;
+
+    count[reason]++;
+    total_us[reason] += wait_us;
+
+    gint64 now = g_get_monotonic_time();
+    if (!window_start_us) {
+        window_start_us = now;
+        return;
+    }
+
+    gint64 window_us = now - window_start_us;
+    if (window_us < 5 * G_USEC_PER_SEC) {
+        return;
+    }
+
+    gint64 all_us = 0;
+    for (int i = 0; i < ARRAY_SIZE(names); i++) {
+        all_us += total_us[i];
+    }
+    fprintf(stderr, "xemu_ios: gpu wait: %.1f%% of %.1fs",
+            100.0 * all_us / window_us, window_us / 1e6);
+    for (int i = 0; i < ARRAY_SIZE(names); i++) {
+        if (count[i]) {
+            fprintf(stderr, " %s=%" PRIu64 "x/%.1fms", names[i], count[i],
+                    total_us[i] / 1000.0);
+        }
+    }
+    fputc('\n', stderr);
+
+    memset(count, 0, sizeof(count));
+    memset(total_us, 0, sizeof(total_us));
+    window_start_us = now;
+}
+
+static bool ios_gpu_wait_stats_enabled(void)
+{
+    static int enabled = -1;
+
+    if (enabled < 0) {
+        const char *env = getenv("XEMU_IOS_GPU_WAIT_STATS");
+        enabled = env && !strcmp(env, "1");
+    }
+
+    return enabled;
+}
+#endif
+
 void pgraph_vk_finish(PGRAPHState *pg, FinishReason finish_reason)
 {
     PGRAPHVkState *r = pg->vk_renderer_state;
@@ -1564,9 +1632,17 @@ void pgraph_vk_finish(PGRAPHState *pg, FinishReason finish_reason)
             check_budget = true;
         }
 
+#ifdef CONFIG_IOS
+        gint64 wait_start_us =
+            ios_gpu_wait_stats_enabled() ? g_get_monotonic_time() : 0;
+#endif
         VK_CHECK(vkWaitForFences(r->device, 1, &r->command_buffer_fence,
                                  VK_TRUE, UINT64_MAX));
 #ifdef CONFIG_IOS
+        if (ios_gpu_wait_stats_enabled()) {
+            ios_record_gpu_wait(finish_reason,
+                                g_get_monotonic_time() - wait_start_us);
+        }
         if (ios_log_submit) {
             IOS_VK_LOG("finish wait complete #%u check_budget=%d",
                        r->submit_count, check_budget);

@@ -44,6 +44,8 @@ COMMON_FLAGS=(
   "-target" "${TARGET}"
   "-isysroot" "${SDKROOT}"
   "-miphoneos-version-min=${IOS_DEPLOYMENT_TARGET}"
+  # DukeX requires A14 or newer, so tune for it (includes LSE atomics).
+  "-mcpu=apple-a14"
   "-I${MOLTENVK_ROOT}/include"
   "-DVK_ENABLE_BETA_EXTENSIONS=1"
   "-DVK_USE_PLATFORM_METAL_EXT=1"
