@@ -65,7 +65,7 @@ if ! "${DEPS_DIR}/vcpkg/vcpkg" install \
     --triplet arm64-ios \
     --overlay-triplets="${SOURCE_DIR}/ios/ci/triplets" \
     --overlay-ports="${SOURCE_DIR}/ios/ci/ports" \
-    glib pixman libepoxy nlohmann-json libpcap libsamplerate zlib; then
+    glib pixman libepoxy nlohmann-json libsamplerate zlib; then
   print_vcpkg_failure
   exit 1
 fi

@@ -2450,7 +2450,12 @@ if vulkan.found()
                                      dependencies: vulkan)
 endif
 
-if host_os == 'windows'
+# Bridged networking needs raw packet access, which iOS apps do not get, and
+# libpcap does not build against the iOS SDK.
+have_pcap = not host_is_ios
+if not have_pcap
+  libpcap = not_found
+elif host_os == 'windows'
   libpcap = declare_dependency(include_directories: 'winpcap-loader/include',
                                link_args: ['-lws2_32'])
 else
@@ -2668,6 +2673,7 @@ config_host_data.set('CONFIG_CAPSTONE', capstone.found())
 config_host_data.set('CONFIG_COCOA', cocoa.found())
 config_host_data.set('CONFIG_DARWIN', host_os == 'darwin')
 config_host_data.set('CONFIG_IOS', host_is_ios)
+config_host_data.set('CONFIG_PCAP', have_pcap)
 config_host_data.set('CONFIG_FDT', fdt.found())
 config_host_data.set('CONFIG_FUZZ', get_option('fuzzing'))
 config_host_data.set('CONFIG_GCOV', get_option('b_coverage'))

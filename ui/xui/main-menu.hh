@@ -29,7 +29,9 @@
 #include "ui/xemu-input.h"
 
 extern "C" {
+#ifdef CONFIG_PCAP
 #include "net/pcap.h"
+#endif
 #undef snprintf  // FIXME
 }
 
@@ -76,6 +78,7 @@ public:
     void Draw() override;
 };
 
+#ifdef CONFIG_PCAP
 class NetworkInterface
 {
 public:
@@ -98,6 +101,7 @@ public:
     void Select(NetworkInterface &iface);
     bool IsCurrent(NetworkInterface &iface);
 };
+#endif
 
 class MainMenuNetworkView : public virtual MainMenuTabView
 {
@@ -105,7 +109,9 @@ protected:
     char remote_addr[64];
     char local_addr[64];
     bool should_refresh;
+#ifdef CONFIG_PCAP
     std::unique_ptr<NetworkInterfaceManager> iface_mgr;
+#endif
 
 public:
     MainMenuNetworkView();
