@@ -42,6 +42,10 @@ static NSString *const shader_source =
      "    return float4(image.sample(s, in.uv).rgb, 1.0);\n"
      "}\n";
 
+struct MtlShader {
+    id<MTLFunction> function;
+};
+
 struct MtlImage {
     id<MTLTexture> texture;
     MtlImageFormat format;
@@ -364,6 +368,96 @@ void mtl_image_clear(MtlBackend *backend, MtlImage *image, unsigned int x,
 
         [encoder endEncoding];
         submit(backend, commands);
+    }
+}
+
+MtlShader *mtl_shader_create(MtlBackend *backend, const char *msl, char *error,
+                             size_t error_size)
+{
+    @autoreleasepool {
+        MTLCompileOptions *options = [[MTLCompileOptions alloc] init];
+        /* Guest shaders depend on infinities and NaNs behaving */
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        options.fastMathEnabled = NO;
+#pragma clang diagnostic pop
+
+        NSError *compile_error = nil;
+        id<MTLLibrary> library = [backend->device
+            newLibraryWithSource:[NSString stringWithUTF8String:msl]
+                         options:options
+                           error:&compile_error];
+        [options release];
+
+        id<MTLFunction> function = [library newFunctionWithName:@"main0"];
+        [library release];
+
+        if (!function) {
+            snprintf(error, error_size, "%s",
+                     compile_error ?
+                         compile_error.localizedDescription.UTF8String :
+                         "no entry point");
+            return NULL;
+        }
+
+        MtlShader *shader = calloc(1, sizeof(*shader));
+        shader->function = function;
+        return shader;
+    }
+}
+
+void mtl_shader_destroy(MtlShader *shader)
+{
+    if (!shader) {
+        return;
+    }
+
+    [shader->function release];
+    free(shader);
+}
+
+bool mtl_shader_link_check(MtlBackend *backend, MtlShader *vertex,
+                           MtlShader *fragment, unsigned int float_attrs,
+                           unsigned int int_attrs, char *error,
+                           size_t error_size)
+{
+    @autoreleasepool {
+        MTLVertexDescriptor *layout = [MTLVertexDescriptor vertexDescriptor];
+        for (unsigned int i = 0; i < 16; i++) {
+            bool is_int = int_attrs & (1u << i);
+            if (!is_int && !(float_attrs & (1u << i))) {
+                continue;
+            }
+            layout.attributes[i].format =
+                is_int ? MTLVertexFormatInt : MTLVertexFormatFloat4;
+            layout.attributes[i].offset = 0;
+            layout.attributes[i].bufferIndex = i;
+            layout.layouts[i].stride = 16;
+        }
+
+        MTLRenderPipelineDescriptor *desc =
+            [[MTLRenderPipelineDescriptor alloc] init];
+        desc.vertexFunction = vertex->function;
+        desc.fragmentFunction = fragment->function;
+        desc.vertexDescriptor = layout;
+        desc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+        desc.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+        desc.stencilAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+
+        NSError *link_error = nil;
+        id<MTLRenderPipelineState> pipeline =
+            [backend->device newRenderPipelineStateWithDescriptor:desc
+                                                            error:&link_error];
+        [desc release];
+
+        if (!pipeline) {
+            snprintf(error, error_size, "%s",
+                     link_error.localizedDescription.UTF8String);
+            return false;
+        }
+
+        [pipeline release];
+        return true;
     }
 }
 

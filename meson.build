@@ -2405,6 +2405,7 @@ endif
 
 vulkan = not_found
 libglslang = not_found
+spirv_cross = not_found
 
 if host_os == 'windows'
   vulkan = declare_dependency(compile_args: ['-DVK_USE_PLATFORM_WIN32_KHR'])
@@ -2458,6 +2459,28 @@ if vulkan.found()
   spirv_reflect = declare_dependency(include_directories: spirv_reflect_subproj.include_directories('spirv-reflect-static'),
                                      link_with: spirv_reflect_subproj.target('spirv-reflect-static'),
                                      dependencies: vulkan)
+
+  # The Metal renderer translates its shaders from SPIR-V to MSL.
+  if host_is_ios
+    spirv_cross_opts = cmake.subproject_options()
+    spirv_cross_opts.add_cmake_defines({
+      'SPIRV_CROSS_CLI': false,
+      'SPIRV_CROSS_ENABLE_TESTS': false,
+      'SPIRV_CROSS_ENABLE_HLSL': false,
+      'SPIRV_CROSS_ENABLE_CPP': false,
+      'SPIRV_CROSS_ENABLE_REFLECT': false,
+      'SPIRV_CROSS_ENABLE_UTIL': false,
+      'SPIRV_CROSS_SKIP_INSTALL': true,
+    })
+    spirv_cross_subproj = cmake.subproject('SPIRV-Cross', options: spirv_cross_opts)
+    spirv_cross = declare_dependency(link_with: [
+          spirv_cross_subproj.target('spirv-cross-c'),
+          spirv_cross_subproj.target('spirv-cross-msl'),
+          spirv_cross_subproj.target('spirv-cross-glsl'),
+          spirv_cross_subproj.target('spirv-cross-core'),
+        ], include_directories: spirv_cross_subproj.include_directories('spirv-cross-c')
+      )
+  endif
 endif
 
 # Bridged networking needs raw packet access, which iOS apps do not get, and

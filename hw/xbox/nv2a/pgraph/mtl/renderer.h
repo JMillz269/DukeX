@@ -45,6 +45,9 @@ typedef struct MtlStats {
     unsigned int draws, clears, skipped_clears, blits;
     unsigned int uploads, downloads;
     int64_t upload_us, download_us;
+    unsigned int shader_states, vertex_shaders, fragment_shaders;
+    unsigned int failed_shaders, failed_links, geometry_states;
+    int64_t shader_us;
 } MtlStats;
 
 /*
@@ -66,6 +69,14 @@ struct PGRAPHMtlState {
     MtlImageFormat vram_image_format;
     unsigned int vram_image_width, vram_image_height;
 
+    /* Every shader state seen, and the shaders built for them */
+    GHashTable *shader_states;
+    GHashTable *vertex_shaders;
+    GHashTable *fragment_shaders;
+    const struct ShaderState *shader_state; /* Current, owned by the table */
+    unsigned int total_failed_shaders, total_failed_links;
+    unsigned int logged_shader_failures;
+
     uint64_t guest_flips;
     MtlStats stats;
 };
@@ -82,6 +93,11 @@ void pgraph_mtl_process_pending_downloads(NV2AState *d);
 void pgraph_mtl_download_dirty_surfaces(NV2AState *d);
 void pgraph_mtl_expire_surfaces(NV2AState *d);
 void pgraph_mtl_surface_flush(NV2AState *d);
+
+/* shaders.c */
+void pgraph_mtl_init_shaders(PGRAPHState *pg);
+void pgraph_mtl_finalize_shaders(PGRAPHState *pg);
+void pgraph_mtl_prepare_draw_shaders(NV2AState *d);
 
 /* blit.c */
 void pgraph_mtl_image_blit(NV2AState *d);

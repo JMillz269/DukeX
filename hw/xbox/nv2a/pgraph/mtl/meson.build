@@ -1,9 +1,13 @@
 specific_ss.add([
 	dependency('appleframeworks', modules: ['Foundation', 'Metal', 'QuartzCore']),
+	libglslang,
+	spirv_cross,
 	files(
 		'backend.m',
 		'blit.c',
 		'renderer.c',
+		'shaders.c',
 		'surface.c',
+		'translate.c',
 		)
 	])

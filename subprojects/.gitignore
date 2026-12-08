@@ -28,6 +28,7 @@
 
 glslang
 SPIRV-Reflect
+SPIRV-Cross
 volk
 VulkanMemoryAllocator
 nv2a_vsh_cpu

@@ -18,6 +18,7 @@
 
 typedef struct MtlBackend MtlBackend;
 typedef struct MtlImage MtlImage;
+typedef struct MtlShader MtlShader;
 
 typedef enum MtlImageFormat {
     MTL_IMAGE_BGRA8,
@@ -62,6 +63,23 @@ void mtl_image_clear(MtlBackend *backend, MtlImage *image, unsigned int x,
 
 /* Block until all queued work has finished. */
 void mtl_backend_wait(MtlBackend *backend);
+
+/*
+ * Compile MSL with entry point "main0". Returns NULL and fills in error on
+ * failure.
+ */
+MtlShader *mtl_shader_create(MtlBackend *backend, const char *msl, char *error,
+                             size_t error_size);
+void mtl_shader_destroy(MtlShader *shader);
+
+/*
+ * Check that two shaders form a pipeline, given which vertex attributes are
+ * read from buffers, as float or as integer data.
+ */
+bool mtl_shader_link_check(MtlBackend *backend, MtlShader *vertex,
+                           MtlShader *fragment, unsigned int float_attrs,
+                           unsigned int int_attrs, char *error,
+                           size_t error_size);
 
 /*
  * Show an image (or black, if NULL) at the given aspect ratio. A small square

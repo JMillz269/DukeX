@@ -1,9 +1,10 @@
 /*
  * Geforce NV2A PGRAPH Metal Renderer
  *
- * Phase 2 of the native Metal backend: color surfaces, color clears, image
- * blits and showing the guest framebuffer. Draws are counted but not yet
- * rendered. A small pulsing square marks that this renderer is active.
+ * Phase 3a of the native Metal backend: color surfaces, color clears, image
+ * blits, showing the guest framebuffer and building the guest's shaders. Draws
+ * are not yet rendered. A small pulsing square marks that this renderer is
+ * active.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -51,6 +52,17 @@ static void pgraph_mtl_log_stats(PGRAPHMtlState *r)
             s->downloads, s->download_us / 1000.0,
             s->flip_wait_us / 1000.0,
             s->vram_presents, s->blank_presents);
+    fprintf(stderr,
+            "xemu_ios: metal: shaders: new_states=%u vsh=%u psh=%u "
+            "failed=%u link_failed=%u need_geom=%u build=%.0fms | total "
+            "states=%u vsh=%u psh=%u failed=%u link_failed=%u\n",
+            s->shader_states, s->vertex_shaders, s->fragment_shaders,
+            s->failed_shaders, s->failed_links, s->geometry_states,
+            s->shader_us / 1000.0,
+            g_hash_table_size(r->shader_states),
+            g_hash_table_size(r->vertex_shaders),
+            g_hash_table_size(r->fragment_shaders),
+            r->total_failed_shaders, r->total_failed_links);
 
     memset(s, 0, sizeof(*s));
     s->start_us = now;
@@ -257,6 +269,7 @@ static void pgraph_mtl_draw_begin(NV2AState *d)
 static void pgraph_mtl_draw_end(NV2AState *d)
 {
     d->pgraph.mtl_renderer_state->stats.draws++;
+    pgraph_mtl_prepare_draw_shaders(d);
 }
 
 static void pgraph_mtl_flip_stall(NV2AState *d)
@@ -346,7 +359,10 @@ static void pgraph_mtl_init(NV2AState *d, Error **errp)
     r->backend = backend;
     r->stats.start_us = g_get_monotonic_time();
     pg->mtl_renderer_state = r;
+    /* No resolution scaling yet; the shader generators need the factor */
+    pg->surface_scale_factor = 1;
     pgraph_mtl_init_surfaces(pg);
+    pgraph_mtl_init_shaders(pg);
 }
 
 static void pgraph_mtl_finalize(NV2AState *d)
@@ -359,6 +375,7 @@ static void pgraph_mtl_finalize(NV2AState *d)
     }
 
     pgraph_mtl_finalize_surfaces(pg);
+    pgraph_mtl_finalize_shaders(pg);
     mtl_image_destroy(r->vram_image);
     mtl_backend_destroy(r->backend);
     g_free(r);
