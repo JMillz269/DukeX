@@ -1727,6 +1727,16 @@ else
   sdl_image = not_found
 endif
 
+# SDL's CMake lists its Apple frameworks with $<LINK_LIBRARY:...>, which Meson
+# does not translate, so the iOS link needs them named here.
+if sdl.found() and host_is_ios
+  sdl = declare_dependency(dependencies: [sdl, dependency('appleframeworks', modules: [
+    'AVFoundation', 'AudioToolbox', 'CoreAudio', 'CoreBluetooth', 'CoreGraphics',
+    'CoreHaptics', 'CoreMedia', 'CoreMotion', 'CoreVideo', 'Foundation',
+    'GameController', 'Metal', 'OpenGLES', 'QuartzCore', 'UIKit',
+  ])])
+endif
+
 rbd = not_found
 if not get_option('rbd').auto() or have_block
   librados = cc.find_library('rados', required: get_option('rbd'))
