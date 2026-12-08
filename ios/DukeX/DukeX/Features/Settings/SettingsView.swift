@@ -70,6 +70,14 @@ struct SettingsView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 
+                Toggle(isOn: $store.metalRendererEnabled) {
+                    Label("Metal Renderer (Experimental)", systemImage: "hammer")
+                }
+
+                Text("In development: games run but are not drawn, and the screen shows a pulsing color. Leave off to play. Changes apply on the next launch.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
                 VStack(alignment: .leading, spacing: 4) {
                     Label("Display Sync", systemImage: "display")
                     Text("Default Accurate. Controls display synchronization and frame presentation timing; Accurate uses FIFO with display sync for the most compatible output. Changes apply on the next launch.")

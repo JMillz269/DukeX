@@ -49,6 +49,9 @@ struct XemuLaunchPlan: Identifiable {
         let eepromPathLine = eeprom.map {
             "eeprom_path = \(tomlQuoted($0.url.path))\n"
         } ?? ""
+        let renderer = UserDefaults.standard.bool(forKey: EmulatorFileStore.metalRendererEnabledKey)
+            ? "METAL"
+            : "VULKAN"
         if customConfigURL == nil {
             let toml = """
             [general]
@@ -57,7 +60,7 @@ struct XemuLaunchPlan: Identifiable {
             games_dir = \(tomlQuoted(gamesPath))
 
             [display]
-            renderer = "VULKAN"
+            renderer = "\(renderer)"
 
             [display.ui]
             show_menubar = false

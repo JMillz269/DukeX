@@ -81,6 +81,11 @@ final class EmulatorFileStore: ObservableObject {
             UserDefaults.standard.set(depthClampEnabled, forKey: Self.depthClampEnabledKey)
         }
     }
+    @Published var metalRendererEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(metalRendererEnabled, forKey: Self.metalRendererEnabledKey)
+        }
+    }
     @Published var xboxCameraPeripheralEnabled: Bool {
         didSet {
             let effectiveValue = Self.xboxCameraPeripheralAvailable && xboxCameraPeripheralEnabled
@@ -189,6 +194,7 @@ final class EmulatorFileStore: ObservableObject {
     static let metalHUDEnabledKey = "DukeXMetalHUDEnabled"
     static let forceThirtyFPSLockEnabledKey = "DukeXForceThirtyFPSLockEnabled"
     static let depthClampEnabledKey = "DukeXDepthClampEnabled"
+    nonisolated static let metalRendererEnabledKey = "DukeXMetalRendererEnabled"
     static let xboxCameraPeripheralAvailable = false
     static let xboxCameraPeripheralEnabledKey = "DukeXXboxCameraPeripheralEnabled"
     static let xboxHeadsetMicPeripheralEnabledKey = "DukeXXboxHeadsetMicPeripheralEnabled"
@@ -345,6 +351,7 @@ final class EmulatorFileStore: ObservableObject {
         metalHUDEnabled = UserDefaults.standard.object(forKey: Self.metalHUDEnabledKey) as? Bool ?? false
         forceThirtyFPSLockEnabled = UserDefaults.standard.object(forKey: Self.forceThirtyFPSLockEnabledKey) as? Bool ?? false
         depthClampEnabled = UserDefaults.standard.object(forKey: Self.depthClampEnabledKey) as? Bool ?? true
+        metalRendererEnabled = UserDefaults.standard.bool(forKey: Self.metalRendererEnabledKey)
         let effectiveXboxCameraPeripheralEnabled = Self.xboxCameraPeripheralAvailable
             && (UserDefaults.standard.object(forKey: Self.xboxCameraPeripheralEnabledKey) as? Bool ?? false)
         xboxCameraPeripheralEnabled = effectiveXboxCameraPeripheralEnabled

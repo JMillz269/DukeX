@@ -18,4 +18,7 @@ if not host_is_ios
 endif
 subdir('glsl')
 subdir('vk')
+if host_is_ios
+	subdir('mtl')
+endif
 specific_ss.add(nv2a_vsh_cpu)
