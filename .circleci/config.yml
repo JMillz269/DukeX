@@ -12,15 +12,23 @@ jobs:
       - restore_cache:
           keys:
             - deps-v1-{{ checksum "ios/ci/install-deps.sh" }}-{{ checksum "ios/ci/triplets/arm64-ios.cmake" }}
+      # Libraries vcpkg has already built, kept even when a later one fails.
+      - restore_cache:
+          keys:
+            - vcpkg-bin-v1-
       - run:
           name: Install dependencies
           command: ios/ci/install-deps.sh
           no_output_timeout: 30m
       - save_cache:
+          when: always
+          key: vcpkg-bin-v1-{{ epoch }}
+          paths:
+            - /Users/distiller/.cache/vcpkg
+      - save_cache:
           key: deps-v1-{{ checksum "ios/ci/install-deps.sh" }}-{{ checksum "ios/ci/triplets/arm64-ios.cmake" }}
           paths:
             - /Users/distiller/dukex-deps
-            - /Users/distiller/.cache/vcpkg
       - run:
           name: Build IPA
           command: ios/ci/build-ipa.sh

@@ -47,11 +47,28 @@ git -C "${DEPS_DIR}/vcpkg" fetch -q origin "${VCPKG_COMMIT}"
 git -C "${DEPS_DIR}/vcpkg" checkout -q "${VCPKG_COMMIT}"
 "${DEPS_DIR}/vcpkg/bootstrap-vcpkg.sh" -disableMetrics
 
-"${DEPS_DIR}/vcpkg/vcpkg" install \
-  --triplet arm64-ios \
-  --overlay-triplets="${SOURCE_DIR}/ios/ci/triplets" \
-  --overlay-ports="${SOURCE_DIR}/ios/ci/ports" \
-  glib pixman libepoxy nlohmann-json libpcap libsamplerate zlib
+# vcpkg only names a log file when a port fails. Print the errors here so they
+# show up in the CI step output.
+print_vcpkg_failure() {
+  local log
+  # The most recently written logs belong to the port that failed.
+  ls -t "${DEPS_DIR}"/vcpkg/buildtrees/*/*.log 2>/dev/null | sed -n '1,3p' |
+  while IFS= read -r log; do
+    printf '\n===== %s: errors =====\n' "${log}"
+    grep -n -E -A4 'error:|FAILED:|ERROR:|Undefined symbols' "${log}" | sed -n '1,80p' || true
+    printf '===== %s: last lines =====\n' "${log}"
+    tail -n 25 "${log}"
+  done
+}
+
+if ! "${DEPS_DIR}/vcpkg/vcpkg" install \
+    --triplet arm64-ios \
+    --overlay-triplets="${SOURCE_DIR}/ios/ci/triplets" \
+    --overlay-ports="${SOURCE_DIR}/ios/ci/ports" \
+    glib pixman libepoxy nlohmann-json libpcap libsamplerate zlib; then
+  print_vcpkg_failure
+  exit 1
+fi
 
 if [[ ! -d "${DEPS_DIR}/MoltenVK" ]]; then
   curl -fsSL -o "${DEPS_DIR}/MoltenVK-ios.tar" \
