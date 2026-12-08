@@ -74,7 +74,7 @@ struct SettingsView: View {
                     Label("Metal Renderer (Experimental)", systemImage: "hammer")
                 }
 
-                Text("In development: 3D graphics are not drawn yet, so expect a mostly black screen with a small pulsing square. Leave off to play. Changes apply on the next launch.")
+                Text("In development: 3D geometry is drawn without textures, so expect missing or wrong graphics and stutter, plus a small pulsing square. Leave off to play. Changes apply on the next launch.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 

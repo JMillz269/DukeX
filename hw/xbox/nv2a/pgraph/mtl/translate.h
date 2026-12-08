@@ -11,15 +11,46 @@
 #define HW_XBOX_NV2A_PGRAPH_MTL_TRANSLATE_H
 
 #include <stdbool.h>
+#include <stdint.h>
 
 void pgraph_mtl_translate_init(void);
 void pgraph_mtl_translate_finalize(void);
 
+/* Where one uniform lives within the uniform block */
+typedef struct MtlUniform {
+    char name[32];
+    uint32_t offset;
+    uint32_t components; /* 32-bit values per vector */
+    uint32_t vectors;    /* Array elements times matrix columns */
+    uint32_t stride;     /* Bytes from one vector to the next */
+} MtlUniform;
+
+typedef enum MtlSamplerKind {
+    MTL_SAMPLER_NONE,
+    MTL_SAMPLER_2D,
+    MTL_SAMPLER_2D_UINT,
+    MTL_SAMPLER_3D,
+    MTL_SAMPLER_CUBE,
+} MtlSamplerKind;
+
+#define MTL_MAX_UNIFORMS 32
+#define MTL_NUM_TEXTURES 4
+
+typedef struct MtlShaderLayout {
+    uint32_t uniform_size; /* Zero if there is no uniform block */
+    uint32_t num_uniforms;
+    MtlUniform uniforms[MTL_MAX_UNIFORMS];
+    uint8_t samplers[MTL_NUM_TEXTURES]; /* MtlSamplerKind */
+} MtlShaderLayout;
+
 /*
  * Translate Vulkan-flavored GLSL to Metal Shading Language, whose entry point
- * is "main0". Buffer and texture indices match the GLSL bindings. Returns
- * NULL and sets *error on failure. Free both strings with g_free().
+ * is "main0". Buffer and texture indices match the GLSL bindings. Textures are
+ * expected at bindings tex_binding onwards. Returns NULL and sets *error on
+ * failure. Free both strings with g_free().
  */
-char *pgraph_mtl_translate_glsl(bool fragment, const char *glsl, char **error);
+char *pgraph_mtl_translate_glsl(bool fragment, const char *glsl,
+                                int tex_binding, MtlShaderLayout *layout,
+                                char **error);
 
 #endif

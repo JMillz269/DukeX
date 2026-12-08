@@ -1,10 +1,9 @@
 /*
  * Geforce NV2A PGRAPH Metal Renderer
  *
- * Phase 3a of the native Metal backend: color surfaces, color clears, image
- * blits, showing the guest framebuffer and building the guest's shaders. Draws
- * are not yet rendered. A small pulsing square marks that this renderer is
- * active.
+ * Phase 3b of the native Metal backend: surfaces, clears, image blits, showing
+ * the guest framebuffer and untextured draws with depth and stencil testing. A
+ * small pulsing square marks that this renderer is active.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -53,16 +52,21 @@ static void pgraph_mtl_log_stats(PGRAPHMtlState *r)
             s->flip_wait_us / 1000.0,
             s->vram_presents, s->blank_presents);
     fprintf(stderr,
+            "xemu_ios: metal: draw: drawn=%u no_target=%u no_shader=%u "
+            "bad_vertices=%u cpu=%.1f%% vertex_data=%.1fMiB\n",
+            s->drawn, s->no_target, s->no_shader, s->bad_vertices,
+            100.0 * s->draw_us / elapsed,
+            s->vertex_bytes / (1024.0 * 1024.0));
+    fprintf(stderr,
             "xemu_ios: metal: shaders: new_states=%u vsh=%u psh=%u "
-            "failed=%u link_failed=%u need_geom=%u build=%.0fms | total "
-            "states=%u vsh=%u psh=%u failed=%u link_failed=%u\n",
+            "failed=%u build=%.0fms pipelines=%u failed=%u "
+            "pipeline_build=%.0fms | total states=%u pipelines=%u "
+            "failed_shaders=%u failed_pipelines=%u\n",
             s->shader_states, s->vertex_shaders, s->fragment_shaders,
-            s->failed_shaders, s->failed_links, s->geometry_states,
-            s->shader_us / 1000.0,
-            g_hash_table_size(r->shader_states),
-            g_hash_table_size(r->vertex_shaders),
-            g_hash_table_size(r->fragment_shaders),
-            r->total_failed_shaders, r->total_failed_links);
+            s->failed_shaders, s->shader_us / 1000.0, s->pipelines,
+            s->failed_pipelines, s->pipeline_us / 1000.0,
+            g_hash_table_size(r->programs), g_hash_table_size(r->pipelines),
+            r->total_failed_shaders, r->total_failed_pipelines);
 
     memset(s, 0, sizeof(*s));
     s->start_us = now;
@@ -269,7 +273,7 @@ static void pgraph_mtl_draw_begin(NV2AState *d)
 static void pgraph_mtl_draw_end(NV2AState *d)
 {
     d->pgraph.mtl_renderer_state->stats.draws++;
-    pgraph_mtl_prepare_draw_shaders(d);
+    pgraph_mtl_flush_draw(d);
 }
 
 static void pgraph_mtl_flip_stall(NV2AState *d)
@@ -278,16 +282,13 @@ static void pgraph_mtl_flip_stall(NV2AState *d)
 
     int64_t start = g_get_monotonic_time();
     mtl_backend_wait(r->backend);
+    r->unsubmitted_draws = 0;
     r->stats.flip_wait_us += g_get_monotonic_time() - start;
 
     pgraph_mtl_expire_surfaces(d);
 
     r->guest_flips++;
     r->stats.flips++;
-}
-
-static void pgraph_mtl_flush_draw(NV2AState *d)
-{
 }
 
 static void pgraph_mtl_get_report(NV2AState *d, uint32_t parameter)
@@ -331,7 +332,7 @@ static void pgraph_mtl_process_pending_reports(NV2AState *d)
 static void pgraph_mtl_surface_update(NV2AState *d, bool upload,
                                       bool color_write, bool zeta_write)
 {
-    /* Surfaces are bound when cleared; draws are not rendered yet. */
+    /* Targets are bound by each clear and draw. */
 }
 
 /* On failure PGRAPH falls back to the default renderer. */
@@ -363,6 +364,7 @@ static void pgraph_mtl_init(NV2AState *d, Error **errp)
     pg->surface_scale_factor = 1;
     pgraph_mtl_init_surfaces(pg);
     pgraph_mtl_init_shaders(pg);
+    pgraph_mtl_init_draw(pg);
 }
 
 static void pgraph_mtl_finalize(NV2AState *d)
@@ -375,6 +377,7 @@ static void pgraph_mtl_finalize(NV2AState *d)
     }
 
     pgraph_mtl_finalize_surfaces(pg);
+    pgraph_mtl_finalize_draw(pg);
     pgraph_mtl_finalize_shaders(pg);
     mtl_image_destroy(r->vram_image);
     mtl_backend_destroy(r->backend);

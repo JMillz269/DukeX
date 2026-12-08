@@ -15,7 +15,10 @@
 #include "qemu/queue.h"
 #include "hw/hw.h"
 #include "hw/xbox/nv2a/nv2a_int.h"
+#include "hw/xbox/nv2a/pgraph/prim_rewrite.h"
+#include "hw/xbox/nv2a/pgraph/glsl/shaders.h"
 #include "backend.h"
+#include "translate.h"
 
 /* A color render target in guest video memory and its GPU copy. */
 typedef struct MtlSurface {
@@ -35,6 +38,28 @@ typedef struct MtlSurface {
     MemAccessCallback *access_cb;
 } MtlSurface;
 
+/* A depth/stencil buffer. It exists only on the GPU. */
+typedef struct MtlDepthSurface {
+    QTAILQ_ENTRY(MtlDepthSurface) entry;
+
+    hwaddr vram_addr;
+    unsigned int width, height;
+    int frame_time;
+    MtlImage *image;
+} MtlDepthSurface;
+
+/* A built shader and where its uniforms go */
+typedef struct MtlGuestShader {
+    MtlShader *shader; /* NULL if it could not be built */
+    MtlShaderLayout layout;
+    int locs[MTL_MAX_UNIFORMS];
+} MtlGuestShader;
+
+typedef struct MtlProgram {
+    ShaderState state;
+    MtlGuestShader *vsh, *psh; /* Owned by the shader tables */
+} MtlProgram;
+
 /* Counts since the last statistics line. */
 typedef struct MtlStats {
     int64_t start_us;
@@ -46,8 +71,13 @@ typedef struct MtlStats {
     unsigned int uploads, downloads;
     int64_t upload_us, download_us;
     unsigned int shader_states, vertex_shaders, fragment_shaders;
-    unsigned int failed_shaders, failed_links, geometry_states;
+    unsigned int failed_shaders;
     int64_t shader_us;
+    unsigned int pipelines, failed_pipelines;
+    int64_t pipeline_us;
+    unsigned int drawn, no_target, no_shader, bad_vertices;
+    uint64_t vertex_bytes;
+    int64_t draw_us;
 } MtlStats;
 
 /*
@@ -64,18 +94,25 @@ struct PGRAPHMtlState {
     bool download_dirty_surfaces_pending;
     QemuEvent dirty_surfaces_download_complete;
 
+    QTAILQ_HEAD(, MtlDepthSurface) depth_surfaces;
+
     /* For showing a framebuffer that no surface covers */
     MtlImage *vram_image;
     MtlImageFormat vram_image_format;
     unsigned int vram_image_width, vram_image_height;
 
     /* Every shader state seen, and the shaders built for them */
-    GHashTable *shader_states;
+    GHashTable *programs;
     GHashTable *vertex_shaders;
     GHashTable *fragment_shaders;
-    const struct ShaderState *shader_state; /* Current, owned by the table */
-    unsigned int total_failed_shaders, total_failed_links;
+    MtlProgram *program; /* Current, owned by the table */
+    unsigned int total_failed_shaders, total_failed_pipelines;
     unsigned int logged_shader_failures;
+
+    GHashTable *pipelines;
+    GHashTable *depth_states;
+    PrimRewriteBuf rewrite_buf;
+    unsigned int unsubmitted_draws;
 
     uint64_t guest_flips;
     MtlStats stats;
@@ -93,11 +130,27 @@ void pgraph_mtl_process_pending_downloads(NV2AState *d);
 void pgraph_mtl_download_dirty_surfaces(NV2AState *d);
 void pgraph_mtl_expire_surfaces(NV2AState *d);
 void pgraph_mtl_surface_flush(NV2AState *d);
+bool pgraph_mtl_bind_targets(NV2AState *d, bool want_color, bool want_zeta,
+                             MtlSurface **color, MtlImage **depth,
+                             unsigned int *width, unsigned int *height);
+void pgraph_mtl_mark_drawn(NV2AState *d, MtlSurface *color, bool color_write);
+void pgraph_mtl_download_surfaces_in_range(NV2AState *d, hwaddr start,
+                                           hwaddr len);
 
 /* shaders.c */
 void pgraph_mtl_init_shaders(PGRAPHState *pg);
 void pgraph_mtl_finalize_shaders(PGRAPHState *pg);
-void pgraph_mtl_prepare_draw_shaders(NV2AState *d);
+MtlProgram *pgraph_mtl_get_program(PGRAPHState *pg);
+void pgraph_mtl_write_uniforms(PGRAPHState *pg, const MtlProgram *program,
+                               uint8_t *vertex, uint8_t *fragment);
+void pgraph_mtl_log_shader_failure(PGRAPHMtlState *r, const char *what,
+                                   const char *error, const char *glsl,
+                                   const char *msl);
+
+/* draw.c */
+void pgraph_mtl_init_draw(PGRAPHState *pg);
+void pgraph_mtl_finalize_draw(PGRAPHState *pg);
+void pgraph_mtl_flush_draw(NV2AState *d);
 
 /* blit.c */
 void pgraph_mtl_image_blit(NV2AState *d);

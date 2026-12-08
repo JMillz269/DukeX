@@ -1,8 +1,8 @@
 /*
  * Geforce NV2A PGRAPH Metal Renderer: guest shaders
  *
- * Builds the Metal shaders each draw would need and checks that they link.
- * Nothing is drawn with them yet, and no geometry shader stage exists.
+ * Builds the Metal shaders each draw needs and fills their uniforms. There is
+ * no geometry shader stage.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -13,13 +13,6 @@
 #include "renderer.h"
 #include "qemu/fast-hash.h"
 #include "qemu/mstring.h"
-#include "hw/xbox/nv2a/pgraph/glsl/shaders.h"
-#include "translate.h"
-
-/* Vertex buffers will use indices 0 to 15, one per attribute */
-#define VSH_UBO_BINDING 16
-#define PSH_UBO_BINDING 0
-#define PSH_TEX_BINDING 1
 
 #define MAX_LOGGED_FAILURES 4
 
@@ -33,9 +26,12 @@ static gboolean shader_state_equal(gconstpointer a, gconstpointer b)
     return !memcmp(a, b, sizeof(ShaderState));
 }
 
-static void destroy_shader(gpointer shader)
+static void destroy_guest_shader(gpointer value)
 {
-    mtl_shader_destroy(shader);
+    MtlGuestShader *shader = value;
+
+    mtl_shader_destroy(shader->shader);
+    g_free(shader);
 }
 
 void pgraph_mtl_init_shaders(PGRAPHState *pg)
@@ -43,28 +39,30 @@ void pgraph_mtl_init_shaders(PGRAPHState *pg)
     PGRAPHMtlState *r = pg->mtl_renderer_state;
 
     pgraph_mtl_translate_init();
-    r->shader_states = g_hash_table_new_full(shader_state_hash,
-                                             shader_state_equal, g_free, NULL);
-    /* Keyed by GLSL source; a NULL value records a shader that failed */
+    /* The key is the state held inside the program */
+    r->programs = g_hash_table_new_full(shader_state_hash, shader_state_equal,
+                                        NULL, g_free);
+    /* Keyed by GLSL source */
     r->vertex_shaders = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
-                                              destroy_shader);
+                                              destroy_guest_shader);
     r->fragment_shaders = g_hash_table_new_full(g_str_hash, g_str_equal,
-                                                g_free, destroy_shader);
+                                                g_free, destroy_guest_shader);
 }
 
 void pgraph_mtl_finalize_shaders(PGRAPHState *pg)
 {
     PGRAPHMtlState *r = pg->mtl_renderer_state;
 
-    r->shader_state = NULL;
-    g_hash_table_destroy(r->shader_states);
+    r->program = NULL;
+    g_hash_table_destroy(r->programs);
     g_hash_table_destroy(r->vertex_shaders);
     g_hash_table_destroy(r->fragment_shaders);
     pgraph_mtl_translate_finalize();
 }
 
-static void log_failure(PGRAPHMtlState *r, const char *what, const char *error,
-                        const char *glsl, const char *msl)
+void pgraph_mtl_log_shader_failure(PGRAPHMtlState *r, const char *what,
+                                   const char *error, const char *glsl,
+                                   const char *msl)
 {
     if (r->logged_shader_failures >= MAX_LOGGED_FAILURES) {
         return;
@@ -81,88 +79,89 @@ static void log_failure(PGRAPHMtlState *r, const char *what, const char *error,
     }
 }
 
-static MtlShader *get_shader(PGRAPHMtlState *r, bool fragment, MString *code)
+static int find_uniform(const MtlShaderLayout *layout, const char *name)
+{
+    for (unsigned int i = 0; i < layout->num_uniforms; i++) {
+        if (!strcmp(layout->uniforms[i].name, name)) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+/* Always returns an entry; its shader is NULL if it could not be built. */
+static MtlGuestShader *get_shader(PGRAPHMtlState *r, bool fragment,
+                                  MString *code)
 {
     GHashTable *cache = fragment ? r->fragment_shaders : r->vertex_shaders;
     const char *glsl = mstring_get_str(code);
-    gpointer value;
 
-    if (g_hash_table_lookup_extended(cache, glsl, NULL, &value)) {
-        return value;
+    MtlGuestShader *entry = g_hash_table_lookup(cache, glsl);
+    if (entry) {
+        return entry;
     }
+    entry = g_new0(MtlGuestShader, 1);
 
     const char *what = fragment ? "fragment shader" : "vertex shader";
     char *error = NULL;
-    MtlShader *shader = NULL;
 
-    char *msl = pgraph_mtl_translate_glsl(fragment, glsl, &error);
+    char *msl = pgraph_mtl_translate_glsl(fragment, glsl,
+                                          MTL_FIRST_TEXTURE_INDEX,
+                                          &entry->layout, &error);
     if (msl) {
         char compile_error[1024] = "";
-        shader = mtl_shader_create(r->backend, msl, compile_error,
-                                   sizeof(compile_error));
-        if (!shader) {
+        entry->shader = mtl_shader_create(r->backend, msl, compile_error,
+                                          sizeof(compile_error));
+        if (!entry->shader) {
             error = g_strdup(compile_error);
         }
     }
 
-    if (shader) {
+    if (entry->shader) {
         if (fragment) {
             r->stats.fragment_shaders++;
+            for (int i = 0; i < PshUniform__COUNT; i++) {
+                entry->locs[i] =
+                    find_uniform(&entry->layout, PshUniformInfo[i].name);
+            }
         } else {
             r->stats.vertex_shaders++;
+            for (int i = 0; i < VshUniform__COUNT; i++) {
+                entry->locs[i] =
+                    find_uniform(&entry->layout, VshUniformInfo[i].name);
+            }
         }
     } else {
         r->stats.failed_shaders++;
         r->total_failed_shaders++;
-        log_failure(r, what, error, glsl, msl);
+        pgraph_mtl_log_shader_failure(r, what, error, glsl, msl);
     }
 
     g_free(msl);
     g_free(error);
-    g_hash_table_insert(cache, g_strdup(glsl), shader);
-    return shader;
+    g_hash_table_insert(cache, g_strdup(glsl), entry);
+    return entry;
 }
 
-static void build_shaders(PGRAPHState *pg, const ShaderState *state)
+static void build_program(PGRAPHMtlState *r, MtlProgram *program)
 {
-    PGRAPHMtlState *r = pg->mtl_renderer_state;
     int64_t start = g_get_monotonic_time();
 
     GenVshGlslOptions vsh_opts = {
         .vulkan = true,
-        .ubo_binding = VSH_UBO_BINDING,
+        .ubo_binding = MTL_VERTEX_UNIFORM_INDEX,
     };
-    MString *vsh_code = pgraph_glsl_gen_vsh(&state->vsh, vsh_opts);
+    MString *vsh_code = pgraph_glsl_gen_vsh(&program->state.vsh, vsh_opts);
 
     GenPshGlslOptions psh_opts = {
         .vulkan = true,
-        .ubo_binding = PSH_UBO_BINDING,
-        .tex_binding = PSH_TEX_BINDING,
+        .ubo_binding = MTL_FRAGMENT_UNIFORM_INDEX,
+        .tex_binding = MTL_FIRST_TEXTURE_INDEX,
     };
-    MString *psh_code = pgraph_glsl_gen_psh(&state->psh, psh_opts);
+    MString *psh_code = pgraph_glsl_gen_psh(&program->state.psh, psh_opts);
 
-    MtlShader *vertex = get_shader(r, false, vsh_code);
-    MtlShader *fragment = get_shader(r, true, psh_code);
-
-    if (vertex && fragment) {
-        /* Compressed attributes are read as integers, the rest as floats */
-        unsigned int int_attrs = state->vsh.compressed_attrs;
-        unsigned int float_attrs =
-            0xFFFF & ~(state->vsh.uniform_attrs | int_attrs);
-        char error[1024] = "";
-
-        if (!mtl_shader_link_check(r->backend, vertex, fragment, float_attrs,
-                                   int_attrs, error, sizeof(error))) {
-            r->stats.failed_links++;
-            r->total_failed_links++;
-            log_failure(r, "pipeline link", error, mstring_get_str(vsh_code),
-                        mstring_get_str(psh_code));
-        }
-    }
-
-    if (pgraph_glsl_need_geom(&state->geom)) {
-        r->stats.geometry_states++;
-    }
+    program->vsh = get_shader(r, false, vsh_code);
+    program->psh = get_shader(r, true, psh_code);
 
     mstring_unref(vsh_code);
     mstring_unref(psh_code);
@@ -170,80 +169,79 @@ static void build_shaders(PGRAPHState *pg, const ShaderState *state)
 }
 
 /*
- * The shaders depend on how vertex attributes are fed to them. Classify them
- * as the Vulkan renderer does. Returns false if there is nothing to draw.
+ * The program for the current state. The attribute masks in pg must already
+ * describe the draw.
  */
-static bool classify_attributes(PGRAPHState *pg)
+MtlProgram *pgraph_mtl_get_program(PGRAPHState *pg)
 {
-    bool arrays = pg->draw_arrays_length || pg->inline_elements_length;
-    bool inline_buffer = !arrays && pg->inline_buffer_length;
-    bool inline_array = !arrays && !inline_buffer && pg->inline_array_length;
-
-    if (!arrays && !inline_buffer && !inline_array) {
-        return false;
-    }
-
-    pg->compressed_attrs = 0;
-    pg->uniform_attrs = 0;
-    pg->swizzle_attrs = 0;
-
-    for (int i = 0; i < NV2A_VERTEXSHADER_ATTRIBUTES; i++) {
-        const VertexAttribute *attr = &pg->vertex_attributes[i];
-
-        if (inline_buffer) {
-            if (!attr->inline_buffer_populated) {
-                pg->uniform_attrs |= 1 << i;
-            }
-            continue;
-        }
-
-        if (!attr->count || (arrays && !attr->stride)) {
-            pg->uniform_attrs |= 1 << i;
-        } else if (attr->format ==
-                   NV097_SET_VERTEX_DATA_ARRAY_FORMAT_TYPE_UB_D3D) {
-            pg->swizzle_attrs |= 1 << i;
-        } else if (attr->format ==
-                   NV097_SET_VERTEX_DATA_ARRAY_FORMAT_TYPE_CMP) {
-            pg->compressed_attrs |= 1 << i;
-        }
-    }
-
-    return true;
-}
-
-void pgraph_mtl_prepare_draw_shaders(NV2AState *d)
-{
-    PGRAPHState *pg = &d->pgraph;
     PGRAPHMtlState *r = pg->mtl_renderer_state;
 
-    uint32_t control_0 = pgraph_reg_r(pg, NV_PGRAPH_CONTROL_0);
-    bool color_write = control_0 & (NV_PGRAPH_CONTROL_0_ALPHA_WRITE_ENABLE |
-                                    NV_PGRAPH_CONTROL_0_RED_WRITE_ENABLE |
-                                    NV_PGRAPH_CONTROL_0_GREEN_WRITE_ENABLE |
-                                    NV_PGRAPH_CONTROL_0_BLUE_WRITE_ENABLE);
-    bool depth_test = control_0 & NV_PGRAPH_CONTROL_0_ZENABLE;
-    bool stencil_test = pgraph_reg_r(pg, NV_PGRAPH_CONTROL_1) &
-                        NV_PGRAPH_CONTROL_1_STENCIL_TEST_ENABLE;
-
-    if (!(color_write || depth_test || stencil_test) ||
-        !classify_attributes(pg)) {
-        return;
-    }
-
-    if (r->shader_state &&
-        !pgraph_glsl_check_shader_state_dirty(pg, r->shader_state)) {
-        return;
+    if (r->program &&
+        !pgraph_glsl_check_shader_state_dirty(pg, &r->program->state)) {
+        return r->program;
     }
 
     ShaderState state = pgraph_glsl_get_shader_state(pg);
     pgraph_clear_dirty_reg_map(pg);
 
-    ShaderState *known = g_hash_table_lookup(r->shader_states, &state);
-    if (!known) {
-        known = g_memdup2(&state, sizeof(state));
-        g_hash_table_add(r->shader_states, known);
+    MtlProgram *program = g_hash_table_lookup(r->programs, &state);
+    if (!program) {
+        program = g_new0(MtlProgram, 1);
+        memcpy(&program->state, &state, sizeof(state));
+        build_program(r, program);
+        g_hash_table_insert(r->programs, &program->state, program);
         r->stats.shader_states++;
-        build_shaders(pg, known);
     }
-    r->shader_state = known;
+    r->program = program;
+    return program;
+}
+
+static void copy_uniforms(uint8_t *dst, const MtlGuestShader *shader,
+                          const UniformInfo *info, const void *values,
+                          int count)
+{
+    for (int i = 0; i < count; i++) {
+        if (shader->locs[i] < 0) {
+            continue;
+        }
+
+        const MtlUniform *u = &shader->layout.uniforms[shader->locs[i]];
+        const uint8_t *src = (const uint8_t *)values + info[i].val_offs;
+        size_t vector_size = u->components * 4;
+        size_t vectors = MIN(u->vectors,
+                             info[i].size * info[i].count / vector_size);
+
+        for (size_t k = 0; k < vectors; k++) {
+            size_t at = u->offset + k * u->stride;
+            if (at + vector_size > shader->layout.uniform_size) {
+                break;
+            }
+            memcpy(dst + at, src + k * vector_size, vector_size);
+        }
+    }
+}
+
+/* Each buffer must hold its shader's uniform_size bytes. */
+void pgraph_mtl_write_uniforms(PGRAPHState *pg, const MtlProgram *program,
+                               uint8_t *vertex, uint8_t *fragment)
+{
+    if (program->vsh->layout.uniform_size) {
+        VshUniformValues values;
+        pgraph_glsl_set_vsh_uniform_values(pg, &program->state.vsh,
+                                           program->vsh->locs, &values);
+        memset(vertex, 0, program->vsh->layout.uniform_size);
+        copy_uniforms(vertex, program->vsh, VshUniformInfo, &values,
+                      VshUniform__COUNT);
+    }
+
+    if (program->psh->layout.uniform_size) {
+        PshUniformValues values;
+        pgraph_glsl_set_psh_uniform_values(pg, program->psh->locs, &values);
+        for (int i = 0; i < 4; i++) {
+            values.texScale[i] = 1.0f;
+        }
+        memset(fragment, 0, program->psh->layout.uniform_size);
+        copy_uniforms(fragment, program->psh, PshUniformInfo, &values,
+                      PshUniform__COUNT);
+    }
 }

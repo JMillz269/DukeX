@@ -19,8 +19,11 @@
 #include <unistd.h>
 
 #include "backend.h"
+#include "translate.h"
 
 #define CHANNEL_MASKS 16
+#define RING_SIZE (32 * 1024 * 1024)
+#define RING_ALIGN 256
 
 static NSString *const shader_source =
     @"#include <metal_stdlib>\n"
@@ -33,6 +36,11 @@ static NSString *const shader_source =
      "    out.uv = uv;\n"
      "    return out;\n"
      "}\n"
+     "vertex float4 depth_fill_vs(uint vid [[vertex_id]],\n"
+     "                            constant float &depth [[buffer(0)]]) {\n"
+     "    float2 uv = float2((vid << 1) & 2, vid & 2);\n"
+     "    return float4(uv * float2(2, -2) + float2(-1, 1), depth, 1);\n"
+     "}\n"
      "fragment float4 fill_fs(constant float4 &color [[buffer(0)]]) {\n"
      "    return color;\n"
      "}\n"
@@ -44,6 +52,14 @@ static NSString *const shader_source =
 
 struct MtlShader {
     id<MTLFunction> function;
+};
+
+struct MtlPipeline {
+    id<MTLRenderPipelineState> state;
+};
+
+struct MtlDepthState {
+    id<MTLDepthStencilState> state;
 };
 
 struct MtlImage {
@@ -62,6 +78,22 @@ struct MtlBackend {
     /* Created on first use */
     id<MTLRenderPipelineState> fill_pipelines[MTL_IMAGE_FORMAT_COUNT]
                                              [CHANNEL_MASKS];
+    id<MTLRenderPipelineState> depth_fill_pipeline;
+    id<MTLDepthStencilState> depth_fill_states[4];
+
+    /* Stand-ins until textures are implemented, by MtlSamplerKind */
+    id<MTLTexture> dummy_textures[MTL_SAMPLER_CUBE + 1];
+    id<MTLSamplerState> dummy_sampler;
+
+    id<MTLBuffer> ring;
+    size_t ring_offset;
+
+    /* Work being encoded, with the open draw pass and its targets */
+    id<MTLCommandBuffer> commands;
+    id<MTLRenderCommandEncoder> pass;
+    id<MTLTexture> pass_color, pass_depth;
+    id<MTLRenderPipelineState> pass_pipeline;
+
     /* Most recently submitted work not yet waited for */
     id<MTLCommandBuffer> last_commands;
     unsigned int command_errors;
@@ -74,6 +106,8 @@ static MTLPixelFormat pixel_format(MtlImageFormat format)
         return MTLPixelFormatB5G6R5Unorm;
     case MTL_IMAGE_BGR5A1:
         return MTLPixelFormatBGR5A1Unorm;
+    case MTL_IMAGE_DEPTH_STENCIL:
+        return MTLPixelFormatDepth32Float_Stencil8;
     default:
         return MTLPixelFormatBGRA8Unorm;
     }
@@ -148,22 +182,148 @@ static void wait_for(MtlBackend *backend, id<MTLCommandBuffer> commands)
     }
 }
 
-static void submit(MtlBackend *backend, id<MTLCommandBuffer> commands)
+static void end_pass(MtlBackend *backend)
 {
-    [commands commit];
-    [backend->last_commands release];
-    backend->last_commands = [commands retain];
+    if (!backend->pass) {
+        return;
+    }
+
+    [backend->pass endEncoding];
+    [backend->pass release];
+    [backend->pass_color release];
+    [backend->pass_depth release];
+    backend->pass = nil;
+    backend->pass_color = nil;
+    backend->pass_depth = nil;
+    backend->pass_pipeline = nil;
+}
+
+/* The command buffer being filled, created on demand. */
+static id<MTLCommandBuffer> open_commands(MtlBackend *backend)
+{
+    if (!backend->commands) {
+        backend->commands = [[backend->queue commandBuffer] retain];
+    }
+    return backend->commands;
+}
+
+void mtl_backend_flush(MtlBackend *backend)
+{
+    @autoreleasepool {
+        end_pass(backend);
+        if (backend->commands) {
+            [backend->commands commit];
+            [backend->last_commands release];
+            backend->last_commands = backend->commands;
+            backend->commands = nil;
+        }
+    }
 }
 
 void mtl_backend_wait(MtlBackend *backend)
 {
     @autoreleasepool {
+        mtl_backend_flush(backend);
         if (backend->last_commands) {
+            /* Buffers of one queue finish in order, so this covers all */
             wait_for(backend, backend->last_commands);
             [backend->last_commands release];
             backend->last_commands = nil;
         }
+        backend->ring_offset = 0;
     }
+}
+
+static bool create_dummy_textures(MtlBackend *backend)
+{
+    static const struct {
+        MTLTextureType type;
+        MTLPixelFormat format;
+    } kinds[] = {
+        [MTL_SAMPLER_2D] = { MTLTextureType2D, MTLPixelFormatRGBA8Unorm },
+        [MTL_SAMPLER_2D_UINT] = { MTLTextureType2D, MTLPixelFormatR32Uint },
+        [MTL_SAMPLER_3D] = { MTLTextureType3D, MTLPixelFormatRGBA8Unorm },
+        [MTL_SAMPLER_CUBE] = { MTLTextureTypeCube, MTLPixelFormatRGBA8Unorm },
+    };
+    /* Mid grey, so that lighting and vertex colors stay visible */
+    const uint32_t grey = 0xFF808080;
+
+    for (int i = MTL_SAMPLER_2D; i <= MTL_SAMPLER_CUBE; i++) {
+        MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
+        desc.textureType = kinds[i].type;
+        desc.pixelFormat = kinds[i].format;
+        desc.width = 1;
+        desc.height = 1;
+        desc.storageMode = MTLStorageModeShared;
+        desc.usage = MTLTextureUsageShaderRead;
+        backend->dummy_textures[i] =
+            [backend->device newTextureWithDescriptor:desc];
+        [desc release];
+        if (!backend->dummy_textures[i]) {
+            return false;
+        }
+
+        int slices = kinds[i].type == MTLTextureTypeCube ? 6 : 1;
+        for (int slice = 0; slice < slices; slice++) {
+            [backend->dummy_textures[i]
+                replaceRegion:MTLRegionMake3D(0, 0, 0, 1, 1, 1)
+                  mipmapLevel:0
+                        slice:slice
+                    withBytes:&grey
+                  bytesPerRow:sizeof(grey)
+                bytesPerImage:kinds[i].type == MTLTextureType3D ?
+                                  sizeof(grey) : 0];
+        }
+    }
+
+    MTLSamplerDescriptor *sampler = [[MTLSamplerDescriptor alloc] init];
+    backend->dummy_sampler =
+        [backend->device newSamplerStateWithDescriptor:sampler];
+    [sampler release];
+    return backend->dummy_sampler != nil;
+}
+
+static bool create_depth_fill(MtlBackend *backend)
+{
+    id<MTLFunction> vs =
+        [backend->library newFunctionWithName:@"depth_fill_vs"];
+    MTLRenderPipelineDescriptor *desc =
+        [[MTLRenderPipelineDescriptor alloc] init];
+    desc.vertexFunction = vs;
+    desc.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+    desc.stencilAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+
+    NSError *error = nil;
+    backend->depth_fill_pipeline =
+        [backend->device newRenderPipelineStateWithDescriptor:desc
+                                                        error:&error];
+    [desc release];
+    [vs release];
+    if (!backend->depth_fill_pipeline) {
+        fprintf(stderr, "xemu_ios: metal: depth fill pipeline failed: %s\n",
+                error.localizedDescription.UTF8String);
+        return false;
+    }
+
+    /* Indexed by which of depth (1) and stencil (2) are written */
+    for (int i = 1; i < 4; i++) {
+        MTLDepthStencilDescriptor *state =
+            [[MTLDepthStencilDescriptor alloc] init];
+        state.depthCompareFunction = MTLCompareFunctionAlways;
+        state.depthWriteEnabled = (i & 1) != 0;
+        if (i & 2) {
+            MTLStencilDescriptor *stencil = [[MTLStencilDescriptor alloc] init];
+            stencil.stencilCompareFunction = MTLCompareFunctionAlways;
+            stencil.depthStencilPassOperation = MTLStencilOperationReplace;
+            state.frontFaceStencil = stencil;
+            state.backFaceStencil = stencil;
+            [stencil release];
+        }
+        backend->depth_fill_states[i] =
+            [backend->device newDepthStencilStateWithDescriptor:state];
+        [state release];
+    }
+    return true;
 }
 
 MtlBackend *mtl_backend_create(void *metal_layer, void *vram, size_t vram_size,
@@ -223,6 +383,16 @@ MtlBackend *mtl_backend_create(void *metal_layer, void *vram, size_t vram_size,
             return NULL;
         }
 
+        backend->ring = [backend->device
+            newBufferWithLength:RING_SIZE
+                        options:MTLResourceStorageModeShared];
+        if (!backend->ring || !create_dummy_textures(backend) ||
+            !create_depth_fill(backend)) {
+            *error = "Metal renderer: could not set up drawing resources";
+            mtl_backend_destroy(backend);
+            return NULL;
+        }
+
         layer.device = backend->device;
         layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
 
@@ -245,6 +415,15 @@ void mtl_backend_destroy(MtlBackend *backend)
         }
     }
     [backend->display_pipeline release];
+    [backend->depth_fill_pipeline release];
+    for (int i = 0; i < 4; i++) {
+        [backend->depth_fill_states[i] release];
+    }
+    for (int i = 0; i <= MTL_SAMPLER_CUBE; i++) {
+        [backend->dummy_textures[i] release];
+    }
+    [backend->dummy_sampler release];
+    [backend->ring release];
     [backend->library release];
     [backend->vram release];
     [backend->queue release];
@@ -276,6 +455,22 @@ MtlImage *mtl_image_create(MtlBackend *backend, MtlImageFormat format,
         image->format = format;
         image->width = width;
         image->height = height;
+
+        if (format == MTL_IMAGE_DEPTH_STENCIL) {
+            /* Define the contents; the guest may test before it clears */
+            end_pass(backend);
+            MTLRenderPassDescriptor *pass =
+                [MTLRenderPassDescriptor renderPassDescriptor];
+            pass.depthAttachment.texture = texture;
+            pass.depthAttachment.loadAction = MTLLoadActionClear;
+            pass.depthAttachment.storeAction = MTLStoreActionStore;
+            pass.depthAttachment.clearDepth = 1.0;
+            pass.stencilAttachment.texture = texture;
+            pass.stencilAttachment.loadAction = MTLLoadActionClear;
+            pass.stencilAttachment.storeAction = MTLStoreActionStore;
+            [[open_commands(backend)
+                renderCommandEncoderWithDescriptor:pass] endEncoding];
+        }
         return image;
     }
 }
@@ -295,8 +490,9 @@ void mtl_image_load(MtlBackend *backend, MtlImage *image, size_t vram_offset,
                     size_t pitch)
 {
     @autoreleasepool {
-        id<MTLCommandBuffer> commands = [backend->queue commandBuffer];
-        id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
+        end_pass(backend);
+        id<MTLBlitCommandEncoder> blit =
+            [open_commands(backend) blitCommandEncoder];
         [blit copyFromBuffer:backend->vram
                    sourceOffset:vram_offset
               sourceBytesPerRow:pitch
@@ -307,7 +503,6 @@ void mtl_image_load(MtlBackend *backend, MtlImage *image, size_t vram_offset,
                destinationLevel:0
               destinationOrigin:MTLOriginMake(0, 0, 0)];
         [blit endEncoding];
-        submit(backend, commands);
         mtl_backend_wait(backend);
     }
 }
@@ -316,8 +511,9 @@ void mtl_image_store(MtlBackend *backend, MtlImage *image, size_t vram_offset,
                      size_t pitch)
 {
     @autoreleasepool {
-        id<MTLCommandBuffer> commands = [backend->queue commandBuffer];
-        id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
+        end_pass(backend);
+        id<MTLBlitCommandEncoder> blit =
+            [open_commands(backend) blitCommandEncoder];
         [blit copyFromTexture:image->texture
                       sourceSlice:0
                       sourceLevel:0
@@ -328,7 +524,6 @@ void mtl_image_store(MtlBackend *backend, MtlImage *image, size_t vram_offset,
            destinationBytesPerRow:pitch
          destinationBytesPerImage:pitch * image->height];
         [blit endEncoding];
-        submit(backend, commands);
         mtl_backend_wait(backend);
     }
 }
@@ -350,9 +545,9 @@ void mtl_image_clear(MtlBackend *backend, MtlImage *image, unsigned int x,
         pass.colorAttachments[0].clearColor =
             MTLClearColorMake(rgba[0], rgba[1], rgba[2], rgba[3]);
 
-        id<MTLCommandBuffer> commands = [backend->queue commandBuffer];
+        end_pass(backend);
         id<MTLRenderCommandEncoder> encoder =
-            [commands renderCommandEncoderWithDescriptor:pass];
+            [open_commands(backend) renderCommandEncoderWithDescriptor:pass];
 
         id<MTLRenderPipelineState> pipeline =
             whole ? nil : fill_pipeline(backend, image->format, channels);
@@ -367,7 +562,6 @@ void mtl_image_clear(MtlBackend *backend, MtlImage *image, unsigned int x,
         }
 
         [encoder endEncoding];
-        submit(backend, commands);
     }
 }
 
@@ -416,48 +610,396 @@ void mtl_shader_destroy(MtlShader *shader)
     free(shader);
 }
 
-bool mtl_shader_link_check(MtlBackend *backend, MtlShader *vertex,
-                           MtlShader *fragment, unsigned int float_attrs,
-                           unsigned int int_attrs, char *error,
-                           size_t error_size)
+void mtl_image_clear_depth(MtlBackend *backend, MtlImage *image,
+                           unsigned int x, unsigned int y, unsigned int width,
+                           unsigned int height, bool clear_depth, float depth,
+                           bool clear_stencil, unsigned int stencil)
+{
+    unsigned int which = (clear_depth ? 1 : 0) | (clear_stencil ? 2 : 0);
+    if (!which) {
+        return;
+    }
+
+    @autoreleasepool {
+        MTLRenderPassDescriptor *pass =
+            [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.depthAttachment.texture = image->texture;
+        pass.depthAttachment.loadAction = MTLLoadActionLoad;
+        pass.depthAttachment.storeAction = MTLStoreActionStore;
+        pass.stencilAttachment.texture = image->texture;
+        pass.stencilAttachment.loadAction = MTLLoadActionLoad;
+        pass.stencilAttachment.storeAction = MTLStoreActionStore;
+
+        end_pass(backend);
+        id<MTLRenderCommandEncoder> encoder =
+            [open_commands(backend) renderCommandEncoderWithDescriptor:pass];
+        MTLScissorRect scissor = { x, y, width, height };
+        [encoder setRenderPipelineState:backend->depth_fill_pipeline];
+        [encoder setDepthStencilState:backend->depth_fill_states[which]];
+        [encoder setStencilReferenceValue:stencil];
+        [encoder setDepthClipMode:MTLDepthClipModeClamp];
+        [encoder setScissorRect:scissor];
+        [encoder setVertexBytes:&depth length:sizeof(depth) atIndex:0];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangle
+                    vertexStart:0
+                    vertexCount:3];
+        [encoder endEncoding];
+    }
+}
+
+static MTLVertexFormat vertex_format(unsigned int kind, unsigned int count)
+{
+    static const MTLVertexFormat formats[][4] = {
+        [MTL_VERTEX_UBYTE_NORM] = {
+            MTLVertexFormatUCharNormalized, MTLVertexFormatUChar2Normalized,
+            MTLVertexFormatUChar3Normalized, MTLVertexFormatUChar4Normalized,
+        },
+        [MTL_VERTEX_SHORT_NORM] = {
+            MTLVertexFormatShortNormalized, MTLVertexFormatShort2Normalized,
+            MTLVertexFormatShort3Normalized, MTLVertexFormatShort4Normalized,
+        },
+        [MTL_VERTEX_SHORT] = {
+            MTLVertexFormatShort, MTLVertexFormatShort2,
+            MTLVertexFormatShort3, MTLVertexFormatShort4,
+        },
+        [MTL_VERTEX_FLOAT] = {
+            MTLVertexFormatFloat, MTLVertexFormatFloat2,
+            MTLVertexFormatFloat3, MTLVertexFormatFloat4,
+        },
+        [MTL_VERTEX_INT] = {
+            MTLVertexFormatInt, MTLVertexFormatInt2,
+            MTLVertexFormatInt3, MTLVertexFormatInt4,
+        },
+    };
+    return formats[kind][(count - 1) & 3];
+}
+
+/* Index by the register encodings */
+static const MTLBlendFactor blend_factors[16] = {
+    MTLBlendFactorZero,
+    MTLBlendFactorOne,
+    MTLBlendFactorSourceColor,
+    MTLBlendFactorOneMinusSourceColor,
+    MTLBlendFactorSourceAlpha,
+    MTLBlendFactorOneMinusSourceAlpha,
+    MTLBlendFactorDestinationAlpha,
+    MTLBlendFactorOneMinusDestinationAlpha,
+    MTLBlendFactorDestinationColor,
+    MTLBlendFactorOneMinusDestinationColor,
+    MTLBlendFactorSourceAlphaSaturated,
+    MTLBlendFactorZero,
+    MTLBlendFactorBlendColor,
+    MTLBlendFactorOneMinusBlendColor,
+    MTLBlendFactorBlendAlpha,
+    MTLBlendFactorOneMinusBlendAlpha,
+};
+
+static const MTLBlendOperation blend_operations[8] = {
+    MTLBlendOperationSubtract,
+    MTLBlendOperationReverseSubtract,
+    MTLBlendOperationAdd,
+    MTLBlendOperationMin,
+    MTLBlendOperationMax,
+    MTLBlendOperationReverseSubtract,
+    MTLBlendOperationAdd,
+    MTLBlendOperationAdd,
+};
+
+MtlPipeline *mtl_pipeline_create(MtlBackend *backend,
+                                 const MtlPipelineDesc *info, char *error,
+                                 size_t error_size)
 {
     @autoreleasepool {
         MTLVertexDescriptor *layout = [MTLVertexDescriptor vertexDescriptor];
-        for (unsigned int i = 0; i < 16; i++) {
-            bool is_int = int_attrs & (1u << i);
-            if (!is_int && !(float_attrs & (1u << i))) {
+        for (unsigned int i = 0; i < MTL_NUM_ATTRIBUTES; i++) {
+            if (info->attributes[i].kind == MTL_VERTEX_NONE) {
                 continue;
             }
-            layout.attributes[i].format =
-                is_int ? MTLVertexFormatInt : MTLVertexFormatFloat4;
+            layout.attributes[i].format = vertex_format(
+                info->attributes[i].kind, info->attributes[i].count);
             layout.attributes[i].offset = 0;
             layout.attributes[i].bufferIndex = i;
-            layout.layouts[i].stride = 16;
+            layout.layouts[i].stride = info->attributes[i].stride;
         }
 
         MTLRenderPipelineDescriptor *desc =
             [[MTLRenderPipelineDescriptor alloc] init];
-        desc.vertexFunction = vertex->function;
-        desc.fragmentFunction = fragment->function;
+        desc.vertexFunction = info->vertex->function;
+        desc.fragmentFunction = info->fragment->function;
         desc.vertexDescriptor = layout;
-        desc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
-        desc.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
-        desc.stencilAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+
+        if (info->color_format != MTL_NO_COLOR) {
+            MTLRenderPipelineColorAttachmentDescriptor *color =
+                desc.colorAttachments[0];
+            color.pixelFormat =
+                pixel_format((MtlImageFormat)info->color_format);
+
+            MTLColorWriteMask mask = MTLColorWriteMaskNone;
+            if (info->color_write & MTL_CHANNEL_R) {
+                mask |= MTLColorWriteMaskRed;
+            }
+            if (info->color_write & MTL_CHANNEL_G) {
+                mask |= MTLColorWriteMaskGreen;
+            }
+            if (info->color_write & MTL_CHANNEL_B) {
+                mask |= MTLColorWriteMaskBlue;
+            }
+            if (info->color_write & MTL_CHANNEL_A) {
+                mask |= MTLColorWriteMaskAlpha;
+            }
+            color.writeMask = mask;
+
+            if (info->blend) {
+                color.blendingEnabled = YES;
+                color.sourceRGBBlendFactor =
+                    blend_factors[info->blend_sfactor & 15];
+                color.sourceAlphaBlendFactor =
+                    blend_factors[info->blend_sfactor & 15];
+                color.destinationRGBBlendFactor =
+                    blend_factors[info->blend_dfactor & 15];
+                color.destinationAlphaBlendFactor =
+                    blend_factors[info->blend_dfactor & 15];
+                color.rgbBlendOperation =
+                    blend_operations[info->blend_equation & 7];
+                color.alphaBlendOperation =
+                    blend_operations[info->blend_equation & 7];
+            }
+        }
+        if (info->has_depth) {
+            desc.depthAttachmentPixelFormat =
+                MTLPixelFormatDepth32Float_Stencil8;
+            desc.stencilAttachmentPixelFormat =
+                MTLPixelFormatDepth32Float_Stencil8;
+        }
 
         NSError *link_error = nil;
-        id<MTLRenderPipelineState> pipeline =
+        id<MTLRenderPipelineState> state =
             [backend->device newRenderPipelineStateWithDescriptor:desc
                                                             error:&link_error];
         [desc release];
 
-        if (!pipeline) {
+        if (!state) {
             snprintf(error, error_size, "%s",
                      link_error.localizedDescription.UTF8String);
-            return false;
+            return NULL;
         }
 
-        [pipeline release];
+        MtlPipeline *pipeline = calloc(1, sizeof(*pipeline));
+        pipeline->state = state;
+        return pipeline;
+    }
+}
+
+void mtl_pipeline_destroy(MtlPipeline *pipeline)
+{
+    if (!pipeline) {
+        return;
+    }
+
+    [pipeline->state release];
+    free(pipeline);
+}
+
+static MTLStencilOperation stencil_operation(unsigned int op)
+{
+    /* The register encoding is Metal's order, starting from one */
+    return op >= 1 && op <= 8 ? (MTLStencilOperation)(op - 1) :
+                                MTLStencilOperationKeep;
+}
+
+MtlDepthState *mtl_depth_state_create(MtlBackend *backend,
+                                      const MtlDepthDesc *info)
+{
+    @autoreleasepool {
+        MTLDepthStencilDescriptor *desc =
+            [[MTLDepthStencilDescriptor alloc] init];
+        /* Compare functions are encoded in Metal's order */
+        desc.depthCompareFunction =
+            info->depth_test ? (MTLCompareFunction)(info->depth_func & 7) :
+                               MTLCompareFunctionAlways;
+        desc.depthWriteEnabled = info->depth_test && info->depth_write;
+
+        if (info->stencil_test) {
+            MTLStencilDescriptor *stencil = [[MTLStencilDescriptor alloc] init];
+            stencil.stencilCompareFunction =
+                (MTLCompareFunction)(info->stencil_func & 7);
+            stencil.stencilFailureOperation = stencil_operation(info->op_fail);
+            stencil.depthFailureOperation = stencil_operation(info->op_zfail);
+            stencil.depthStencilPassOperation =
+                stencil_operation(info->op_zpass);
+            stencil.readMask = info->read_mask;
+            stencil.writeMask = info->write_mask;
+            desc.frontFaceStencil = stencil;
+            desc.backFaceStencil = stencil;
+            [stencil release];
+        }
+
+        id<MTLDepthStencilState> state =
+            [backend->device newDepthStencilStateWithDescriptor:desc];
+        [desc release];
+        if (!state) {
+            return NULL;
+        }
+
+        MtlDepthState *depth = calloc(1, sizeof(*depth));
+        depth->state = state;
+        return depth;
+    }
+}
+
+void mtl_depth_state_destroy(MtlDepthState *state)
+{
+    if (!state) {
+        return;
+    }
+
+    [state->state release];
+    free(state);
+}
+
+static size_t ring_round(size_t size)
+{
+    return (size + RING_ALIGN - 1) & ~(size_t)(RING_ALIGN - 1);
+}
+
+bool mtl_ring_reserve(MtlBackend *backend, size_t size, unsigned int pieces)
+{
+    size_t needed = size + (size_t)pieces * RING_ALIGN;
+
+    if (needed > RING_SIZE) {
+        return false;
+    }
+    if (backend->ring_offset + needed > RING_SIZE) {
+        mtl_backend_wait(backend);
+    }
+    return true;
+}
+
+void *mtl_ring_alloc(MtlBackend *backend, size_t size, size_t *offset)
+{
+    *offset = backend->ring_offset;
+    backend->ring_offset += ring_round(size);
+    return (char *)backend->ring.contents + *offset;
+}
+
+static bool begin_pass(MtlBackend *backend, const MtlDraw *draw)
+{
+    id<MTLTexture> color = draw->color ? draw->color->texture : nil;
+    id<MTLTexture> depth = draw->depth ? draw->depth->texture : nil;
+
+    if (backend->pass && backend->pass_color == color &&
+        backend->pass_depth == depth) {
         return true;
+    }
+    end_pass(backend);
+
+    MTLRenderPassDescriptor *desc =
+        [MTLRenderPassDescriptor renderPassDescriptor];
+    if (color) {
+        desc.colorAttachments[0].texture = color;
+        desc.colorAttachments[0].loadAction = MTLLoadActionLoad;
+        desc.colorAttachments[0].storeAction = MTLStoreActionStore;
+    }
+    if (depth) {
+        desc.depthAttachment.texture = depth;
+        desc.depthAttachment.loadAction = MTLLoadActionLoad;
+        desc.depthAttachment.storeAction = MTLStoreActionStore;
+        desc.stencilAttachment.texture = depth;
+        desc.stencilAttachment.loadAction = MTLLoadActionLoad;
+        desc.stencilAttachment.storeAction = MTLStoreActionStore;
+    }
+
+    id<MTLRenderCommandEncoder> pass =
+        [open_commands(backend) renderCommandEncoderWithDescriptor:desc];
+    if (!pass) {
+        return false;
+    }
+    backend->pass = [pass retain];
+    backend->pass_color = [color retain];
+    backend->pass_depth = [depth retain];
+    /* Hardware clamps depth instead of clipping */
+    [pass setDepthClipMode:MTLDepthClipModeClamp];
+    return true;
+}
+
+void mtl_draw(MtlBackend *backend, const MtlDraw *draw)
+{
+    @autoreleasepool {
+        if (!begin_pass(backend, draw)) {
+            return;
+        }
+        id<MTLRenderCommandEncoder> pass = backend->pass;
+
+        if (backend->pass_pipeline != draw->pipeline->state) {
+            backend->pass_pipeline = draw->pipeline->state;
+            [pass setRenderPipelineState:backend->pass_pipeline];
+        }
+        if (draw->depth) {
+            [pass setDepthStencilState:draw->depth_state->state];
+            [pass setStencilReferenceValue:draw->stencil_ref];
+        }
+
+        MTLViewport viewport = { 0, 0, draw->viewport_width,
+                                 draw->viewport_height, 0, 1 };
+        [pass setViewport:viewport];
+        MTLScissorRect scissor = { draw->scissor_x, draw->scissor_y,
+                                   draw->scissor_width, draw->scissor_height };
+        [pass setScissorRect:scissor];
+        [pass setCullMode:draw->cull == 1 ? MTLCullModeFront :
+                          draw->cull == 2 ? MTLCullModeBack :
+                                            MTLCullModeNone];
+        [pass setFrontFacingWinding:draw->front_ccw ?
+                                        MTLWindingCounterClockwise :
+                                        MTLWindingClockwise];
+        [pass setTriangleFillMode:draw->wireframe ? MTLTriangleFillModeLines :
+                                                    MTLTriangleFillModeFill];
+        [pass setBlendColorRed:draw->blend_color[0]
+                         green:draw->blend_color[1]
+                          blue:draw->blend_color[2]
+                         alpha:draw->blend_color[3]];
+
+        for (unsigned int i = 0; i < MTL_NUM_ATTRIBUTES; i++) {
+            if (draw->attributes & (1u << i)) {
+                [pass setVertexBuffer:backend->ring
+                               offset:draw->attribute_offsets[i]
+                              atIndex:i];
+            }
+        }
+        if (draw->has_vertex_uniforms) {
+            [pass setVertexBuffer:backend->ring
+                           offset:draw->vertex_uniforms
+                          atIndex:MTL_VERTEX_UNIFORM_INDEX];
+        }
+        if (draw->has_fragment_uniforms) {
+            [pass setFragmentBuffer:backend->ring
+                             offset:draw->fragment_uniforms
+                            atIndex:MTL_FRAGMENT_UNIFORM_INDEX];
+        }
+        for (unsigned int i = 0; i < MTL_NUM_TEXTURE_SLOTS; i++) {
+            unsigned int kind = draw->samplers[i];
+            if (kind != MTL_SAMPLER_NONE && kind <= MTL_SAMPLER_CUBE) {
+                [pass setFragmentTexture:backend->dummy_textures[kind]
+                                 atIndex:MTL_FIRST_TEXTURE_INDEX + i];
+                [pass setFragmentSamplerState:backend->dummy_sampler
+                                      atIndex:MTL_FIRST_TEXTURE_INDEX + i];
+            }
+        }
+
+        MTLPrimitiveType type =
+            draw->primitive == MTL_PRIM_POINTS ? MTLPrimitiveTypePoint :
+            draw->primitive == MTL_PRIM_LINES  ? MTLPrimitiveTypeLine :
+                                                 MTLPrimitiveTypeTriangle;
+        if (draw->index_count) {
+            [pass drawIndexedPrimitives:type
+                             indexCount:draw->index_count
+                              indexType:MTLIndexTypeUInt32
+                            indexBuffer:backend->ring
+                      indexBufferOffset:draw->index_offset];
+        } else {
+            [pass drawPrimitives:type
+                     vertexStart:draw->vertex_start
+                     vertexCount:draw->vertex_count];
+        }
     }
 }
 
@@ -521,7 +1063,8 @@ bool mtl_backend_present(MtlBackend *backend, MtlImage *image, float aspect,
         pass.colorAttachments[0].storeAction = MTLStoreActionStore;
         pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
 
-        id<MTLCommandBuffer> commands = [backend->queue commandBuffer];
+        end_pass(backend);
+        id<MTLCommandBuffer> commands = open_commands(backend);
         id<MTLRenderCommandEncoder> encoder =
             [commands renderCommandEncoderWithDescriptor:pass];
 
@@ -552,7 +1095,6 @@ bool mtl_backend_present(MtlBackend *backend, MtlImage *image, float aspect,
 
         [encoder endEncoding];
         [commands presentDrawable:drawable];
-        submit(backend, commands);
 
         /*
          * One frame in flight: the CPU waits for the GPU, as the Vulkan

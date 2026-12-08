@@ -1,8 +1,9 @@
 /*
  * Geforce NV2A PGRAPH Metal Renderer: color surfaces
  *
- * Follows the surface rules of the Vulkan renderer. Depth/stencil surfaces,
- * swizzled surfaces and resolution scaling are not handled yet.
+ * Follows the surface rules of the Vulkan renderer. Depth/stencil buffers are
+ * kept only on the GPU, so the guest cannot yet read them. Swizzled surfaces
+ * and resolution scaling are not handled yet.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -174,6 +175,25 @@ static void evict_surface(NV2AState *d, MtlSurface *surface)
     remove_surface(d, surface);
 }
 
+void pgraph_mtl_download_surfaces_in_range(NV2AState *d, hwaddr start,
+                                           hwaddr len)
+{
+    MtlSurface *surface;
+
+    QTAILQ_FOREACH(surface, &d->pgraph.mtl_renderer_state->surfaces, entry) {
+        if (overlaps(surface, start, len)) {
+            pgraph_mtl_surface_download_if_dirty(d, surface);
+        }
+    }
+}
+
+static void remove_depth_surface(PGRAPHMtlState *r, MtlDepthSurface *surface)
+{
+    QTAILQ_REMOVE(&r->depth_surfaces, surface, entry);
+    mtl_image_destroy(surface->image);
+    g_free(surface);
+}
+
 void pgraph_mtl_expire_surfaces(NV2AState *d)
 {
     PGRAPHMtlState *r = d->pgraph.mtl_renderer_state;
@@ -183,6 +203,14 @@ void pgraph_mtl_expire_surfaces(NV2AState *d)
         if ((int)(d->pgraph.frame_time - surface->frame_time) >=
             MAX_SURFACE_FRAME_AGE) {
             evict_surface(d, surface);
+        }
+    }
+
+    MtlDepthSurface *depth, *next_depth;
+    QTAILQ_FOREACH_SAFE(depth, &r->depth_surfaces, entry, next_depth) {
+        if ((int)(d->pgraph.frame_time - depth->frame_time) >=
+            MAX_SURFACE_FRAME_AGE) {
+            remove_depth_surface(r, depth);
         }
     }
 }
@@ -287,22 +315,142 @@ static MtlSurface *color_surface(NV2AState *d)
     return surface;
 }
 
-void pgraph_mtl_clear_surface(NV2AState *d, uint32_t parameter)
+/* The size a render target needs to cover the surface clip */
+static bool target_size(PGRAPHState *pg, unsigned int *width,
+                        unsigned int *height)
+{
+    if (pg->surface_type == NV097_SET_SURFACE_FORMAT_TYPE_SWIZZLE) {
+        return false;
+    }
+
+    *width = pg->surface_shape.clip_width;
+    *height = pg->surface_shape.clip_height;
+    pgraph_apply_anti_aliasing_factor(pg, width, height);
+    *width += pg->surface_shape.clip_x;
+    *height += pg->surface_shape.clip_y;
+
+    return *width && *height && *width <= MAX_SURFACE_DIMENSION &&
+           *height <= MAX_SURFACE_DIMENSION;
+}
+
+static bool has_zeta_format(PGRAPHState *pg)
+{
+    return pg->surface_shape.zeta_format == NV097_SET_SURFACE_FORMAT_ZETA_Z16 ||
+           pg->surface_shape.zeta_format ==
+               NV097_SET_SURFACE_FORMAT_ZETA_Z24S8;
+}
+
+/* Find or create the current depth buffer, at least width by height. */
+static MtlDepthSurface *depth_surface(NV2AState *d, unsigned int width,
+                                      unsigned int height)
 {
     PGRAPHState *pg = &d->pgraph;
     PGRAPHMtlState *r = pg->mtl_renderer_state;
 
-    if (!(parameter & NV097_CLEAR_SURFACE_COLOR)) {
-        r->stats.skipped_clears++; /* Depth/stencil only */
-        return;
+    if (!has_zeta_format(pg)) {
+        return NULL;
     }
 
-    MtlSurface *surface = color_surface(d);
+    DMAObject dma = nv_dma_load(d, pg->dma_zeta);
+    hwaddr addr = dma.address + pg->surface_zeta.offset;
+    if (dma.dma_class != NV_DMA_IN_MEMORY_CLASS ||
+        addr >= memory_region_size(d->vram)) {
+        return NULL;
+    }
+
+    MtlDepthSurface *surface;
+    QTAILQ_FOREACH(surface, &r->depth_surfaces, entry) {
+        if (surface->vram_addr == addr) {
+            break;
+        }
+    }
+
+    if (surface &&
+        (surface->width < width || surface->height < height)) {
+        remove_depth_surface(r, surface);
+        surface = NULL;
+    }
+
     if (!surface) {
-        r->stats.skipped_clears++;
-        return;
+        MtlImage *image = mtl_image_create(r->backend, MTL_IMAGE_DEPTH_STENCIL,
+                                           width, height);
+        if (!image) {
+            return NULL;
+        }
+        surface = g_new0(MtlDepthSurface, 1);
+        surface->vram_addr = addr;
+        surface->width = width;
+        surface->height = height;
+        surface->image = image;
+        QTAILQ_INSERT_HEAD(&r->depth_surfaces, surface, entry);
     }
 
+    surface->frame_time = pg->frame_time;
+    return surface;
+}
+
+/*
+ * Find the render targets for a draw. Sets the surface dimensions that the
+ * shader uniforms are computed from.
+ */
+bool pgraph_mtl_bind_targets(NV2AState *d, bool want_color, bool want_zeta,
+                             MtlSurface **color, MtlImage **depth,
+                             unsigned int *width, unsigned int *height)
+{
+    PGRAPHState *pg = &d->pgraph;
+
+    pg->surface_shape.z_format =
+        GET_MASK(pgraph_reg_r(pg, NV_PGRAPH_SETUPRASTER),
+                 NV_PGRAPH_SETUPRASTER_Z_FORMAT);
+
+    *color = NULL;
+    *depth = NULL;
+
+    if (want_color) {
+        *color = color_surface(d);
+        if (!*color) {
+            return false;
+        }
+        *width = (*color)->width;
+        *height = (*color)->height;
+    } else if (!target_size(pg, width, height)) {
+        return false;
+    }
+
+    if (want_zeta) {
+        MtlDepthSurface *zeta = depth_surface(d, *width, *height);
+        if (zeta) {
+            *depth = zeta->image;
+        }
+    }
+
+    if (!*color && !*depth) {
+        return false;
+    }
+
+    pg->surface_binding_dim.width = *width;
+    pg->surface_binding_dim.clip_x = pg->surface_shape.clip_x;
+    pg->surface_binding_dim.clip_width = pg->surface_shape.clip_width;
+    pg->surface_binding_dim.height = *height;
+    pg->surface_binding_dim.clip_y = pg->surface_shape.clip_y;
+    pg->surface_binding_dim.clip_height = pg->surface_shape.clip_height;
+    return true;
+}
+
+void pgraph_mtl_mark_drawn(NV2AState *d, MtlSurface *color, bool color_write)
+{
+    if (color) {
+        color->draw_dirty |= color_write;
+        color->frame_time = d->pgraph.frame_time;
+    }
+}
+
+/* The clear rectangle, within a target of the given size */
+static bool clear_rect(PGRAPHState *pg, unsigned int target_width,
+                       unsigned int target_height, unsigned int *x,
+                       unsigned int *y, unsigned int *width,
+                       unsigned int *height)
+{
     uint32_t rect_x = pgraph_reg_r(pg, NV_PGRAPH_CLEARRECTX);
     uint32_t rect_y = pgraph_reg_r(pg, NV_PGRAPH_CLEARRECTY);
     unsigned int xmin = GET_MASK(rect_x, NV_PGRAPH_CLEARRECTX_XMIN);
@@ -310,22 +458,37 @@ void pgraph_mtl_clear_surface(NV2AState *d, uint32_t parameter)
     unsigned int ymin = GET_MASK(rect_y, NV_PGRAPH_CLEARRECTY_YMIN);
     unsigned int ymax = GET_MASK(rect_y, NV_PGRAPH_CLEARRECTY_YMAX);
 
-    xmin = MIN(xmin, surface->width - 1);
-    ymin = MIN(ymin, surface->height - 1);
-    xmax = MAX(xmin, MIN(xmax, surface->width - 1));
-    ymax = MAX(ymin, MIN(ymax, surface->height - 1));
+    xmin = MIN(xmin, target_width - 1);
+    ymin = MIN(ymin, target_height - 1);
+    xmax = MAX(xmin, MIN(xmax, target_width - 1));
+    ymax = MAX(ymin, MIN(ymax, target_height - 1));
 
-    unsigned int width = xmax - xmin + 1;
-    unsigned int height = ymax - ymin + 1;
-    pgraph_apply_anti_aliasing_factor(pg, &xmin, &ymin);
-    pgraph_apply_anti_aliasing_factor(pg, &width, &height);
+    *width = xmax - xmin + 1;
+    *height = ymax - ymin + 1;
+    *x = xmin;
+    *y = ymin;
+    pgraph_apply_anti_aliasing_factor(pg, x, y);
+    pgraph_apply_anti_aliasing_factor(pg, width, height);
 
     /* Metal rejects rectangles that leave the image */
-    if (xmin >= surface->width || ymin >= surface->height) {
-        return;
+    if (*x >= target_width || *y >= target_height) {
+        return false;
     }
-    width = MIN(width, surface->width - xmin);
-    height = MIN(height, surface->height - ymin);
+    *width = MIN(*width, target_width - *x);
+    *height = MIN(*height, target_height - *y);
+    return true;
+}
+
+static bool clear_color(NV2AState *d, uint32_t parameter, MtlSurface *surface)
+{
+    PGRAPHState *pg = &d->pgraph;
+    PGRAPHMtlState *r = pg->mtl_renderer_state;
+    unsigned int x, y, width, height;
+
+    if (!clear_rect(pg, surface->width, surface->height, &x, &y, &width,
+                    &height)) {
+        return false;
+    }
 
     unsigned int channels =
         ((parameter & NV097_CLEAR_SURFACE_R) ? MTL_CHANNEL_R : 0) |
@@ -341,19 +504,82 @@ void pgraph_mtl_clear_surface(NV2AState *d, uint32_t parameter)
     pgraph_get_clear_color(pg, rgba);
 
     /* No need to load pixels that are all about to be overwritten */
-    if (xmin == 0 && ymin == 0 && width == surface->width &&
+    if (x == 0 && y == 0 && width == surface->width &&
         height == surface->height && channels == MTL_CHANNEL_ALL) {
         surface->upload_pending = false;
     }
     pgraph_mtl_surface_upload_if_pending(d, surface);
 
-    mtl_image_clear(r->backend, surface->image, xmin, ymin, width, height,
-                    rgba, channels);
+    mtl_image_clear(r->backend, surface->image, x, y, width, height, rgba,
+                    channels);
 
     surface->draw_dirty = true;
     surface->frame_time = pg->frame_time;
-    pg->draw_time++;
-    r->stats.clears++;
+    return true;
+}
+
+static bool clear_zeta(NV2AState *d, uint32_t parameter,
+                       const MtlSurface *color)
+{
+    PGRAPHState *pg = &d->pgraph;
+    PGRAPHMtlState *r = pg->mtl_renderer_state;
+    unsigned int target_width, target_height, x, y, width, height;
+
+    if (color) {
+        target_width = color->width;
+        target_height = color->height;
+    } else if (!target_size(pg, &target_width, &target_height)) {
+        return false;
+    }
+
+    MtlDepthSurface *surface = depth_surface(d, target_width, target_height);
+    if (!surface || !clear_rect(pg, target_width, target_height, &x, &y,
+                                &width, &height)) {
+        return false;
+    }
+
+    pg->surface_shape.z_format =
+        GET_MASK(pgraph_reg_r(pg, NV_PGRAPH_SETUPRASTER),
+                 NV_PGRAPH_SETUPRASTER_Z_FORMAT);
+
+    float depth;
+    int stencil;
+    pgraph_get_clear_depth_stencil_value(pg, &depth, &stencil);
+
+    mtl_image_clear_depth(
+        r->backend, surface->image, x, y, width, height,
+        parameter & NV097_CLEAR_SURFACE_Z, MIN(MAX(depth, 0.0f), 1.0f),
+        (parameter & NV097_CLEAR_SURFACE_STENCIL) &&
+            pg->surface_shape.zeta_format ==
+                NV097_SET_SURFACE_FORMAT_ZETA_Z24S8,
+        stencil);
+    return true;
+}
+
+void pgraph_mtl_clear_surface(NV2AState *d, uint32_t parameter)
+{
+    PGRAPHState *pg = &d->pgraph;
+    PGRAPHMtlState *r = pg->mtl_renderer_state;
+    bool cleared = false;
+    MtlSurface *color = NULL;
+
+    if (parameter & NV097_CLEAR_SURFACE_COLOR) {
+        color = color_surface(d);
+        if (color) {
+            cleared |= clear_color(d, parameter, color);
+        }
+    }
+
+    if (parameter & (NV097_CLEAR_SURFACE_Z | NV097_CLEAR_SURFACE_STENCIL)) {
+        cleared |= clear_zeta(d, parameter, color);
+    }
+
+    if (cleared) {
+        pg->draw_time++;
+        r->stats.clears++;
+    } else {
+        r->stats.skipped_clears++;
+    }
 }
 
 void pgraph_mtl_surface_flush(NV2AState *d)
@@ -364,6 +590,11 @@ void pgraph_mtl_surface_flush(NV2AState *d)
     QTAILQ_FOREACH_SAFE(surface, &r->surfaces, entry, next) {
         evict_surface(d, surface);
     }
+
+    MtlDepthSurface *depth, *next_depth;
+    QTAILQ_FOREACH_SAFE(depth, &r->depth_surfaces, entry, next_depth) {
+        remove_depth_surface(r, depth);
+    }
 }
 
 void pgraph_mtl_init_surfaces(PGRAPHState *pg)
@@ -371,6 +602,7 @@ void pgraph_mtl_init_surfaces(PGRAPHState *pg)
     PGRAPHMtlState *r = pg->mtl_renderer_state;
 
     QTAILQ_INIT(&r->surfaces);
+    QTAILQ_INIT(&r->depth_surfaces);
     qemu_event_init(&r->downloads_complete, false);
     qemu_event_init(&r->dirty_surfaces_download_complete, false);
 }
