@@ -555,8 +555,11 @@ final class EmulatorCoreRuntime: ObservableObject {
         session: NativeMetalPresenterSession
     ) -> Int32 {
         MetalDiagnostics.configurePerformanceHUD()
-        let bundleIdentifier = Bundle.main.bundleIdentifier?.lowercased() ?? ""
-        let useVulkanSwapchain = bundleIdentifier.hasPrefix("com.mafty.dukex")
+        // Always use the native CAMetalLayer presenter: this build has no working
+        // OpenGL path on iOS. Don't decide by bundle ID, which changes when the
+        // app is re-signed or run inside a container such as LiveContainer.
+        let useVulkanSwapchain = true
+        fputs("xemu_ios: bundle id \(Bundle.main.bundleIdentifier ?? "unknown"), native presenter on\n", stderr)
         let presentPacingMode = PresentPacingMode.current
         let forceThirtyFPSLock =
             UserDefaults.standard.object(forKey: EmulatorFileStore.forceThirtyFPSLockEnabledKey) as? Bool ?? false
