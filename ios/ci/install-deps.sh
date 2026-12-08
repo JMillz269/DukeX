@@ -9,8 +9,27 @@ VCPKG_COMMIT=5cad5d02c2d9e42995c440b56e9a99a9e164fe05
 MOLTENVK_VERSION=v1.4.1
 MOLTENVK_SHA256=54336b90212c390ed5935c96460aed3bf651ad7d3c0f0e956586ce18e9c0b701
 
-HOMEBREW_NO_AUTO_UPDATE=1 brew install \
-  meson ninja pkgconf cmake autoconf autoconf-archive automake libtool
+# Install only what the image lacks, without upgrading anything else. Meson is
+# not listed: QEMU's configure uses the copy bundled in python/wheels.
+export HOMEBREW_NO_AUTO_UPDATE=1
+export HOMEBREW_NO_INSTALL_UPGRADE=1
+export HOMEBREW_NO_INSTALL_CLEANUP=1
+export HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
+export HOMEBREW_NO_ENV_HINTS=1
+
+for formula in ninja pkgconf cmake autoconf autoconf-archive automake libtool; do
+  if ! brew list --formula "${formula}" >/dev/null 2>&1; then
+    # brew can exit non-zero for a failed post-install step even though the
+    # tool works, so the check below decides whether the build can continue.
+    brew install "${formula}" || echo "warning: brew reported a problem with ${formula}"
+  fi
+done
+
+for tool in ninja pkg-config cmake autoconf automake glibtoolize python3; do
+  printf '%s: ' "${tool}"
+  "${tool}" --version | sed -n 1p || { echo "missing or broken: ${tool}" >&2; exit 1; }
+done
+brew list --formula autoconf-archive >/dev/null
 
 mkdir -p "${DEPS_DIR}"
 
