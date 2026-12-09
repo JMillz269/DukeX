@@ -95,6 +95,14 @@ struct SettingsView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 
+                Toggle(isOn: $store.timerBusyWaitEnabled) {
+                    Label("Timers: Busy-Wait (Old Behavior)", systemImage: "timer")
+                }
+
+                Text("Off: the emulator's timer thread sleeps between timers, to save power. On: it spins on a CPU core, as before. Turn on only to compare, or if games stutter or run slow with it off. Changes apply on the next launch.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
                 VStack(alignment: .leading, spacing: 4) {
                     Label("Display Sync", systemImage: "display")
                     Text("Default Accurate. Controls display synchronization and frame presentation timing; Accurate uses FIFO with display sync for the most compatible output. Changes apply on the next launch.")

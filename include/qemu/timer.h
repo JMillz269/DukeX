@@ -766,6 +766,11 @@ int qemu_timeout_ns_to_ms(int64_t ns);
  */
 int qemu_poll_ns(GPollFD *fds, guint nfds, int64_t timeout);
 
+#ifdef CONFIG_IOS
+/* True if XEMU_IOS_TIMER_BUSY_WAIT=1 restores busy-waiting for near timers. */
+bool qemu_poll_ns_busy_waits(void);
+#endif
+
 /**
  * qemu_soonest_timeout:
  * @timeout1: first timeout in nanoseconds (or -1 for infinite)

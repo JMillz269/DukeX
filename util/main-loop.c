@@ -355,6 +355,58 @@ static void glib_pollfds_poll(void)
 
 #define MAX_MAIN_LOOP_SPIN (1000)
 
+#ifdef CONFIG_IOS
+/* Reports every 5 s how the main loop waited and how late it woke up. */
+static void ios_main_loop_stats(int64_t timeout, int64_t start, int ret)
+{
+    static int64_t window_start, late_total, late_max;
+    static unsigned waits, zero, brief, longer, by_event, timed_out, very_late;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+
+    waits++;
+    if (timeout == 0) {
+        zero++;
+    } else if (timeout > 0 && timeout < 1250000) {
+        brief++;
+    } else {
+        longer++;
+    }
+
+    if (ret > 0) {
+        by_event++;
+    } else if (timeout > 0) {
+        int64_t late = MAX(now - start - timeout, 0);
+
+        timed_out++;
+        late_total += late;
+        late_max = MAX(late_max, late);
+        if (late > 500000) {
+            very_late++;
+        }
+    }
+
+    if (!window_start) {
+        window_start = now;
+    }
+    if (now - window_start < 5000000000LL) {
+        return;
+    }
+
+    fprintf(stderr,
+            "xemu_ios: mainloop: mode=%s waits=%u zero=%u under_1250us=%u "
+            "longer=%u woken_by_event=%u late_avg=%" PRId64 "us late_max=%" PRId64
+            "us late_over_500us=%u\n",
+            qemu_poll_ns_busy_waits() ? "busy_wait" : "sleep",
+            waits, zero, brief, longer, by_event,
+            timed_out ? late_total / timed_out / 1000 : 0,
+            late_max / 1000, very_late);
+
+    window_start = now;
+    late_total = late_max = 0;
+    waits = zero = brief = longer = by_event = timed_out = very_late = 0;
+}
+#endif
+
 static int os_host_main_loop_wait(int64_t timeout)
 {
 #ifdef XBOX
@@ -374,7 +426,13 @@ static int os_host_main_loop_wait(int64_t timeout)
 #ifdef XBOX
     qemu_mutex_unlock_main_loop();
 #endif
+#ifdef CONFIG_IOS
+    int64_t wait_start = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+#endif
     ret = qemu_poll_ns((GPollFD *)gpollfds->data, gpollfds->len, timeout);
+#ifdef CONFIG_IOS
+    ios_main_loop_stats(timeout, wait_start, ret);
+#endif
 #ifdef XBOX
     qemu_mutex_lock_main_loop();
 #endif

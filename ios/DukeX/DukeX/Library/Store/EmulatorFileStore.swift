@@ -96,6 +96,11 @@ final class EmulatorFileStore: ObservableObject {
             UserDefaults.standard.set(audioAllCoresEnabled, forKey: Self.audioAllCoresEnabledKey)
         }
     }
+    @Published var timerBusyWaitEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(timerBusyWaitEnabled, forKey: Self.timerBusyWaitEnabledKey)
+        }
+    }
     @Published var xboxCameraPeripheralEnabled: Bool {
         didSet {
             let effectiveValue = Self.xboxCameraPeripheralAvailable && xboxCameraPeripheralEnabled
@@ -207,6 +212,7 @@ final class EmulatorFileStore: ObservableObject {
     nonisolated static let metalRendererEnabledKey = "DukeXMetalRendererEnabled"
     static let metalFrameAheadEnabledKey = "DukeXMetalFrameAheadEnabled"
     static let audioAllCoresEnabledKey = "DukeXAudioAllCoresEnabled"
+    static let timerBusyWaitEnabledKey = "DukeXTimerBusyWaitEnabled"
     static let xboxCameraPeripheralAvailable = false
     static let xboxCameraPeripheralEnabledKey = "DukeXXboxCameraPeripheralEnabled"
     static let xboxHeadsetMicPeripheralEnabledKey = "DukeXXboxHeadsetMicPeripheralEnabled"
@@ -366,6 +372,7 @@ final class EmulatorFileStore: ObservableObject {
         metalRendererEnabled = UserDefaults.standard.bool(forKey: Self.metalRendererEnabledKey)
         metalFrameAheadEnabled = UserDefaults.standard.bool(forKey: Self.metalFrameAheadEnabledKey)
         audioAllCoresEnabled = UserDefaults.standard.bool(forKey: Self.audioAllCoresEnabledKey)
+        timerBusyWaitEnabled = UserDefaults.standard.bool(forKey: Self.timerBusyWaitEnabledKey)
         let effectiveXboxCameraPeripheralEnabled = Self.xboxCameraPeripheralAvailable
             && (UserDefaults.standard.object(forKey: Self.xboxCameraPeripheralEnabledKey) as? Bool ?? false)
         xboxCameraPeripheralEnabled = effectiveXboxCameraPeripheralEnabled

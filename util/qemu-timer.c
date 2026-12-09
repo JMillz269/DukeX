@@ -320,12 +320,104 @@ int qemu_timeout_ns_to_ms(int64_t ns)
 }
 
 
+#ifdef CONFIG_IOS
+#include <sys/select.h>
+
+/*
+ * poll() only takes whole milliseconds and iOS has no ppoll(). pselect()
+ * takes a timespec, so short timer deadlines can be slept through instead of
+ * busy-waited, and the file descriptors still wake the thread early.
+ *
+ * Returns false if these descriptors cannot be waited on this way.
+ */
+static bool ios_pselect_ns(GPollFD *fds, guint nfds, int64_t timeout,
+                           int *result)
+{
+    fd_set readfds, writefds, exceptfds;
+    struct timespec ts = {
+        .tv_sec = timeout / 1000000000LL,
+        .tv_nsec = timeout % 1000000000LL,
+    };
+    int max_fd = -1;
+    int ready = 0;
+    guint i;
+
+    FD_ZERO(&readfds);
+    FD_ZERO(&writefds);
+    FD_ZERO(&exceptfds);
+
+    for (i = 0; i < nfds; i++) {
+        int fd = fds[i].fd;
+
+        if (fd < 0) {
+            continue;
+        }
+        if (fd >= FD_SETSIZE) {
+            return false;
+        }
+        if (fds[i].events & (G_IO_IN | G_IO_HUP | G_IO_ERR)) {
+            FD_SET(fd, &readfds);
+        }
+        if (fds[i].events & G_IO_OUT) {
+            FD_SET(fd, &writefds);
+        }
+        if (fds[i].events & G_IO_PRI) {
+            FD_SET(fd, &exceptfds);
+        }
+        max_fd = MAX(max_fd, fd);
+    }
+
+    if (pselect(max_fd + 1, &readfds, &writefds, &exceptfds, &ts, NULL) < 0) {
+        if (errno == EBADF) {
+            return false;
+        }
+        *result = -1;
+        return true;
+    }
+
+    for (i = 0; i < nfds; i++) {
+        int fd = fds[i].fd;
+
+        fds[i].revents = 0;
+        if (fd < 0) {
+            continue;
+        }
+        if (FD_ISSET(fd, &readfds)) {
+            fds[i].revents |= (fds[i].events & G_IO_IN) ? G_IO_IN : G_IO_HUP;
+        }
+        if (FD_ISSET(fd, &writefds)) {
+            fds[i].revents |= G_IO_OUT;
+        }
+        if (FD_ISSET(fd, &exceptfds)) {
+            fds[i].revents |= G_IO_PRI;
+        }
+        if (fds[i].revents) {
+            ready++;
+        }
+    }
+
+    *result = ready;
+    return true;
+}
+
+bool qemu_poll_ns_busy_waits(void)
+{
+    static int busy_wait = -1;
+
+    if (busy_wait < 0) {
+        const char *env = getenv("XEMU_IOS_TIMER_BUSY_WAIT");
+        busy_wait = env && strcmp(env, "1") == 0;
+    }
+    return busy_wait;
+}
+#endif
+
 /* qemu implementation of g_poll which uses a nanosecond timeout but is
  * otherwise identical to g_poll
  */
 int qemu_poll_ns(GPollFD *fds, guint nfds, int64_t timeout)
 {
-#ifdef CONFIG_PPOLL
+#if defined(CONFIG_PPOLL) && !defined(CONFIG_IOS)
     if (timeout < 0) {
         return ppoll((struct pollfd *)fds, nfds, NULL, NULL);
     } else {
@@ -349,6 +441,18 @@ int qemu_poll_ns(GPollFD *fds, guint nfds, int64_t timeout)
      */
     #define XBOX_BUSYWAIT_THRESHOLD_NS 1250000
     if ((0 < timeout) && (timeout < XBOX_BUSYWAIT_THRESHOLD_NS)) {
+#ifdef CONFIG_IOS
+        /*
+         * The emulated USB controller sets a 1 ms timer, so on a phone the
+         * busy-wait below kept one core fully busy for the whole game.
+         */
+        int result;
+
+        if (!qemu_poll_ns_busy_waits() &&
+            ios_pselect_ns(fds, nfds, timeout, &result)) {
+            return result;
+        }
+#endif
         int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
         int64_t end = now + timeout;
         while (now < end) {
