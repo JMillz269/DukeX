@@ -6,6 +6,8 @@
 #ifndef XEMU_IOS_TCG_PROFILE_H
 #define XEMU_IOS_TCG_PROFILE_H
 
+#include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 /*
@@ -16,6 +18,8 @@
  */
 void xemu_ios_tcg_profile_start(uintptr_t jit_lo, uintptr_t jit_hi,
                                 uint64_t (*guest_pc)(void *opaque),
+                                bool (*guest_read)(void *opaque, uint64_t addr,
+                                                   void *buf, size_t len),
                                 void *opaque);
 
 #endif

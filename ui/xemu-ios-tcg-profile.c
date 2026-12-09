@@ -15,6 +15,9 @@
 #include <dlfcn.h>
 #include <mach/mach.h>
 #include <mach/arm/thread_status.h>
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
+#include <mach-o/nlist.h>
 #include <pthread.h>
 #include "xemu-ios-tcg-profile.h"
 
@@ -24,6 +27,9 @@
 #define MAX_GUEST 1024
 #define TOP_HOST 14
 #define TOP_GUEST 8
+#define TOP_EIP 6
+#define MAX_EIP 2048
+#define MAX_DUMPED 8
 
 typedef struct HostEntry {
     const void *key; /* symbol name pointer, or image name pointer */
@@ -40,7 +46,111 @@ typedef struct GuestEntry {
 static mach_port_t vcpu_port;
 static uintptr_t jit_lo, jit_hi;
 static uint64_t (*guest_pc_fn)(void *);
+static bool (*guest_read_fn)(void *, uint64_t, void *, size_t);
 static void *guest_pc_opaque;
+
+/* Symbols of our own image, including ones dladdr() hides as <redacted>. */
+typedef struct Sym {
+    uintptr_t addr;
+    const char *name;
+} Sym;
+
+static Sym *syms;
+static size_t num_syms;
+
+static int by_sym_addr(const void *a, const void *b)
+{
+    uintptr_t x = ((const Sym *)a)->addr, y = ((const Sym *)b)->addr;
+
+    return x < y ? -1 : x > y;
+}
+
+static void load_symbols(void)
+{
+    Dl_info self;
+    const struct mach_header_64 *hdr;
+    const struct load_command *lc;
+    const struct symtab_command *st = NULL;
+    const struct segment_command_64 *linkedit = NULL;
+    intptr_t slide = 0;
+    size_t cap, n = 0;
+
+    if (!dladdr((void *)load_symbols, &self) || !self.dli_fbase) {
+        return;
+    }
+    hdr = self.dli_fbase;
+    if (hdr->magic != MH_MAGIC_64) {
+        return;
+    }
+    lc = (const void *)(hdr + 1);
+    for (uint32_t i = 0; i < hdr->ncmds; i++) {
+        if (lc->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64 *seg = (const void *)lc;
+
+            if (!strcmp(seg->segname, "__TEXT")) {
+                slide = (intptr_t)hdr - (intptr_t)seg->vmaddr;
+            } else if (!strcmp(seg->segname, "__LINKEDIT")) {
+                linkedit = seg;
+            }
+        } else if (lc->cmd == LC_SYMTAB) {
+            st = (const void *)lc;
+        }
+        lc = (const void *)((const char *)lc + lc->cmdsize);
+    }
+    if (!st || !linkedit || st->nsyms > 8000000) {
+        return;
+    }
+
+    const struct nlist_64 *nl = (const void *)((uintptr_t)linkedit->vmaddr +
+        slide + (st->symoff - linkedit->fileoff));
+    const char *strtab = (const char *)((uintptr_t)linkedit->vmaddr + slide +
+        (st->stroff - linkedit->fileoff));
+
+    cap = st->nsyms;
+    syms = g_new(Sym, cap);
+    for (uint32_t i = 0; i < st->nsyms; i++) {
+        if ((nl[i].n_type & N_STAB) || (nl[i].n_type & N_TYPE) != N_SECT ||
+            !nl[i].n_value || !nl[i].n_un.n_strx) {
+            continue;
+        }
+        syms[n].addr = (uintptr_t)nl[i].n_value + slide;
+        syms[n].name = strtab + nl[i].n_un.n_strx;
+        n++;
+    }
+    qsort(syms, n, sizeof(syms[0]), by_sym_addr);
+    num_syms = n;
+    fprintf(stderr, "xemu_ios: tcg-profile: %zu symbols in own image\n", n);
+}
+
+static const char *find_symbol(uintptr_t pc)
+{
+    size_t lo = 0, hi = num_syms;
+
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+
+        if (syms[mid].addr <= pc) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    /* Reject a match far from any symbol start: the symbol table has holes. */
+    if (lo && pc - syms[lo - 1].addr < 0x10000) {
+        return syms[lo - 1].name;
+    }
+    return NULL;
+}
+
+typedef struct EipEntry {
+    uint64_t block;
+    unsigned int count;
+    bool used;
+} EipEntry;
+
+static EipEntry eips[MAX_EIP];
+static uint64_t dumped_pages[MAX_DUMPED];
+static unsigned int num_dumped;
 
 static HostEntry host[MAX_HOST];
 static unsigned int host_used;
@@ -74,6 +184,55 @@ static void add_guest(uint64_t pc)
             guest[i].count++;
             return;
         }
+    }
+}
+
+static void add_eip(uint64_t pc)
+{
+    uint64_t block = pc >> 4;
+    unsigned int i = (block * 0x9E3779B97F4A7C15ULL) >> 53; /* 11 bits */
+
+    for (unsigned int n = 0; n < MAX_EIP; n++, i = (i + 1) % MAX_EIP) {
+        if (!eips[i].used) {
+            eips[i] = (EipEntry){ block, 1, true };
+            return;
+        }
+        if (eips[i].block == block) {
+            eips[i].count++;
+            return;
+        }
+    }
+}
+
+static int by_eip_count(const void *a, const void *b)
+{
+    return (int)((const EipEntry *)b)->count - (int)((const EipEntry *)a)->count;
+}
+
+static void dump_page_once(uint64_t page, double share)
+{
+    static uint8_t bytes[4096];
+    char line[1100];
+
+    if (!guest_read_fn || share < 15.0 || num_dumped == MAX_DUMPED) {
+        return;
+    }
+    for (unsigned int i = 0; i < num_dumped; i++) {
+        if (dumped_pages[i] == page) {
+            return;
+        }
+    }
+    if (!guest_read_fn(guest_pc_opaque, page << 12, bytes, sizeof(bytes))) {
+        return;
+    }
+    dumped_pages[num_dumped++] = page;
+    for (unsigned int off = 0; off < sizeof(bytes); off += 512) {
+        size_t n = g_snprintf(line, sizeof(line),
+                              "xemu_ios: tcg-profile: code 0x%08" PRIx64 ":", (page << 12) + off);
+        for (unsigned int i = 0; i < 512; i++) {
+            n += g_snprintf(line + n, sizeof(line) - n, "%02x", bytes[off + i]);
+        }
+        fprintf(stderr, "%s\n", line);
     }
 }
 
@@ -123,8 +282,30 @@ static void report(void)
     }
     fprintf(stderr, "%s\n", line);
 
+    static EipEntry top_eip[MAX_EIP];
+    unsigned int eip_used = 0;
+
+    for (unsigned int i = 0; i < MAX_EIP; i++) {
+        if (eips[i].used) {
+            top_eip[eip_used++] = eips[i];
+        }
+    }
+    qsort(top_eip, eip_used, sizeof(top_eip[0]), by_eip_count);
+    n = g_snprintf(line, sizeof(line), "xemu_ios: tcg-profile: guest 16-byte blocks:");
+    for (unsigned int i = 0; i < eip_used && i < TOP_EIP; i++) {
+        n += g_snprintf(line + n, sizeof(line) - n, " 0x%08" PRIx64 "=%.1f%%",
+                        top_eip[i].block << 4,
+                        100.0 * top_eip[i].count / samples);
+    }
+    fprintf(stderr, "%s\n", line);
+
+    for (unsigned int i = 0; i < guest_used && i < 2; i++) {
+        dump_page_once(top_guest[i].page, 100.0 * top_guest[i].count / samples);
+    }
+
     memset(host, 0, sizeof(host));
     memset(guest, 0, sizeof(guest));
+    memset(eips, 0, sizeof(eips));
     host_used = 0;
     samples = in_jit = unknown = failed = 0;
 }
@@ -134,6 +315,7 @@ static void *sampler_thread(void *opaque)
     int64_t window_start = g_get_monotonic_time();
 
     pthread_setname_np("xemu-tcg-profile");
+    load_symbols();
 
     for (;;) {
         arm_thread_state64_t state;
@@ -162,6 +344,10 @@ static void *sampler_thread(void *opaque)
             if (pc >= jit_lo && pc < jit_hi) {
                 in_jit++;
                 add_host(&jit_lo, "JIT");
+            } else if (find_symbol(pc)) {
+                const char *name = find_symbol(pc);
+
+                add_host(name, name);
             } else if (dladdr((void *)pc, &info) && info.dli_sname) {
                 add_host(info.dli_sname, info.dli_sname);
             } else if (info.dli_fname) {
@@ -173,7 +359,10 @@ static void *sampler_thread(void *opaque)
                 add_host(&unknown, "unknown");
             }
             if (guest_pc_fn) {
-                add_guest(guest_pc_fn(guest_pc_opaque));
+                uint64_t gpc = guest_pc_fn(guest_pc_opaque);
+
+                add_guest(gpc);
+                add_eip(gpc);
             }
         }
 
@@ -188,6 +377,8 @@ static void *sampler_thread(void *opaque)
 
 void xemu_ios_tcg_profile_start(uintptr_t lo, uintptr_t hi,
                                 uint64_t (*guest_pc)(void *opaque),
+                                bool (*guest_read)(void *opaque, uint64_t addr,
+                                                   void *buf, size_t len),
                                 void *opaque)
 {
     pthread_t thread;
@@ -196,6 +387,7 @@ void xemu_ios_tcg_profile_start(uintptr_t lo, uintptr_t hi,
     jit_lo = lo;
     jit_hi = hi;
     guest_pc_fn = guest_pc;
+    guest_read_fn = guest_read;
     guest_pc_opaque = opaque;
     fprintf(stderr, "xemu_ios: tcg-profile: started, jit=0x%" PRIxPTR "-0x%" PRIxPTR "\n",
             lo, hi);

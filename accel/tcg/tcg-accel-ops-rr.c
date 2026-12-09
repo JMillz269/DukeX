@@ -29,6 +29,7 @@
 #include "system/replay.h"
 #include "exec/icount.h"
 #include "qemu/main-loop.h"
+#include "qemu/rcu.h"
 #include "qemu/notify.h"
 #include "qemu/guest-random.h"
 #include "exec/cpu-common.h"
@@ -41,6 +42,8 @@
 /* ui/xemu-ios-tcg-profile.c */
 void xemu_ios_tcg_profile_start(uintptr_t jit_lo, uintptr_t jit_hi,
                                 uint64_t (*guest_pc)(void *opaque),
+                                bool (*guest_read)(void *opaque, uint64_t addr,
+                                                   void *buf, size_t len),
                                 void *opaque);
 
 static void ios_rr_watchdog_log(const char *fmt, ...)
@@ -69,6 +72,19 @@ static uint64_t ios_rr_profile_guest_pc(void *opaque)
     return cpu->cc->get_pc(cpu);
 }
 
+/* Runs on the profiler thread, so it needs to be known to RCU. */
+static bool ios_rr_profile_guest_read(void *opaque, uint64_t addr, void *buf,
+                                      size_t len)
+{
+    static __thread bool registered;
+
+    if (!registered) {
+        rcu_register_thread();
+        registered = true;
+    }
+    return cpu_memory_rw_debug(opaque, addr, buf, len, false) == 0;
+}
+
 static void ios_rr_start_profile(CPUState *cpu)
 {
     const char *env = getenv("XEMU_IOS_TCG_PROFILE");
@@ -78,7 +94,8 @@ static void ios_rr_start_profile(CPUState *cpu)
         return;
     }
     tcg_ios_code_range(&lo, &hi);
-    xemu_ios_tcg_profile_start(lo, hi, ios_rr_profile_guest_pc, cpu);
+    xemu_ios_tcg_profile_start(lo, hi, ios_rr_profile_guest_pc,
+                               ios_rr_profile_guest_read, cpu);
 }
 
 static bool ios_rr_return_trace_enabled(void)
