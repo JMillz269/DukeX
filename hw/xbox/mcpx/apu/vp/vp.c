@@ -1768,8 +1768,24 @@ static void voice_work_init(MCPXAPUState *d)
 {
     VoiceWorkDispatch *vwd = &d->vp.voice_work_dispatch;
 
-    int num_workers = g_config.audio.vp.num_workers ?: SDL_GetNumLogicalCPUCores();
+    int num_workers = g_config.audio.vp.num_workers;
+    if (!num_workers) {
+        num_workers = SDL_GetNumLogicalCPUCores();
+#ifdef CONFIG_IOS
+        /*
+         * Every worker is woken for each audio frame, about 1500 times a
+         * second. One per core costs a phone power for little work.
+         */
+        const char *all_cores = getenv("XEMU_IOS_AUDIO_ALL_CORES");
+        if (!all_cores || strcmp(all_cores, "1")) {
+            num_workers = MIN(num_workers, 2);
+        }
+#endif
+    }
     vwd->num_workers = MAX(1, MIN(num_workers, MAX_VOICE_WORKERS));
+#ifdef CONFIG_IOS
+    fprintf(stderr, "xemu_ios: audio: voice_workers=%d\n", vwd->num_workers);
+#endif
     vwd->workers = g_malloc0_n(vwd->num_workers, sizeof(VoiceWorker));
     vwd->workers_should_exit = false;
     vwd->workers_pending = 0;

@@ -595,6 +595,8 @@ final class EmulatorCoreRuntime: ObservableObject {
             UserDefaults.standard.object(forKey: EmulatorFileStore.depthClampEnabledKey) as? Bool ?? true
         let metalFrameAhead =
             UserDefaults.standard.bool(forKey: EmulatorFileStore.metalFrameAheadEnabledKey)
+        let audioAllCores =
+            UserDefaults.standard.bool(forKey: EmulatorFileStore.audioAllCoresEnabledKey)
         let effectivePresentFPS = forceThirtyFPSLock ? "30" : presentPacingMode.presentFPS
         let effectivePresentMode = forceThirtyFPSLock ? "fifo" : presentPacingMode.vulkanPresentMode
         let effectiveDisplaySync = forceThirtyFPSLock ? true : presentPacingMode.displaySyncEnabled
@@ -627,6 +629,7 @@ final class EmulatorCoreRuntime: ObservableObject {
             ("XEMU_IOS_HOST_DEPTH_INTERPOLATION_MODE", "perspective"),
             ("XEMU_IOS_DEPTH_CLAMP", depthClampEnabled ? "1" : "0"),
             ("XEMU_IOS_METAL_FRAME_AHEAD", metalFrameAhead ? "1" : "0"),
+            ("XEMU_IOS_AUDIO_ALL_CORES", audioAllCores ? "1" : "0"),
             ("XEMU_IOS_DISABLE_SHADER_DEPTH", "1"),
             ("XEMU_IOS_STRICT_SURFACE_TEXTURE_FORMATS", "0"),
             ("XEMU_IOS_FALLBACK_GENERATION_FILTER", "1"),

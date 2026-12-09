@@ -87,6 +87,14 @@ struct SettingsView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 
+                Toggle(isOn: $store.audioAllCoresEnabled) {
+                    Label("Audio: Use All CPU Cores (Test)", systemImage: "waveform")
+                }
+
+                Text("Off: two audio worker threads, to save power. On: one per CPU core, as before. Turn on if sound crackles or to compare heat. Changes apply on the next launch.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
                 VStack(alignment: .leading, spacing: 4) {
                     Label("Display Sync", systemImage: "display")
                     Text("Default Accurate. Controls display synchronization and frame presentation timing; Accurate uses FIFO with display sync for the most compatible output. Changes apply on the next launch.")

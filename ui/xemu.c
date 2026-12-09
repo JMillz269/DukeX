@@ -72,6 +72,7 @@
 #include <SDL3/SDL_metal.h>
 #ifdef CONFIG_IOS
 #include <CoreFoundation/CoreFoundation.h>
+#include "xemu-ios-cpu-stats.h"
 #endif
 #endif
 
@@ -2145,6 +2146,8 @@ int main(int argc, char **argv)
 
 #ifdef CONFIG_IOS
     xemu_ios_install_fatal_signal_handlers();
+    /* Name threads so the CPU use log can tell them apart */
+    qemu_thread_naming(true);
 #endif
 
 #ifdef _WIN32
@@ -2272,6 +2275,7 @@ int main(int argc, char **argv)
     while (!qatomic_read(&qemu_exiting)) {
         poll_events(scon);
 #ifdef CONFIG_IOS
+        xemu_ios_cpu_stats_tick();
         if (xemu_ios_vulkan_presenter_enabled()) {
             ios_refresh_metal_layer_hud();
             nv2a_get_framebuffer_surface();
