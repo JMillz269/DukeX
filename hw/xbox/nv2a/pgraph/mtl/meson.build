@@ -10,6 +10,7 @@ specific_ss.add([
 		'shaders.c',
 		'surface.c',
 		'texture.c',
+		'trace.c',
 		'translate.c',
 		)
 	])

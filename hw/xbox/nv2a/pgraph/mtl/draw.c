@@ -732,6 +732,14 @@ static DrawResult draw_current(NV2AState *d)
     }
     pgraph_mtl_bind_textures(d, program, color, &out);
 
+    r->trace.frame_draws++;
+    if (r->trace.active) {
+        unsigned int vertices =
+            draw.num_indices ? draw.num_indices : draw.num_vertices;
+        pgraph_mtl_trace_draw(d, program, color, depth != NULL, &out,
+                              vertices);
+    }
+
     CopyPlan plan;
     plan_copies(&draw, &plan);
 

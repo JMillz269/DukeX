@@ -164,6 +164,14 @@ void pgraph_mtl_image_blit(NV2AState *d)
         pg->draw_time++;
     }
 
+    pgraph_mtl_trace(pg->mtl_renderer_state,
+                     "blit %08x pitch %u at %u,%u -> %08x pitch %u at %u,%u "
+                     "size %ux%u", (unsigned)source_addr,
+                     context_surfaces->source_pitch, image_blit->in_x,
+                     image_blit->in_y, (unsigned)dest_addr,
+                     context_surfaces->dest_pitch, image_blit->out_x,
+                     image_blit->out_y, image_blit->width, image_blit->height);
+
     NV2A_DPRINTF("  blit 0x%tx -> 0x%tx (Size: %llu, Clipped Height: %zu)\n",
                  source_addr, dest_addr, dest_size, adjusted_height);
 

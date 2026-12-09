@@ -251,11 +251,7 @@ void mtl_draw(MtlBackend *backend, const MtlDraw *draw);
 /* Hand queued work to the GPU without waiting for it. */
 void mtl_backend_flush(MtlBackend *backend);
 
-/*
- * Show an image (or black, if NULL) at the given aspect ratio. A small square
- * of the indicator brightness marks that the Metal renderer is running.
- */
-bool mtl_backend_present(MtlBackend *backend, MtlImage *image, float aspect,
-                         float indicator);
+/* Show an image (or black, if NULL) at the given aspect ratio. */
+bool mtl_backend_present(MtlBackend *backend, MtlImage *image, float aspect);
 
 #endif

@@ -111,6 +111,18 @@ typedef struct MtlStats {
     int64_t draw_us;
 } MtlStats;
 
+/* A few whole guest frames are logged operation by operation */
+typedef struct MtlTrace {
+    bool active;
+    unsigned int frames, lines;
+    int64_t next_us;
+    unsigned int frame_draws; /* Counted whether or not tracing */
+    char *last_line;
+    unsigned int repeats;
+    char pass[128];
+    unsigned int pass_draws;
+} MtlTrace;
+
 /*
  * Surfaces are guarded by pgraph.lock. Everything that touches the GPU runs on
  * the PFIFO thread.
@@ -128,6 +140,7 @@ struct PGRAPHMtlState {
     QTAILQ_HEAD(, MtlDepthSurface) depth_surfaces;
     unsigned int surface_generation; /* Changes when surfaces come or go */
     GHashTable *noted; /* Layout messages already logged */
+    MtlTrace trace;
 
     GHashTable *textures;
     GHashTable *samplers;
@@ -188,6 +201,15 @@ void pgraph_mtl_log_shader_failure(PGRAPHMtlState *r, const char *what,
 /* Logs a message the first time it occurs, to describe how a game uses memory */
 void pgraph_mtl_note(PGRAPHMtlState *r, const char *format, ...)
     G_GNUC_PRINTF(2, 3);
+
+/* trace.c */
+void pgraph_mtl_trace(PGRAPHMtlState *r, const char *format, ...)
+    G_GNUC_PRINTF(2, 3);
+void pgraph_mtl_trace_flip(NV2AState *d);
+void pgraph_mtl_trace_draw(NV2AState *d, const MtlProgram *program,
+                           const MtlSurface *color, bool depth,
+                           const MtlDraw *draw, unsigned int vertices);
+void pgraph_mtl_trace_finalize(PGRAPHMtlState *r);
 
 /* texture.c */
 void pgraph_mtl_init_textures(PGRAPHState *pg);

@@ -1,0 +1,200 @@
+/*
+ * Geforce NV2A PGRAPH Metal Renderer: frame trace
+ *
+ * Logs a few whole guest frames so that the way a game arranges video memory
+ * can be read back. Runs of identical lines are collapsed.
+ *
+ * This library is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2 of the License, or (at your option) any later version.
+ */
+
+#include "renderer.h"
+
+#define TRACE_FRAMES 4
+#define TRACE_MAX_LINES 700
+#define TRACE_INTERVAL_US (30 * G_USEC_PER_SEC)
+/* Frames with fewer draws are menus or loading screens */
+#define TRACE_MIN_DRAWS 600
+/* Draws this small are likely full screen passes */
+#define TRACE_SMALL_DRAW 8
+
+static void write_line(MtlTrace *trace)
+{
+    if (!trace->last_line) {
+        return;
+    }
+    if (trace->repeats) {
+        fprintf(stderr, "xemu_ios: metal: trace: %s (x%u)\n", trace->last_line,
+                trace->repeats + 1);
+    } else {
+        fprintf(stderr, "xemu_ios: metal: trace: %s\n", trace->last_line);
+    }
+    g_free(trace->last_line);
+    trace->last_line = NULL;
+    trace->repeats = 0;
+}
+
+void pgraph_mtl_trace(PGRAPHMtlState *r, const char *format, ...)
+{
+    MtlTrace *trace = &r->trace;
+
+    if (!trace->active || trace->lines >= TRACE_MAX_LINES) {
+        return;
+    }
+
+    va_list args;
+    va_start(args, format);
+    char *line = g_strdup_vprintf(format, args);
+    va_end(args);
+
+    if (trace->last_line && !strcmp(line, trace->last_line)) {
+        trace->repeats++;
+        g_free(line);
+        return;
+    }
+    write_line(trace);
+    trace->last_line = line;
+    trace->lines++;
+}
+
+static void end_pass(PGRAPHMtlState *r)
+{
+    if (r->trace.pass_draws) {
+        pgraph_mtl_trace(r, "  %u draws in pass", r->trace.pass_draws);
+    }
+    r->trace.pass_draws = 0;
+    r->trace.pass[0] = '\0';
+}
+
+/* Whether a range of video memory touches any render target */
+static bool touches_target(PGRAPHMtlState *r, hwaddr addr, size_t length)
+{
+    MtlSurface *color;
+    QTAILQ_FOREACH(color, &r->surfaces, entry) {
+        if (color->vram_addr < addr + length &&
+            addr < color->vram_addr + color->size) {
+            return true;
+        }
+    }
+
+    MtlDepthSurface *depth;
+    QTAILQ_FOREACH(depth, &r->depth_surfaces, entry) {
+        size_t size = (size_t)depth->width * depth->height * 4;
+        if (depth->vram_addr < addr + length &&
+            addr < depth->vram_addr + size) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void pgraph_mtl_trace_draw(NV2AState *d, const MtlProgram *program,
+                           const MtlSurface *color, bool depth,
+                           const MtlDraw *draw, unsigned int vertices)
+{
+    PGRAPHState *pg = &d->pgraph;
+    PGRAPHMtlState *r = pg->mtl_renderer_state;
+    unsigned int zeta_addr = 0;
+
+    if (depth) {
+        DMAObject zeta = nv_dma_load(d, pg->dma_zeta);
+        zeta_addr = zeta.address + pg->surface_zeta.offset;
+    }
+
+    char pass[sizeof(r->trace.pass)] = { 0 };
+    snprintf(pass, sizeof(pass),
+             "pass color %08x %ux%u format %u%s zeta %08x pitch %u",
+             color ? (unsigned)color->vram_addr : 0, draw->viewport_width,
+             draw->viewport_height, color ? pg->surface_shape.color_format : 0,
+             color && color->swizzled ? " swizzled" : "", zeta_addr,
+             depth ? pg->surface_zeta.pitch : 0);
+    if (strcmp(pass, r->trace.pass)) {
+        end_pass(r);
+        memcpy(r->trace.pass, pass, sizeof(r->trace.pass));
+        pgraph_mtl_trace(r, "%s", pass);
+    }
+    r->trace.pass_draws++;
+
+    bool interesting = vertices <= TRACE_SMALL_DRAW;
+    GString *textures = g_string_new(NULL);
+
+    for (int i = 0; i < NV2A_MAX_TEXTURES; i++) {
+        const MtlTextureSlot *slot = &r->texture_slots[i];
+
+        if (program->psh->layout.samplers[i] == MTL_SAMPLER_NONE ||
+            !pgraph_is_texture_enabled(pg, i)) {
+            continue;
+        }
+        interesting |= slot->surface != NULL ||
+                       touches_target(r, slot->addr, slot->length);
+        g_string_append_printf(
+            textures, " t%d %08x %ux%u f%x %s", i, (unsigned)slot->addr,
+            slot->shape.width, slot->shape.height, slot->shape.color_format,
+            slot->surface ? "target" :
+            slot->kind != MTL_SAMPLER_NONE ? "memory" : "missing");
+    }
+
+    if (interesting) {
+        pgraph_mtl_trace(
+            r, "  draw v%u c0 %08x blend %08x at %u,%u %ux%u%s", vertices,
+            pgraph_reg_r(pg, NV_PGRAPH_CONTROL_0),
+            pgraph_reg_r(pg, NV_PGRAPH_BLEND), draw->scissor_x,
+            draw->scissor_y, draw->scissor_width, draw->scissor_height,
+            textures->str);
+    }
+    g_string_free(textures, TRUE);
+}
+
+void pgraph_mtl_trace_flip(NV2AState *d)
+{
+    PGRAPHMtlState *r = d->pgraph.mtl_renderer_state;
+    MtlTrace *trace = &r->trace;
+    unsigned int draws = trace->frame_draws;
+    int64_t now = g_get_monotonic_time();
+
+    trace->frame_draws = 0;
+
+    if (trace->active) {
+        end_pass(r);
+        write_line(trace);
+        fprintf(stderr, "xemu_ios: metal: trace: end of frame %u, %u draws, "
+                "display start %08x\n", trace->frames, draws,
+                (unsigned)d->pcrtc.start);
+        trace->active = false;
+        return;
+    }
+
+    if (trace->frames >= TRACE_FRAMES || draws < TRACE_MIN_DRAWS ||
+        now < trace->next_us) {
+        return;
+    }
+
+    trace->active = true;
+    trace->frames++;
+    trace->lines = 0;
+    trace->next_us = now + TRACE_INTERVAL_US;
+    pgraph_mtl_trace(r, "start of frame %u, display start %08x", trace->frames,
+                     (unsigned)d->pcrtc.start);
+
+    MtlSurface *color;
+    QTAILQ_FOREACH(color, &r->surfaces, entry) {
+        pgraph_mtl_trace(r, "have color %08x %ux%u pitch %u%s",
+                         (unsigned)color->vram_addr, color->width,
+                         color->height, color->pitch,
+                         color->swizzled ? " swizzled" : "");
+    }
+    MtlDepthSurface *depth;
+    QTAILQ_FOREACH(depth, &r->depth_surfaces, entry) {
+        pgraph_mtl_trace(r, "have depth %08x %ux%u",
+                         (unsigned)depth->vram_addr, depth->width,
+                         depth->height);
+    }
+}
+
+void pgraph_mtl_trace_finalize(PGRAPHMtlState *r)
+{
+    write_line(&r->trace);
+    r->trace.active = false;
+}

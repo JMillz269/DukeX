@@ -1372,8 +1372,7 @@ static MTLViewport fit_viewport(double target_width, double target_height,
     return viewport;
 }
 
-bool mtl_backend_present(MtlBackend *backend, MtlImage *image, float aspect,
-                         float indicator)
+bool mtl_backend_present(MtlBackend *backend, MtlImage *image, float aspect)
 {
     @autoreleasepool {
         id<CAMetalDrawable> drawable = [backend->layer nextDrawable];
@@ -1399,21 +1398,6 @@ bool mtl_backend_present(MtlBackend *backend, MtlImage *image, float aspect,
                                               aspect)];
             [encoder setRenderPipelineState:backend->display_pipeline];
             [encoder setFragmentTexture:image->texture atIndex:0];
-            [encoder drawPrimitives:MTLPrimitiveTypeTriangle
-                        vertexStart:0
-                        vertexCount:3];
-        }
-
-        if (target.width >= 32 && target.height >= 32) {
-            float color[4] = { 0.6f * indicator, 0.05f, indicator, 1.0f };
-            MTLViewport full = { 0, 0, target.width, target.height, 0, 1 };
-            MTLScissorRect square = { 8, 8, 24, 24 };
-            [encoder setViewport:full];
-            [encoder setScissorRect:square];
-            [encoder setRenderPipelineState:fill_pipeline(backend,
-                                                          MTL_IMAGE_BGRA8,
-                                                          MTL_CHANNEL_ALL)];
-            [encoder setFragmentBytes:color length:sizeof(color) atIndex:0];
             [encoder drawPrimitives:MTLPrimitiveTypeTriangle
                         vertexStart:0
                         vertexCount:3];

@@ -19,7 +19,6 @@ bool xemu_ios_vulkan_presenter_enabled(void);
 void *xemu_ios_get_metal_layer(void);
 
 #define STATS_INTERVAL_US (5 * G_USEC_PER_SEC)
-#define PULSE_PERIOD_FLIPS 120
 
 static void pgraph_mtl_log_stats(PGRAPHMtlState *r)
 {
@@ -197,14 +196,11 @@ static void pgraph_mtl_present(NV2AState *d)
         from_vram = image != NULL;
     }
 
-    /* Triangle wave from 0.4 to 1.0 and back, driven by guest frames. */
-    unsigned int step = r->guest_flips % PULSE_PERIOD_FLIPS;
-    unsigned int half = PULSE_PERIOD_FLIPS / 2;
-    float level = 0.4f + 0.6f * (step < half ? step : PULSE_PERIOD_FLIPS - step)
-                             / (float)half;
+    pgraph_mtl_trace(r, "present %08x %ux%u from %s",
+                     (unsigned)(d->pcrtc.start + params.line_offset), width,
+                     height, from_vram ? "memory" : "target");
 
-    if (mtl_backend_present(r->backend, image, display_aspect(width, height),
-                            level)) {
+    if (mtl_backend_present(r->backend, image, display_aspect(width, height))) {
         r->stats.presents++;
         r->stats.vram_presents += from_vram;
         r->stats.blank_presents += image == NULL;
@@ -306,6 +302,7 @@ static void pgraph_mtl_flip_stall(NV2AState *d)
 
     r->guest_flips++;
     r->stats.flips++;
+    pgraph_mtl_trace_flip(d);
 }
 
 static void pgraph_mtl_get_report(NV2AState *d, uint32_t parameter)

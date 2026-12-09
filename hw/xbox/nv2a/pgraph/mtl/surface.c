@@ -94,12 +94,17 @@ void pgraph_mtl_surface_upload_if_pending(NV2AState *d, MtlSurface *surface)
     r->stats.upload_us += g_get_monotonic_time() - start;
     r->stats.uploads++;
     surface->upload_pending = false;
+    pgraph_mtl_trace(r, "upload %08x %ux%u", (unsigned)surface->vram_addr,
+                     surface->width, surface->height);
 }
 
 static void download_surface(NV2AState *d, MtlSurface *surface)
 {
     PGRAPHMtlState *r = d->pgraph.mtl_renderer_state;
     int64_t start = g_get_monotonic_time();
+
+    pgraph_mtl_trace(r, "download %08x %ux%u", (unsigned)surface->vram_addr,
+                     surface->width, surface->height);
 
     if (surface->swizzled) {
         uint8_t *linear = g_malloc0(surface->size);
@@ -216,6 +221,9 @@ static void remove_surface(NV2AState *d, MtlSurface *surface)
 static void evict_surface(NV2AState *d, MtlSurface *surface)
 {
     d->pgraph.mtl_renderer_state->stats.evict_downloads += surface->draw_dirty;
+    pgraph_mtl_trace(d->pgraph.mtl_renderer_state, "evict %08x %ux%u%s",
+                     (unsigned)surface->vram_addr, surface->width,
+                     surface->height, surface->draw_dirty ? " drawn" : "");
     pgraph_mtl_surface_download_if_dirty(d, surface);
     remove_surface(d, surface);
 }
@@ -651,6 +659,19 @@ void pgraph_mtl_clear_surface(NV2AState *d, uint32_t parameter)
         cleared |= clear_zeta(d, parameter, color);
     }
 
+    if (r->trace.active) {
+        DMAObject zeta = nv_dma_load(d, pg->dma_zeta);
+        pgraph_mtl_trace(r, "clear 0x%x color %08x zeta %08x x %08x y %08x "
+                         "value %08x zvalue %08x%s", parameter,
+                         color ? (unsigned)color->vram_addr : 0,
+                         (unsigned)(zeta.address + pg->surface_zeta.offset),
+                         pgraph_reg_r(pg, NV_PGRAPH_CLEARRECTX),
+                         pgraph_reg_r(pg, NV_PGRAPH_CLEARRECTY),
+                         pgraph_reg_r(pg, NV_PGRAPH_COLORCLEARVALUE),
+                         pgraph_reg_r(pg, NV_PGRAPH_ZSTENCILCLEARVALUE),
+                         cleared ? "" : " skipped");
+    }
+
     if (cleared) {
         pg->draw_time++;
         r->stats.clears++;
@@ -691,6 +712,7 @@ void pgraph_mtl_finalize_surfaces(PGRAPHState *pg)
 
     pgraph_mtl_surface_flush(container_of(pg, NV2AState, pgraph));
     g_hash_table_destroy(r->noted);
+    pgraph_mtl_trace_finalize(r);
     qemu_event_destroy(&r->downloads_complete);
     qemu_event_destroy(&r->dirty_surfaces_download_complete);
 }
