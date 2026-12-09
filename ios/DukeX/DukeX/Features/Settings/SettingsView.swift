@@ -111,6 +111,14 @@ struct SettingsView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 
+                Toggle(isOn: $store.spinYieldEnabled) {
+                    Label("CPU: Yield In Idle Loops", systemImage: "thermometer.medium")
+                }
+
+                Text("On: when the game's code is only waiting in a tight loop (for example, for a timer tick), the emulated CPU sleeps for a moment instead of spinning, which lowers heat. Off: the old behavior. Changes apply on the next launch.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
                 Toggle(isOn: $store.tcgProfileEnabled) {
                     Label("CPU: Profile Emulation (Test)", systemImage: "chart.bar")
                 }

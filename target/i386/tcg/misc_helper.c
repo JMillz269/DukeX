@@ -88,6 +88,82 @@ G_NORETURN void helper_rdpmc(CPUX86State *env)
     raise_exception_err(env, EXCP06_ILLOP, 0);
 }
 
+#ifdef CONFIG_IOS
+#include <unistd.h>
+
+bool ios_spin_yield_enabled(void)
+{
+    static int cached = -1;
+
+    if (cached < 0) {
+        const char *v = getenv("XEMU_IOS_SPIN_YIELD");
+        cached = !(v && v[0] == '0');
+    }
+    return cached;
+}
+
+/*
+ * Called from translated code on every 1024th taken short backward branch
+ * (loop bodies of 64 bytes or less).  If the whole register file and the
+ * lazy flags are identical on several consecutive calls, the guest is only
+ * waiting for something external (an interrupt handler updating a counter,
+ * another thread, a device), so burning the host core gains nothing.  Sleep
+ * a very short time instead.  Guest time is unaffected: the virtual clock
+ * follows the host clock, and pending interrupts/exits cut the sleep short.
+ */
+void helper_ios_spin_check(CPUX86State *env)
+{
+    static struct {
+        target_ulong regs[CPU_NB_REGS];
+        target_ulong cc_dst, cc_src, cc_src2;
+        uint32_t cc_op;
+        uint32_t eflags;
+    } prev;
+    static int same;
+    static uint64_t checks, sleeps, slept_us;
+    static int64_t last_log_us;
+    CPUState *cs = env_cpu(env);
+
+    checks++;
+    if (memcmp(prev.regs, env->regs, sizeof(prev.regs)) == 0 &&
+        prev.cc_dst == env->cc_dst && prev.cc_src == env->cc_src &&
+        prev.cc_src2 == env->cc_src2 && prev.cc_op == env->cc_op &&
+        prev.eflags == env->eflags) {
+        same++;
+    } else {
+        same = 0;
+        memcpy(prev.regs, env->regs, sizeof(prev.regs));
+        prev.cc_dst = env->cc_dst;
+        prev.cc_src = env->cc_src;
+        prev.cc_src2 = env->cc_src2;
+        prev.cc_op = env->cc_op;
+        prev.eflags = env->eflags;
+    }
+
+    if (same >= 3 && !qatomic_read(&cs->exit_request) &&
+        !qatomic_read(&cs->interrupt_request)) {
+        int64_t t0 = g_get_monotonic_time();
+        usleep(50);
+        sleeps++;
+        slept_us += g_get_monotonic_time() - t0;
+    }
+
+    if (sleeps) {
+        int64_t now = g_get_monotonic_time();
+        if (now - last_log_us >= 5 * G_USEC_PER_SEC) {
+            if (last_log_us) {
+                fprintf(stderr,
+                        "xemu_ios: spin-yield: checks=%" PRIu64
+                        " sleeps=%" PRIu64 " slept_ms=%" PRIu64 "\n",
+                        checks, sleeps, slept_us / 1000);
+            }
+            last_log_us = now;
+            checks = sleeps = slept_us = 0;
+        }
+    }
+}
+#endif
+
 G_NORETURN void helper_pause(CPUX86State *env)
 {
     CPUState *cs = env_cpu(env);

@@ -1863,6 +1863,7 @@ typedef struct CPUArchState {
     uint32_t hflags; /* TB flags, see HF_xxx constants. These flags
                         are known at translation time. */
     uint32_t hflags2; /* various other flags, see HF2_xxx constants. */
+    uint32_t ios_spin_ctr; /* back-edge counter for idle spin detection */
 
     /* segments */
     SegmentCache segs[6]; /* selector values */

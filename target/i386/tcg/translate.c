@@ -2835,6 +2835,25 @@ static void gen_jmp_rel(DisasContext *s, MemOp ot, int diff, int tb_num)
         new_pc = (uint32_t)(new_eip + s->cs_base);
     }
 
+#ifdef CONFIG_IOS
+    /*
+     * Short taken backward branch: every 1024th time, let the helper check
+     * whether the guest is just spinning on something external.
+     */
+    if (diff < 0 && diff >= -64 && ios_spin_yield_enabled()) {
+        TCGv_i32 ctr = tcg_temp_new_i32();
+        TCGLabel *skip = gen_new_label();
+
+        tcg_gen_ld_i32(ctr, tcg_env, offsetof(CPUX86State, ios_spin_ctr));
+        tcg_gen_addi_i32(ctr, ctr, 1);
+        tcg_gen_st_i32(ctr, tcg_env, offsetof(CPUX86State, ios_spin_ctr));
+        tcg_gen_andi_i32(ctr, ctr, 0x3ff);
+        tcg_gen_brcondi_i32(TCG_COND_NE, ctr, 0, skip);
+        gen_helper_ios_spin_check(tcg_env);
+        gen_set_label(skip);
+    }
+#endif
+
     if (use_goto_tb && translator_use_goto_tb(&s->base, new_pc)) {
         /* jump to same page: we can use a direct jump */
         tcg_gen_goto_tb(tb_num);

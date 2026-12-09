@@ -115,6 +115,11 @@ int exception_has_error_code(int intno);
 /* smm_helper.c */
 void do_smm_enter(X86CPU *cpu);
 
+#ifdef CONFIG_IOS
+/* misc_helper.c: idle spin-loop yielding (iOS thermal work) */
+bool ios_spin_yield_enabled(void);
+#endif
+
 /* system/bpt_helper.c */
 bool check_hw_breakpoints(CPUX86State *env, bool force_dr6_update);
 
