@@ -307,9 +307,15 @@ struct ContentView: View {
                 let oldState = lastObservedRuntimeState ?? newState
                 handleRuntimeStateChange(from: oldState, to: newState)
                 lastObservedRuntimeState = newState
+                // No status polling behind a running game.
+                if newState.isRunning {
+                    stopXBLiveRealtimeStatusRefresh()
+                } else {
+                    startXBLiveRealtimeStatusRefreshIfNeeded()
+                }
             }
             .onReceive(tabRefreshTimer) { _ in
-                guard scenePhase == .active else {
+                guard scenePhase == .active, !runtime.state.isRunning else {
                     return
                 }
                 refreshOpenTab()
@@ -527,6 +533,7 @@ struct ContentView: View {
     @MainActor
     private func startXBLiveRealtimeStatusRefreshIfNeeded() {
         guard scenePhase == .active,
+              !runtime.state.isRunning,
               xbliveRealtimeStatusTask == nil else {
             return
         }

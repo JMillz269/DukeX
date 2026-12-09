@@ -169,39 +169,53 @@ final class EmulatorCoreRuntime: ObservableObject {
                 } else {
                     setXboxCameraFrameProvider?(nil)
                 }
-                defer {
-                    XboxCameraDiagnosticLog.write("clearing frame provider after core return")
-                    setXboxCameraFrameProvider?(nil)
-                    if xboxCameraEnabled {
-                        XboxCameraFrameSource.shared.stop()
+                // The core keeps the main thread until the game exits. Start it
+                // from a run loop block, not from this task: a task is a main
+                // dispatch queue item, and the queue cannot run anything else
+                // until that item returns. Main queue work, including the end
+                // of a screen rotation, would stall for the whole session.
+                RunLoop.main.perform(inModes: [.default]) { [weak self] in
+                    MainActor.assumeIsolated {
+                        // Runs on the core's first event pump if the queue is free.
+                        DispatchQueue.main.async {
+                            NSLog("DukeX: main queue is running during emulation")
+                        }
+                        defer {
+                            XboxCameraDiagnosticLog.write("clearing frame provider after core return")
+                            setXboxCameraFrameProvider?(nil)
+                            if xboxCameraEnabled {
+                                XboxCameraFrameSource.shared.stop()
+                            }
+                        }
+                        let status = Self.invoke(
+                            entryPoint,
+                            arguments: arguments,
+                            jitMode: jitMode,
+                            universalJITEnabled: universalJITEnabled,
+                            xboxCameraEnabled: xboxCameraEnabled,
+                            xboxHeadsetMicEnabled: xboxHeadsetMicEnabled,
+                            cameraLogURL: cameraLogURL,
+                            setExternalMetalLayer: setExternalMetalLayer,
+                            setXboxCameraFrameProvider: setXboxCameraFrameProvider,
+                            setGameplayTouchCallback: setGameplayTouchCallback,
+                            setInputDiagnosticCallback: setInputDiagnosticCallback,
+                            requestShutdown: requestShutdown,
+                            requestSystemReset: requestSystemReset,
+                            session: NativeMetalPresenterSession(
+                                title: plan.gameName,
+                                isDashboard: plan.isDashboard,
+                                manicSkinPortraitURL: plan.manicSkinPortraitURL,
+                                manicSkinLandscapeURL: plan.manicSkinLandscapeURL
+                            )
+                        )
+
+                        Task { @MainActor [weak self] in
+                            NSLog("Xemu core exited with status %d", status)
+                            self?.state = .exited(status)
+                        }
                     }
                 }
-                let status = Self.invoke(
-                    entryPoint,
-                    arguments: arguments,
-                    jitMode: jitMode,
-                    universalJITEnabled: universalJITEnabled,
-                    xboxCameraEnabled: xboxCameraEnabled,
-                    xboxHeadsetMicEnabled: xboxHeadsetMicEnabled,
-                    cameraLogURL: cameraLogURL,
-                    setExternalMetalLayer: setExternalMetalLayer,
-                    setXboxCameraFrameProvider: setXboxCameraFrameProvider,
-                    setGameplayTouchCallback: setGameplayTouchCallback,
-                    setInputDiagnosticCallback: setInputDiagnosticCallback,
-                    requestShutdown: requestShutdown,
-                    requestSystemReset: requestSystemReset,
-                    session: NativeMetalPresenterSession(
-                        title: plan.gameName,
-                        isDashboard: plan.isDashboard,
-                        manicSkinPortraitURL: plan.manicSkinPortraitURL,
-                        manicSkinLandscapeURL: plan.manicSkinLandscapeURL
-                    )
-                )
-
-                Task { @MainActor [weak self] in
-                    NSLog("Xemu core exited with status %d", status)
-                    self?.state = .exited(status)
-                }
+                CFRunLoopWakeUp(CFRunLoopGetMain())
             }
         } catch {
             NSLog("Xemu core launch failed: %@", error.localizedDescription)

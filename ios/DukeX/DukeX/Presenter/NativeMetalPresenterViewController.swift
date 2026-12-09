@@ -41,7 +41,9 @@ final class NativeMetalPresenterViewController: UIViewController {
             "target=\(NativeMetalDiagnostics.rect(CGRect(origin: .zero, size: size))) current=\(NativeMetalDiagnostics.rect(view.bounds)) coordinatorAnimated=\(coordinator.isAnimated ? 1 : 0)"
         )
         onGeometryChanged?("transition-start")
+        NSLog("DukeX rotation: started, to %.0fx%.0f", size.width, size.height)
         coordinator.animate(alongsideTransition: nil) { [weak self] _ in
+            NSLog("DukeX rotation: finished")
             if let self {
                 NativeMetalDiagnostics.log(
                     "VC_TRANSITION_END",
