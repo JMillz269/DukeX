@@ -70,6 +70,9 @@
 #include <SDL3/SDL.h>
 #ifdef CONFIG_IOS
 #include <SDL3/SDL_metal.h>
+#ifdef CONFIG_IOS
+#include <CoreFoundation/CoreFoundation.h>
+#endif
 #endif
 
 #ifndef DEBUG_XEMU_C
@@ -368,6 +371,30 @@ static int64_t ios_vulkan_presenter_frame_interval_ns(void)
     return interval_ns;
 }
 
+/*
+ * This loop runs on the main thread, so touches only arrive while its run loop
+ * does. Wait inside the run loop rather than asleep. Sleep the last
+ * millisecond, where the run loop is not precise enough.
+ */
+static void ios_presenter_idle_until(int64_t deadline_ns)
+{
+    const int64_t margin_ns = 1000000;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+
+    while (deadline_ns - now > margin_ns) {
+        CFTimeInterval seconds = (deadline_ns - now - margin_ns) / 1e9;
+        SInt32 result =
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, seconds, false);
+        now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+        if (result != kCFRunLoopRunTimedOut) {
+            break;
+        }
+    }
+    if (now < deadline_ns) {
+        SDL_DelayPrecise(deadline_ns - now);
+    }
+}
+
 static void ios_vulkan_presenter_wait(void)
 {
     static int64_t last_frame_ns;
@@ -381,7 +408,7 @@ static void ios_vulkan_presenter_wait(void)
     if (last_frame_ns) {
         int64_t next_frame_ns = last_frame_ns + interval_ns;
         if (now < next_frame_ns) {
-            SDL_DelayPrecise(next_frame_ns - now);
+            ios_presenter_idle_until(next_frame_ns);
             now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
         }
     }

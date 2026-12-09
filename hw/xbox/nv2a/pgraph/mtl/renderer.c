@@ -259,22 +259,19 @@ static void pgraph_mtl_process_pending(NV2AState *d)
 }
 
 /*
- * Called from the UI thread. Presentation happens on the PFIFO thread, as it
- * does for Vulkan. Returns 0 because there is no OpenGL texture to hand back.
+ * Called from the UI thread, which on iOS is the main thread and also handles
+ * touches. Presentation happens on the PFIFO thread; only ask for it, so that
+ * touches are not held up while it runs. Returns 0 because there is no OpenGL
+ * texture to hand back.
  */
 static int pgraph_mtl_get_framebuffer_surface(NV2AState *d)
 {
     qemu_mutex_lock(&d->pfifo.lock);
-    if (d->exiting) {
-        /* The PFIFO thread may be gone, and nothing would wake us. */
-        qemu_mutex_unlock(&d->pfifo.lock);
-        return 0;
+    if (!d->exiting && !qatomic_read(&d->pgraph.sync_pending)) {
+        qatomic_set(&d->pgraph.sync_pending, true);
+        pfifo_kick(d);
     }
-    qemu_event_reset(&d->pgraph.sync_complete);
-    qatomic_set(&d->pgraph.sync_pending, true);
-    pfifo_kick(d);
     qemu_mutex_unlock(&d->pfifo.lock);
-    qemu_event_wait(&d->pgraph.sync_complete);
     return 0;
 }
 

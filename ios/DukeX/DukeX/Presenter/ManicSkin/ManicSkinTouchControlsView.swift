@@ -17,6 +17,7 @@ final class ManicSkinTouchControlsView: UIView {
     }
 
     private(set) var lastDirectTouchDeliveryTime: CFTimeInterval = 0
+    private var lastTouchDelayLogTime: TimeInterval = 0
 
     private let skin: ManicSkin
     private let portraitSkin: ManicSkin?
@@ -144,6 +145,7 @@ final class ManicSkinTouchControlsView: UIView {
             "count=\(touches.count) touches=\(touches.map { NativeMetalDiagnostics.touch($0, in: self) }.joined(separator: " | "))"
         )
         for touch in touches {
+            noteTouchDelay(touch)
             updateTracking(touch)
         }
     }
@@ -172,6 +174,23 @@ final class ManicSkinTouchControlsView: UIView {
 
     private func markDirectTouchDelivery() {
         lastDirectTouchDeliveryTime = CACurrentMediaTime()
+    }
+
+    /// Records in the log when touches reach us late, at most once a second.
+    private func noteTouchDelay(_ touch: UITouch) {
+        switch touch.phase {
+        case .began, .moved, .ended, .cancelled:
+            break
+        default:
+            return
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        let delay = now - touch.timestamp
+        guard delay > 0.1, now - lastTouchDelayLogTime > 1 else {
+            return
+        }
+        lastTouchDelayLogTime = now
+        NSLog("DukeX touch: delivered %.0f ms late", delay * 1000)
     }
 
     func refreshLayoutForGeometryChange(forceRebuild: Bool = false) {
@@ -289,6 +308,7 @@ final class ManicSkinTouchControlsView: UIView {
 
     @discardableResult
     func handleExternalTouch(_ touch: UITouch, at point: CGPoint) -> Bool {
+        noteTouchDelay(touch)
         let key = TouchTrackingKey.ui(ObjectIdentifier(touch))
         let shouldLog = touch.phase != .moved || activeTouches[key] == nil
 
