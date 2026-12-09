@@ -11,6 +11,7 @@
  */
 
 #include "renderer.h"
+#include "cache.h"
 #include "qemu/fast-hash.h"
 #include "qemu/mstring.h"
 
@@ -39,6 +40,9 @@ void pgraph_mtl_init_shaders(PGRAPHState *pg)
     PGRAPHMtlState *r = pg->mtl_renderer_state;
 
     pgraph_mtl_translate_init();
+    r->shader_cache_dir = pgraph_mtl_cache_open();
+    fprintf(stderr, "xemu_ios: metal: shader disk cache %s\n",
+            r->shader_cache_dir ? r->shader_cache_dir : "off");
     /* The key is the state held inside the program */
     r->programs = g_hash_table_new_full(shader_state_hash, shader_state_equal,
                                         NULL, g_free);
@@ -57,6 +61,7 @@ void pgraph_mtl_finalize_shaders(PGRAPHState *pg)
     g_hash_table_destroy(r->programs);
     g_hash_table_destroy(r->vertex_shaders);
     g_hash_table_destroy(r->fragment_shaders);
+    g_free(r->shader_cache_dir);
     pgraph_mtl_translate_finalize();
 }
 
@@ -89,6 +94,20 @@ static int find_uniform(const MtlShaderLayout *layout, const char *name)
     return -1;
 }
 
+static MtlShader *compile_msl(PGRAPHMtlState *r, const char *msl,
+                              char **error)
+{
+    int64_t start = g_get_monotonic_time();
+    char message[1024] = "";
+    MtlShader *shader =
+        mtl_shader_create(r->backend, msl, message, sizeof(message));
+    if (!shader && error) {
+        *error = g_strdup(message);
+    }
+    r->stats.compile_us += g_get_monotonic_time() - start;
+    return shader;
+}
+
 /* Always returns an entry; its shader is NULL if it could not be built. */
 static MtlGuestShader *get_shader(PGRAPHMtlState *r, bool fragment,
                                   MString *code)
@@ -104,17 +123,36 @@ static MtlGuestShader *get_shader(PGRAPHMtlState *r, bool fragment,
 
     const char *what = fragment ? "fragment shader" : "vertex shader";
     char *error = NULL;
+    char *msl = NULL;
+    g_autofree char *path =
+        r->shader_cache_dir ?
+            pgraph_mtl_cache_path(r->shader_cache_dir, fragment, glsl) :
+            NULL;
 
-    char *msl = pgraph_mtl_translate_glsl(fragment, glsl,
-                                          MTL_FIRST_TEXTURE_INDEX,
-                                          &entry->layout, &error);
-    if (msl) {
-        char compile_error[1024] = "";
-        entry->shader = mtl_shader_create(r->backend, msl, compile_error,
-                                          sizeof(compile_error));
-        if (!entry->shader) {
-            error = g_strdup(compile_error);
+    if (path) {
+        msl = pgraph_mtl_cache_load(path, &entry->layout);
+        if (msl) {
+            entry->shader = compile_msl(r, msl, NULL);
         }
+    }
+
+    if (entry->shader) {
+        r->stats.cache_hits++;
+    } else {
+        /* Not cached, or what was cached no longer compiles */
+        g_free(msl);
+        int64_t start = g_get_monotonic_time();
+        msl = pgraph_mtl_translate_glsl(fragment, glsl,
+                                        MTL_FIRST_TEXTURE_INDEX,
+                                        &entry->layout, &error);
+        r->stats.translate_us += g_get_monotonic_time() - start;
+        if (msl) {
+            entry->shader = compile_msl(r, msl, &error);
+        }
+        if (entry->shader && path) {
+            pgraph_mtl_cache_store(path, &entry->layout, msl);
+        }
+        r->stats.cache_misses++;
     }
 
     if (entry->shader) {

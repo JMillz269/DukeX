@@ -115,6 +115,8 @@ typedef struct MtlStats {
     unsigned int shader_states, vertex_shaders, fragment_shaders;
     unsigned int failed_shaders;
     int64_t shader_us;
+    unsigned int cache_hits, cache_misses;
+    int64_t translate_us, compile_us;
     unsigned int pipelines, failed_pipelines;
     int64_t pipeline_us;
     unsigned int drawn, no_target, no_shader, bad_vertices;
@@ -174,6 +176,7 @@ struct PGRAPHMtlState {
 
     /* Every shader state seen, and the shaders built for them */
     GHashTable *programs;
+    char *shader_cache_dir; /* NULL if not caching on disk */
     GHashTable *vertex_shaders;
     GHashTable *fragment_shaders;
     MtlProgram *program; /* Current, owned by the table */

@@ -87,6 +87,12 @@ static void pgraph_mtl_log_stats(PGRAPHMtlState *r)
             s->swizzled_targets, s->queued_stores, s->store_waits,
             s->layout_changes);
 
+    fprintf(stderr,
+            "xemu_ios: metal: shader_cache: hits=%u misses=%u "
+            "translate=%.0fms compile=%.0fms\n",
+            s->cache_hits, s->cache_misses, s->translate_us / 1000.0,
+            s->compile_us / 1000.0);
+
     memset(s, 0, sizeof(*s));
     s->start_us = now;
 }

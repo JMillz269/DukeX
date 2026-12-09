@@ -5,6 +5,7 @@ specific_ss.add([
 	files(
 		'backend.m',
 		'blit.c',
+		'cache.c',
 		'draw.c',
 		'renderer.c',
 		'shaders.c',
