@@ -53,8 +53,9 @@ MtlImage *mtl_image_create(MtlBackend *backend, MtlImageFormat format,
 void mtl_image_destroy(MtlImage *image);
 
 /*
- * Copy between video memory and an image. Both return only once the GPU has
- * finished, so video memory is never touched by the GPU behind the caller.
+ * Copy between video memory and an image. Both are queued, in order with all
+ * other work. The caller must mtl_backend_wait() before the CPU reads what a
+ * store writes, or writes what either one touches.
  */
 void mtl_image_load(MtlBackend *backend, MtlImage *image, size_t vram_offset,
                     size_t pitch);

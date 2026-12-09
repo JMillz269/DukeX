@@ -81,9 +81,11 @@ static void pgraph_mtl_log_stats(PGRAPHMtlState *r)
             s->missing_textures);
     fprintf(stderr,
             "xemu_ios: metal: surface_io: downloads_evict=%u downloads_cpu=%u "
-            "downloads_read=%u swizzled_target_draws=%u\n",
+            "downloads_read=%u swizzled_target_draws=%u queued_stores=%u "
+            "store_waits=%u layout_changes=%u\n",
             s->evict_downloads, s->cpu_downloads, s->read_downloads,
-            s->swizzled_targets);
+            s->swizzled_targets, s->queued_stores, s->store_waits,
+            s->layout_changes);
 
     memset(s, 0, sizeof(*s));
     s->start_us = now;
@@ -295,7 +297,7 @@ static void pgraph_mtl_flip_stall(NV2AState *d)
     PGRAPHMtlState *r = d->pgraph.mtl_renderer_state;
 
     int64_t start = g_get_monotonic_time();
-    mtl_backend_wait(r->backend);
+    pgraph_mtl_wait(d);
     r->unsubmitted_draws = 0;
     r->stats.flip_wait_us += g_get_monotonic_time() - start;
 

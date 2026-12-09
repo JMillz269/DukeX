@@ -548,7 +548,6 @@ void mtl_image_load(MtlBackend *backend, MtlImage *image, size_t vram_offset,
                destinationLevel:0
               destinationOrigin:MTLOriginMake(0, 0, 0)];
         [blit endEncoding];
-        mtl_backend_wait(backend);
     }
 }
 
@@ -569,7 +568,6 @@ void mtl_image_store(MtlBackend *backend, MtlImage *image, size_t vram_offset,
            destinationBytesPerRow:pitch
          destinationBytesPerImage:pitch * image->height];
         [blit endEncoding];
-        mtl_backend_wait(backend);
     }
 }
 

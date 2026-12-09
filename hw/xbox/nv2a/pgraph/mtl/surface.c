@@ -70,6 +70,36 @@ MtlSurface *pgraph_mtl_surface_get_within(NV2AState *d, hwaddr addr)
     return NULL;
 }
 
+static bool overlaps_retired(PGRAPHMtlState *r, hwaddr start, hwaddr len)
+{
+    MtlSurface *surface;
+
+    QTAILQ_FOREACH(surface, &r->retired, entry) {
+        if (overlaps(surface, start, len)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void pgraph_mtl_wait(NV2AState *d)
+{
+    PGRAPHMtlState *r = d->pgraph.mtl_renderer_state;
+    MtlSurface *surface, *next;
+
+    mtl_backend_wait(r->backend);
+
+    QTAILQ_FOREACH_SAFE(surface, &r->retired, entry, next) {
+        if (tcg_enabled()) {
+            mem_access_callback_remove_by_ref(qemu_get_cpu(0),
+                                              surface->access_cb);
+        }
+        QTAILQ_REMOVE(&r->retired, surface, entry);
+        g_free(surface);
+    }
+    r->retired_wanted = false;
+}
+
 void pgraph_mtl_surface_upload_if_pending(NV2AState *d, MtlSurface *surface)
 {
     PGRAPHMtlState *r = d->pgraph.mtl_renderer_state;
@@ -80,6 +110,10 @@ void pgraph_mtl_surface_upload_if_pending(NV2AState *d, MtlSurface *surface)
 
     int64_t start = g_get_monotonic_time();
     if (surface->swizzled) {
+        if (overlaps_retired(r, surface->vram_addr, surface->size)) {
+            r->stats.store_waits++;
+            pgraph_mtl_wait(d);
+        }
         uint8_t *linear = g_malloc(surface->size);
         unswizzle_rect(d->vram_ptr + surface->vram_addr, surface->width,
                        surface->height, linear, surface->pitch,
@@ -94,11 +128,16 @@ void pgraph_mtl_surface_upload_if_pending(NV2AState *d, MtlSurface *surface)
     r->stats.upload_us += g_get_monotonic_time() - start;
     r->stats.uploads++;
     surface->upload_pending = false;
+    surface->uniform = false;
     pgraph_mtl_trace(r, "upload %08x %ux%u", (unsigned)surface->vram_addr,
                      surface->width, surface->height);
 }
 
-static void download_surface(NV2AState *d, MtlSurface *surface)
+/*
+ * Copy a surface to video memory. A linear one can be left to the GPU; the CPU
+ * must then wait before it looks there. A swizzled one is rearranged by the CPU.
+ */
+static void download_surface(NV2AState *d, MtlSurface *surface, bool wait)
 {
     PGRAPHMtlState *r = d->pgraph.mtl_renderer_state;
     int64_t start = g_get_monotonic_time();
@@ -117,6 +156,9 @@ static void download_surface(NV2AState *d, MtlSurface *surface)
     } else {
         mtl_image_store(r->backend, surface->image, surface->vram_addr,
                         surface->pitch);
+        if (wait) {
+            pgraph_mtl_wait(d);
+        }
     }
 
     memory_region_set_client_dirty(d->vram, surface->vram_addr,
@@ -127,7 +169,11 @@ static void download_surface(NV2AState *d, MtlSurface *surface)
                                    DIRTY_MEMORY_NV2A_TEX);
 
     r->stats.download_us += g_get_monotonic_time() - start;
-    r->stats.downloads++;
+    if (wait || surface->swizzled) {
+        r->stats.downloads++;
+    } else {
+        r->stats.queued_stores++;
+    }
     surface->download_pending = false;
     surface->draw_dirty = false;
 }
@@ -135,7 +181,7 @@ static void download_surface(NV2AState *d, MtlSurface *surface)
 void pgraph_mtl_surface_download_if_dirty(NV2AState *d, MtlSurface *surface)
 {
     if (surface->draw_dirty) {
-        download_surface(d, surface);
+        download_surface(d, surface, true);
     }
 }
 
@@ -147,8 +193,12 @@ void pgraph_mtl_process_pending_downloads(NV2AState *d)
     QTAILQ_FOREACH(surface, &r->surfaces, entry) {
         if (surface->download_pending) {
             r->stats.cpu_downloads++;
-            download_surface(d, surface);
+            download_surface(d, surface, true);
         }
+    }
+    if (r->retired_wanted) {
+        r->stats.store_waits++;
+        pgraph_mtl_wait(d);
     }
 
     qatomic_set(&r->downloads_pending, false);
@@ -163,6 +213,7 @@ void pgraph_mtl_download_dirty_surfaces(NV2AState *d)
     QTAILQ_FOREACH(surface, &r->surfaces, entry) {
         pgraph_mtl_surface_download_if_dirty(d, surface);
     }
+    pgraph_mtl_wait(d);
 
     qatomic_set(&r->download_dirty_surfaces_pending, false);
     qemu_event_set(&r->dirty_surfaces_download_complete);
@@ -191,6 +242,10 @@ static void surface_access_callback(void *opaque, MemoryRegion *mr,
             surface->upload_pending = true;
         }
     }
+    if (overlaps_retired(r, addr, len)) {
+        r->retired_wanted = true;
+        wait_for_download = true;
+    }
 
     qemu_mutex_unlock(&d->pgraph.lock);
 
@@ -204,41 +259,58 @@ static void surface_access_callback(void *opaque, MemoryRegion *mr,
     }
 }
 
-static void remove_surface(NV2AState *d, MtlSurface *surface)
+static void remove_surface(NV2AState *d, MtlSurface *surface, bool store_queued)
 {
     PGRAPHMtlState *r = d->pgraph.mtl_renderer_state;
 
-    if (tcg_enabled()) {
-        mem_access_callback_remove_by_ref(qemu_get_cpu(0), surface->access_cb);
-    }
     QTAILQ_REMOVE(&r->surfaces, surface, entry);
     r->num_surfaces--;
     r->surface_generation++;
     mtl_image_destroy(surface->image);
+
+    if (store_queued) {
+        surface->image = NULL;
+        QTAILQ_INSERT_TAIL(&r->retired, surface, entry);
+        return;
+    }
+    if (tcg_enabled()) {
+        mem_access_callback_remove_by_ref(qemu_get_cpu(0), surface->access_cb);
+    }
     g_free(surface);
 }
 
 static void evict_surface(NV2AState *d, MtlSurface *surface)
 {
-    d->pgraph.mtl_renderer_state->stats.evict_downloads += surface->draw_dirty;
-    pgraph_mtl_trace(d->pgraph.mtl_renderer_state, "evict %08x %ux%u%s",
-                     (unsigned)surface->vram_addr, surface->width,
-                     surface->height, surface->draw_dirty ? " drawn" : "");
-    pgraph_mtl_surface_download_if_dirty(d, surface);
-    remove_surface(d, surface);
+    PGRAPHMtlState *r = d->pgraph.mtl_renderer_state;
+    bool queued = false;
+
+    pgraph_mtl_trace(r, "evict %08x %ux%u%s", (unsigned)surface->vram_addr,
+                     surface->width, surface->height,
+                     surface->draw_dirty ? " drawn" : "");
+    if (surface->draw_dirty) {
+        r->stats.evict_downloads += surface->swizzled;
+        queued = !surface->swizzled;
+        download_surface(d, surface, false);
+    }
+    remove_surface(d, surface, queued);
 }
 
+/* Make video memory current for the CPU to read */
 void pgraph_mtl_download_surfaces_in_range(NV2AState *d, hwaddr start,
                                            hwaddr len)
 {
+    PGRAPHMtlState *r = d->pgraph.mtl_renderer_state;
     MtlSurface *surface;
 
-    QTAILQ_FOREACH(surface, &d->pgraph.mtl_renderer_state->surfaces, entry) {
+    QTAILQ_FOREACH(surface, &r->surfaces, entry) {
         if (overlaps(surface, start, len)) {
-            d->pgraph.mtl_renderer_state->stats.read_downloads +=
-                surface->draw_dirty;
+            r->stats.read_downloads += surface->draw_dirty;
             pgraph_mtl_surface_download_if_dirty(d, surface);
         }
+    }
+    if (overlaps_retired(r, start, len)) {
+        r->stats.store_waits++;
+        pgraph_mtl_wait(d);
     }
 }
 
@@ -320,7 +392,7 @@ static bool target_size(PGRAPHState *pg, unsigned int *width,
 }
 
 /* Find or create the surface for the current color render target. */
-static MtlSurface *color_surface(NV2AState *d)
+static MtlSurface *color_surface(NV2AState *d, bool discarding)
 {
     PGRAPHState *pg = &d->pgraph;
     PGRAPHMtlState *r = pg->mtl_renderer_state;
@@ -360,6 +432,19 @@ static MtlSurface *color_surface(NV2AState *d)
             (swizzled ? surface->width == width && surface->height == height :
                         surface->width >= width &&
                             surface->height >= height)) {
+            return surface;
+        }
+        /*
+         * Only the layout differs, and no pixel depends on it: either all are
+         * about to be replaced, or all are one color.
+         */
+        if (surface->format == format && surface->swizzled != swizzled &&
+            surface->width == width && surface->height == height &&
+            surface->pitch == pitch &&
+            (discarding || (surface->uniform && !surface->upload_pending))) {
+            surface->swizzled = swizzled;
+            r->surface_generation++;
+            r->stats.layout_changes++;
             return surface;
         }
         pgraph_mtl_note(r, "target %08x changes from %ux%u pitch %u%s to "
@@ -493,7 +578,7 @@ bool pgraph_mtl_bind_targets(NV2AState *d, bool want_color, bool want_zeta,
     *depth = NULL;
 
     if (want_color) {
-        *color = color_surface(d);
+        *color = color_surface(d, false);
         if (!*color) {
             return false;
         }
@@ -537,6 +622,7 @@ void pgraph_mtl_mark_drawn(NV2AState *d, MtlSurface *color, bool color_write,
     }
     if (color) {
         if (color_write) {
+            color->uniform = false;
             color->write_seq = ++r->write_seq;
         }
         color->draw_dirty |= color_write;
@@ -578,6 +664,19 @@ static bool clear_rect(PGRAPHState *pg, unsigned int target_width,
     return true;
 }
 
+/* Whether a clear replaces every channel of every pixel of the color target */
+static bool clears_whole_target(PGRAPHState *pg, uint32_t parameter)
+{
+    unsigned int target_width, target_height, x, y, width, height;
+
+    return (parameter & NV097_CLEAR_SURFACE_COLOR) ==
+               NV097_CLEAR_SURFACE_COLOR &&
+           target_size(pg, &target_width, &target_height) &&
+           clear_rect(pg, target_width, target_height, &x, &y, &width,
+                      &height) &&
+           !x && !y && width == target_width && height == target_height;
+}
+
 static bool clear_color(NV2AState *d, uint32_t parameter, MtlSurface *surface)
 {
     PGRAPHState *pg = &d->pgraph;
@@ -603,8 +702,9 @@ static bool clear_color(NV2AState *d, uint32_t parameter, MtlSurface *surface)
     pgraph_get_clear_color(pg, rgba);
 
     /* No need to load pixels that are all about to be overwritten */
-    if (x == 0 && y == 0 && width == surface->width &&
-        height == surface->height && channels == MTL_CHANNEL_ALL) {
+    bool whole = x == 0 && y == 0 && width == surface->width &&
+                 height == surface->height && channels == MTL_CHANNEL_ALL;
+    if (whole) {
         surface->upload_pending = false;
     }
     pgraph_mtl_surface_upload_if_pending(d, surface);
@@ -613,6 +713,7 @@ static bool clear_color(NV2AState *d, uint32_t parameter, MtlSurface *surface)
                     channels);
 
     surface->draw_dirty = true;
+    surface->uniform = whole;
     surface->write_seq = ++r->write_seq;
     surface->frame_time = pg->frame_time;
     return true;
@@ -665,7 +766,7 @@ void pgraph_mtl_clear_surface(NV2AState *d, uint32_t parameter)
     MtlSurface *color = NULL;
 
     if (parameter & NV097_CLEAR_SURFACE_COLOR) {
-        color = color_surface(d);
+        color = color_surface(d, clears_whole_target(pg, parameter));
         if (color) {
             cleared |= clear_color(d, parameter, color);
         }
@@ -709,6 +810,7 @@ void pgraph_mtl_surface_flush(NV2AState *d)
     QTAILQ_FOREACH_SAFE(depth, &r->depth_surfaces, entry, next_depth) {
         remove_depth_surface(r, depth);
     }
+    pgraph_mtl_wait(d);
 }
 
 void pgraph_mtl_init_surfaces(PGRAPHState *pg)
@@ -717,6 +819,7 @@ void pgraph_mtl_init_surfaces(PGRAPHState *pg)
 
     r->noted = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     QTAILQ_INIT(&r->surfaces);
+    QTAILQ_INIT(&r->retired);
     QTAILQ_INIT(&r->depth_surfaces);
     qemu_event_init(&r->downloads_complete, false);
     qemu_event_init(&r->dirty_surfaces_download_complete, false);

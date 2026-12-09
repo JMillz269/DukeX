@@ -114,6 +114,9 @@ void pgraph_mtl_image_blit(NV2AState *d)
     dest += context_surfaces->dest_offset;
     hwaddr dest_addr = dest - d->vram_ptr;
 
+    /* This is done by the CPU, so no queued copy may still be using memory */
+    pgraph_mtl_wait(d);
+
     MtlSurface *surf_src = pgraph_mtl_surface_get(d, source_addr);
     if (surf_src) {
         pgraph_mtl_surface_download_if_dirty(d, surf_src);
