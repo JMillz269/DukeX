@@ -12,7 +12,7 @@
 
 #include "renderer.h"
 
-#define TRACE_FRAMES 4
+#define TRACE_FRAMES 2
 #define TRACE_MAX_LINES 700
 #define TRACE_INTERVAL_US (30 * G_USEC_PER_SEC)
 /* Frames with fewer draws are menus or loading screens */
@@ -127,11 +127,12 @@ void pgraph_mtl_trace_draw(NV2AState *d, const MtlProgram *program,
             !pgraph_is_texture_enabled(pg, i)) {
             continue;
         }
-        interesting |= slot->surface != NULL ||
+        interesting |= slot->surface != NULL || slot->depth != NULL ||
                        touches_target(r, slot->addr, slot->length);
         g_string_append_printf(
             textures, " t%d %08x %ux%u f%x %s", i, (unsigned)slot->addr,
             slot->shape.width, slot->shape.height, slot->shape.color_format,
+            slot->depth ? "depth" :
             slot->surface ? "target" :
             slot->kind != MTL_SAMPLER_NONE ? "memory" : "missing");
     }

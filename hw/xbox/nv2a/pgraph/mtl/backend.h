@@ -139,6 +139,12 @@ MtlTexture *mtl_texture_from_image(MtlBackend *backend, MtlImage *image,
                                    const uint8_t swizzle[4]);
 void mtl_texture_destroy(MtlTexture *texture);
 /* Queued; both images have the same size and format. */
+/*
+ * Queued. Writes a depth/stencil image into a BGRA8 image of the same size as
+ * the 32-bit words the guest would read there in Z24S8 layout.
+ */
+void mtl_image_pack_depth(MtlBackend *backend, MtlImage *dst, MtlImage *depth);
+
 void mtl_image_copy(MtlBackend *backend, MtlImage *dst, MtlImage *src);
 
 /* Compared and hashed as bytes: zero it before filling it in. */

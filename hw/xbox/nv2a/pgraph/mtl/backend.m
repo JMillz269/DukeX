@@ -44,6 +44,16 @@ static NSString *const shader_source =
      "fragment float4 fill_fs(constant float4 &color [[buffer(0)]]) {\n"
      "    return color;\n"
      "}\n"
+     /* Depth and stencil as the bytes the guest would find in Z24S8 */
+     "fragment float4 depth_pack_fs(VSOut in [[stage_in]],\n"
+     "                              depth2d<float> depth [[texture(0)]],\n"
+     "                              texture2d<uint> stencil [[texture(1)]]) {\n"
+     "    uint2 at = uint2(in.position.xy);\n"
+     "    uint z = uint(saturate(depth.read(at)) * 16777215.0);\n"
+     "    uint s = stencil.read(at).r;\n"
+     "    uint4 bytes = uint4((z >> 8) & 0xff, z & 0xff, s, (z >> 16) & 0xff);\n"
+     "    return float4(bytes) / 255.0;\n"
+     "}\n"
      "fragment float4 display_fs(VSOut in [[stage_in]],\n"
      "                           texture2d<float> image [[texture(0)]]) {\n"
      "    constexpr sampler s(filter::linear, address::clamp_to_edge);\n"
@@ -72,6 +82,7 @@ struct MtlSampler {
 
 struct MtlImage {
     id<MTLTexture> texture;
+    id<MTLTexture> stencil; /* View of a depth image's stencil plane */
     MtlImageFormat format;
     unsigned int width, height;
 };
@@ -87,6 +98,7 @@ struct MtlBackend {
     id<MTLRenderPipelineState> fill_pipelines[MTL_IMAGE_FORMAT_COUNT]
                                              [CHANNEL_MASKS];
     id<MTLRenderPipelineState> depth_fill_pipeline;
+    id<MTLRenderPipelineState> depth_pack_pipeline;
     id<MTLDepthStencilState> depth_fill_states[4];
 
     bool supports_bc;
@@ -440,6 +452,7 @@ void mtl_backend_destroy(MtlBackend *backend)
     }
     [backend->display_pipeline release];
     [backend->depth_fill_pipeline release];
+    [backend->depth_pack_pipeline release];
     for (int i = 0; i < 4; i++) {
         [backend->depth_fill_states[i] release];
     }
@@ -468,6 +481,9 @@ MtlImage *mtl_image_create(MtlBackend *backend, MtlImageFormat format,
                                      mipmapped:NO];
         desc.storageMode = MTLStorageModePrivate;
         desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        if (format == MTL_IMAGE_DEPTH_STENCIL) {
+            desc.usage |= MTLTextureUsagePixelFormatView;
+        }
 
         id<MTLTexture> texture =
             [backend->device newTextureWithDescriptor:desc];
@@ -482,6 +498,9 @@ MtlImage *mtl_image_create(MtlBackend *backend, MtlImageFormat format,
         image->height = height;
 
         if (format == MTL_IMAGE_DEPTH_STENCIL) {
+            image->stencil = [texture
+                newTextureViewWithPixelFormat:MTLPixelFormatX32_Stencil8];
+
             /* Define the contents; the guest may test before it clears */
             end_pass(backend);
             MTLRenderPassDescriptor *pass =
@@ -507,6 +526,7 @@ void mtl_image_destroy(MtlImage *image)
     }
 
     /* Command buffers keep their own references to the texture. */
+    [image->stencil release];
     [image->texture release];
     free(image);
 }
@@ -1244,6 +1264,37 @@ void mtl_texture_destroy(MtlTexture *texture)
     /* Command buffers keep their own references to the texture. */
     [texture->texture release];
     free(texture);
+}
+
+void mtl_image_pack_depth(MtlBackend *backend, MtlImage *dst, MtlImage *depth)
+{
+    @autoreleasepool {
+        if (!backend->depth_pack_pipeline) {
+            backend->depth_pack_pipeline = new_pipeline(
+                backend, @"depth_pack_fs", MTLPixelFormatBGRA8Unorm,
+                MTLColorWriteMaskAll);
+        }
+        if (!backend->depth_pack_pipeline || !depth->stencil) {
+            return;
+        }
+
+        end_pass(backend);
+        MTLRenderPassDescriptor *pass =
+            [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = dst->texture;
+        pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+
+        id<MTLRenderCommandEncoder> encoder =
+            [open_commands(backend) renderCommandEncoderWithDescriptor:pass];
+        [encoder setRenderPipelineState:backend->depth_pack_pipeline];
+        [encoder setFragmentTexture:depth->texture atIndex:0];
+        [encoder setFragmentTexture:depth->stencil atIndex:1];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangle
+                    vertexStart:0
+                    vertexCount:3];
+        [encoder endEncoding];
+    }
 }
 
 void mtl_image_copy(MtlBackend *backend, MtlImage *dst, MtlImage *src)

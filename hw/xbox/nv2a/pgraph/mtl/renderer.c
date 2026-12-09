@@ -69,13 +69,15 @@ static void pgraph_mtl_log_stats(PGRAPHMtlState *r)
 
     fprintf(stderr,
             "xemu_ios: metal: textures: uploads=%u/%.1fMiB/%.0fms cached=%u/"
-            "%.0fMiB from_surface=%u copies=%u depth_unsupported=%u "
+            "%.0fMiB from_surface=%u copies=%u from_depth=%u "
+            "depth_unsupported=%u "
             "unsupported=%u stand_in=%u\n",
             s->texture_uploads,
             s->texture_upload_bytes / (1024.0 * 1024.0),
             s->texture_us / 1000.0, g_hash_table_size(r->textures),
             r->texture_bytes / (1024.0 * 1024.0), s->surface_textures,
-            s->surface_copies, s->depth_textures, s->unsupported_textures,
+            s->surface_copies, s->depth_packs, s->depth_textures,
+            s->unsupported_textures,
             s->missing_textures);
     fprintf(stderr,
             "xemu_ios: metal: surface_io: downloads_evict=%u downloads_cpu=%u "

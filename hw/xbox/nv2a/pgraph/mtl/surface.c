@@ -247,6 +247,7 @@ static void remove_depth_surface(PGRAPHMtlState *r, MtlDepthSurface *surface)
     QTAILQ_REMOVE(&r->depth_surfaces, surface, entry);
     r->surface_generation++;
     mtl_image_destroy(surface->image);
+    mtl_image_destroy(surface->packed);
     g_free(surface);
 }
 
@@ -469,6 +470,8 @@ static MtlDepthSurface *depth_surface(NV2AState *d, unsigned int width,
     }
 
     surface->frame_time = pg->frame_time;
+    surface->z24s8 = pg->surface_shape.zeta_format ==
+                     NV097_SET_SURFACE_FORMAT_ZETA_Z24S8;
     return surface;
 }
 
@@ -500,10 +503,12 @@ bool pgraph_mtl_bind_targets(NV2AState *d, bool want_color, bool want_zeta,
         return false;
     }
 
+    pg->mtl_renderer_state->bound_depth = NULL;
     if (want_zeta) {
         MtlDepthSurface *zeta = depth_surface(d, *width, *height);
         if (zeta) {
             *depth = zeta->image;
+            pg->mtl_renderer_state->bound_depth = zeta;
         }
     }
 
@@ -522,9 +527,18 @@ bool pgraph_mtl_bind_targets(NV2AState *d, bool want_color, bool want_zeta,
     return true;
 }
 
-void pgraph_mtl_mark_drawn(NV2AState *d, MtlSurface *color, bool color_write)
+void pgraph_mtl_mark_drawn(NV2AState *d, MtlSurface *color, bool color_write,
+                           bool depth_write)
 {
+    PGRAPHMtlState *r = d->pgraph.mtl_renderer_state;
+
+    if (depth_write && r->bound_depth) {
+        r->bound_depth->write_seq = ++r->write_seq;
+    }
     if (color) {
+        if (color_write) {
+            color->write_seq = ++r->write_seq;
+        }
         color->draw_dirty |= color_write;
         color->frame_time = d->pgraph.frame_time;
     }
@@ -599,6 +613,7 @@ static bool clear_color(NV2AState *d, uint32_t parameter, MtlSurface *surface)
                     channels);
 
     surface->draw_dirty = true;
+    surface->write_seq = ++r->write_seq;
     surface->frame_time = pg->frame_time;
     return true;
 }
@@ -638,6 +653,7 @@ static bool clear_zeta(NV2AState *d, uint32_t parameter,
             pg->surface_shape.zeta_format ==
                 NV097_SET_SURFACE_FORMAT_ZETA_Z24S8,
         stencil);
+    surface->write_seq = ++r->write_seq;
     return true;
 }
 

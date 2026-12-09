@@ -3,8 +3,9 @@
  *
  * Decoding follows the Vulkan renderer. Textures are cached by their layout in
  * video memory and re-read when that memory changes. A texture that matches a
- * color render target samples the target's image directly. Depth buffers
- * cannot be sampled yet.
+ * color render target samples the target's image directly. A Z24S8 depth buffer
+ * read as 32-bit color is converted on the GPU; other ways of sampling depth
+ * are not handled yet.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -631,6 +632,24 @@ static bool surface_matches(const MtlSurface *surface, const TextureShape *s,
 }
 
 /* Work out what a texture stage reads. Leaves the slot empty if unsupported. */
+/*
+ * Whether a texture reads a depth buffer as 32-bit color, as games do for fog
+ * and similar full screen effects
+ */
+static bool depth_matches(const MtlDepthSurface *depth, const TextureShape *s,
+                          uint8_t swizzle[4])
+{
+    if (!depth->z24s8 || s->cubemap || s->dimensionality != 2 ||
+        s->levels != 1 || s->width != depth->width ||
+        s->height != depth->height || s->pitch != depth->width * 4 ||
+        (s->color_format != NV097_SET_TEXTURE_FORMAT_COLOR_LU_IMAGE_A8R8G8B8 &&
+         s->color_format != NV097_SET_TEXTURE_FORMAT_COLOR_LU_IMAGE_X8R8G8B8)) {
+        return false;
+    }
+    memcpy(swizzle, formats[s->color_format].swizzle, 4);
+    return true;
+}
+
 static void look_up(NV2AState *d, int i, MtlTextureSlot *slot)
 {
     PGRAPHState *pg = &d->pgraph;
@@ -642,6 +661,8 @@ static void look_up(NV2AState *d, int i, MtlTextureSlot *slot)
     slot->view = NULL;
     slot->entry = NULL;
     slot->surface = NULL;
+    slot->depth = NULL;
+    slot->aliased = false;
     slot->length = 0;
     slot->kind = MTL_SAMPLER_NONE;
 
@@ -675,20 +696,34 @@ static void look_up(NV2AState *d, int i, MtlTextureSlot *slot)
 
     uint8_t swizzle[4];
     MtlSurface *surface = pgraph_mtl_surface_get(d, addr);
+    MtlDepthSurface *depth;
+    QTAILQ_FOREACH(depth, &r->depth_surfaces, entry) {
+        if (depth->vram_addr == addr) {
+            break;
+        }
+    }
+    slot->aliased = depth != NULL;
+
+    /* Of a color and a depth buffer at one address, the newer one counts */
+    if (depth && (!surface || depth->write_seq > surface->write_seq)) {
+        if (depth_matches(depth, &s, swizzle)) {
+            slot->depth = depth;
+            memcpy(slot->swizzle, swizzle, sizeof(slot->swizzle));
+            slot->kind = kind;
+            return;
+        }
+        if (!surface) {
+            /* Video memory does not hold what was drawn */
+            r->stats.depth_textures++;
+            return;
+        }
+    }
+
     if (surface && s.levels == 1 && surface_matches(surface, &s, swizzle)) {
         slot->surface = surface;
         memcpy(slot->swizzle, swizzle, sizeof(slot->swizzle));
         slot->kind = kind;
         return;
-    }
-
-    MtlDepthSurface *depth;
-    QTAILQ_FOREACH(depth, &r->depth_surfaces, entry) {
-        if (depth->vram_addr == addr) {
-            /* Video memory does not hold what was drawn */
-            r->stats.depth_textures++;
-            return;
-        }
     }
 
     MtlSurface *other;
@@ -854,11 +889,39 @@ static MtlTexture *surface_texture(NV2AState *d, MtlTextureSlot *slot,
     return slot->view;
 }
 
+/* The image to sample for a stage that reads a depth buffer */
+static MtlTexture *depth_texture(NV2AState *d, MtlTextureSlot *slot)
+{
+    PGRAPHMtlState *r = d->pgraph.mtl_renderer_state;
+    MtlDepthSurface *depth = slot->depth;
+
+    depth->frame_time = d->pgraph.frame_time;
+    if (!depth->packed) {
+        depth->packed = mtl_image_create(r->backend, MTL_IMAGE_BGRA8,
+                                         depth->width, depth->height);
+        if (!depth->packed) {
+            return NULL;
+        }
+        depth->packed_seq = UINT64_MAX;
+    }
+    if (depth->packed_seq != depth->write_seq) {
+        mtl_image_pack_depth(r->backend, depth->packed, depth->image);
+        depth->packed_seq = depth->write_seq;
+        r->stats.depth_packs++;
+    }
+    if (!slot->view) {
+        slot->view = mtl_texture_from_image(r->backend, depth->packed,
+                                            slot->swizzle);
+        slot->view_of_copy = false;
+    }
+    return slot->view;
+}
+
 static bool slot_stale(PGRAPHState *pg, const MtlTextureSlot *slot, int i)
 {
     PGRAPHMtlState *r = pg->mtl_renderer_state;
 
-    if (!slot->valid || pg->texture_dirty[i] ||
+    if (!slot->valid || pg->texture_dirty[i] || slot->aliased ||
         slot->surface_generation != r->surface_generation ||
         slot->flip != r->guest_flips) {
         return true;
@@ -913,6 +976,7 @@ void pgraph_mtl_bind_textures(NV2AState *d, const MtlProgram *program,
         }
 
         MtlTexture *texture =
+            slot->depth ? depth_texture(d, slot) :
             slot->surface ? surface_texture(d, slot, target) :
                             slot->entry->texture;
         MtlSampler *sampler = sampler_for(pg, i, &slot->shape);

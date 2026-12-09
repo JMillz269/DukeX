@@ -31,6 +31,7 @@ typedef struct MtlSurface {
     MtlImageFormat format;
 
     bool swizzled; /* Layout in video memory; pitch is then width * bpp */
+    uint64_t write_seq; /* When the guest last wrote it */
     bool draw_dirty;       /* The GPU copy is newer than video memory */
     bool upload_pending;   /* Video memory is newer than the GPU copy */
     bool download_pending; /* The CPU is waiting for video memory */
@@ -48,6 +49,10 @@ typedef struct MtlDepthSurface {
     unsigned int width, height;
     int frame_time;
     MtlImage *image;
+    bool z24s8;
+    uint64_t write_seq;  /* When the guest last wrote it */
+    MtlImage *packed;    /* For sampling it as a color texture */
+    uint64_t packed_seq; /* The contents that packed holds */
 } MtlDepthSurface;
 
 /* A built shader and where its uniforms go */
@@ -76,6 +81,8 @@ typedef struct MtlTextureSlot {
 
     MtlCachedTexture *entry; /* From video memory, or: */
     MtlSurface *surface;     /* a render target */
+    MtlDepthSurface *depth;  /* or a depth buffer */
+    bool aliased;            /* A depth buffer shares the address */
     uint8_t swizzle[4];
     MtlTexture *view;
     bool view_of_copy;
@@ -97,6 +104,7 @@ typedef struct MtlStats {
     unsigned int evict_downloads, cpu_downloads, read_downloads;
     unsigned int swizzled_targets; /* Draws and clears into them */
     unsigned int texture_uploads, surface_textures, surface_copies;
+    unsigned int depth_packs;
     unsigned int depth_textures, unsupported_textures, missing_textures;
     uint64_t texture_upload_bytes;
     int64_t texture_us;
@@ -141,6 +149,8 @@ struct PGRAPHMtlState {
     unsigned int surface_generation; /* Changes when surfaces come or go */
     GHashTable *noted; /* Layout messages already logged */
     MtlTrace trace;
+    uint64_t write_seq; /* Orders writes to color and depth targets */
+    MtlDepthSurface *bound_depth; /* Of the targets last bound */
 
     GHashTable *textures;
     GHashTable *samplers;
@@ -184,7 +194,8 @@ void pgraph_mtl_surface_flush(NV2AState *d);
 bool pgraph_mtl_bind_targets(NV2AState *d, bool want_color, bool want_zeta,
                              MtlSurface **color, MtlImage **depth,
                              unsigned int *width, unsigned int *height);
-void pgraph_mtl_mark_drawn(NV2AState *d, MtlSurface *color, bool color_write);
+void pgraph_mtl_mark_drawn(NV2AState *d, MtlSurface *color, bool color_write,
+                           bool depth_write);
 void pgraph_mtl_download_surfaces_in_range(NV2AState *d, hwaddr start,
                                            hwaddr len);
 

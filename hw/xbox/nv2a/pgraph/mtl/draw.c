@@ -793,7 +793,10 @@ static DrawResult draw_current(NV2AState *d)
     }
 
     pg->draw_time++;
-    pgraph_mtl_mark_drawn(d, color, color_write);
+    bool depth_write = stencil_test ||
+                       (depth_test &&
+                        (control_0 & NV_PGRAPH_CONTROL_0_ZWRITEENABLE));
+    pgraph_mtl_mark_drawn(d, color, color_write, depth_write);
 
     /* Let the GPU start while the rest of the frame is still being built */
     if (++r->unsubmitted_draws >= DRAWS_PER_SUBMIT) {
