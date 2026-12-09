@@ -77,6 +77,18 @@ void mtl_image_clear(MtlBackend *backend, MtlImage *image, unsigned int x,
 void mtl_backend_wait(MtlBackend *backend);
 
 /*
+ * Let the CPU run one frame ahead of the GPU: presenting stops waiting, and
+ * the caller ends each guest frame with mtl_backend_end_frame().
+ */
+bool mtl_backend_enable_frame_ahead(MtlBackend *backend);
+
+/*
+ * Only with frame ahead. Submit the frame just built and block until the one
+ * before it has finished.
+ */
+void mtl_backend_end_frame(MtlBackend *backend);
+
+/*
  * Compile MSL with entry point "main0". Returns NULL and fills in error on
  * failure.
  */

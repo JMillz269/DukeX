@@ -115,6 +115,11 @@ struct MtlBackend {
     id<MTLBuffer> ring;
     size_t ring_offset;
 
+    /* With frame ahead: each frame fills its own ring */
+    bool frame_ahead;
+    id<MTLBuffer> spare_ring;
+    id<MTLCommandBuffer> frame_commands; /* End of the previous frame */
+
     /* Work being encoded, with the open draw pass and its targets */
     id<MTLCommandBuffer> commands;
     id<MTLRenderCommandEncoder> pass;
@@ -257,6 +262,35 @@ void mtl_backend_wait(MtlBackend *backend)
             [backend->last_commands release];
             backend->last_commands = nil;
         }
+        [backend->frame_commands release];
+        backend->frame_commands = nil;
+        backend->ring_offset = 0;
+    }
+}
+
+bool mtl_backend_enable_frame_ahead(MtlBackend *backend)
+{
+    backend->spare_ring =
+        [backend->device newBufferWithLength:RING_SIZE
+                                     options:MTLResourceStorageModeShared];
+    backend->frame_ahead = backend->spare_ring != nil;
+    return backend->frame_ahead;
+}
+
+void mtl_backend_end_frame(MtlBackend *backend)
+{
+    @autoreleasepool {
+        mtl_backend_flush(backend);
+        if (backend->frame_commands) {
+            wait_for(backend, backend->frame_commands);
+            [backend->frame_commands release];
+        }
+        backend->frame_commands = [backend->last_commands retain];
+
+        /* The other ring was last used by the frame that just finished */
+        id<MTLBuffer> ring = backend->ring;
+        backend->ring = backend->spare_ring;
+        backend->spare_ring = ring;
         backend->ring_offset = 0;
     }
 }
@@ -461,6 +495,7 @@ void mtl_backend_destroy(MtlBackend *backend)
     }
     [backend->dummy_sampler release];
     [backend->ring release];
+    [backend->spare_ring release];
     [backend->staging release];
     [backend->library release];
     [backend->vram release];
@@ -1456,10 +1491,14 @@ bool mtl_backend_present(MtlBackend *backend, MtlImage *image, float aspect)
         [commands presentDrawable:drawable];
 
         /*
-         * One frame in flight: the CPU waits for the GPU, as the Vulkan
-         * renderer does. More frames in flight is a later, measured change.
+         * By default the CPU waits for the GPU here, as the Vulkan renderer
+         * does. With frame ahead, only the end of a guest frame waits.
          */
-        mtl_backend_wait(backend);
+        if (backend->frame_ahead) {
+            mtl_backend_flush(backend);
+        } else {
+            mtl_backend_wait(backend);
+        }
         return true;
     }
 }

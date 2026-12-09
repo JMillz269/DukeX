@@ -36,10 +36,10 @@ static void pgraph_mtl_log_stats(PGRAPHMtlState *r)
     fprintf(stderr,
             "xemu_ios: metal: %.1fs presents=%.1f/s guest_flips=%.1f/s "
             "draws=%u clears=%u skipped_clears=%u blits=%u surfaces=%u "
-            "failed_presents=%u\n",
+            "failed_presents=%u frame_ahead=%d\n",
             seconds, s->presents / seconds, s->flips / seconds, s->draws,
             s->clears, s->skipped_clears, s->blits, r->num_surfaces,
-            s->failed_presents);
+            s->failed_presents, r->frame_ahead);
     fprintf(stderr,
             "xemu_ios: metal: present_block=%.1f%% (avg %.2fms) "
             "uploads=%u/%.0fms downloads=%u/%.0fms flip_wait=%.0fms "
@@ -297,7 +297,7 @@ static void pgraph_mtl_flip_stall(NV2AState *d)
     PGRAPHMtlState *r = d->pgraph.mtl_renderer_state;
 
     int64_t start = g_get_monotonic_time();
-    pgraph_mtl_wait(d);
+    pgraph_mtl_end_frame(d);
     r->unsubmitted_draws = 0;
     r->stats.flip_wait_us += g_get_monotonic_time() - start;
 
@@ -377,6 +377,11 @@ static void pgraph_mtl_init(NV2AState *d, Error **errp)
     PGRAPHMtlState *r = g_new0(PGRAPHMtlState, 1);
     r->backend = backend;
     r->stats.start_us = g_get_monotonic_time();
+    const char *frame_ahead = getenv("XEMU_IOS_METAL_FRAME_AHEAD");
+    r->frame_ahead = frame_ahead && !strcmp(frame_ahead, "1") &&
+                     mtl_backend_enable_frame_ahead(backend);
+    fprintf(stderr, "xemu_ios: metal: cpu_wait=%s\n",
+            r->frame_ahead ? "one_frame_ahead" : "every_frame");
     pg->mtl_renderer_state = r;
     /* No resolution scaling yet; the shader generators need the factor */
     pg->surface_scale_factor = 1;

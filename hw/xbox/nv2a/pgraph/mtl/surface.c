@@ -82,6 +82,15 @@ static bool overlaps_retired(PGRAPHMtlState *r, hwaddr start, hwaddr len)
     return false;
 }
 
+static void free_retired(PGRAPHMtlState *r, MtlSurface *surface)
+{
+    if (tcg_enabled()) {
+        mem_access_callback_remove_by_ref(qemu_get_cpu(0), surface->access_cb);
+    }
+    QTAILQ_REMOVE(&r->retired, surface, entry);
+    g_free(surface);
+}
+
 void pgraph_mtl_wait(NV2AState *d)
 {
     PGRAPHMtlState *r = d->pgraph.mtl_renderer_state;
@@ -90,14 +99,29 @@ void pgraph_mtl_wait(NV2AState *d)
     mtl_backend_wait(r->backend);
 
     QTAILQ_FOREACH_SAFE(surface, &r->retired, entry, next) {
-        if (tcg_enabled()) {
-            mem_access_callback_remove_by_ref(qemu_get_cpu(0),
-                                              surface->access_cb);
-        }
-        QTAILQ_REMOVE(&r->retired, surface, entry);
-        g_free(surface);
+        free_retired(r, surface);
     }
     r->retired_wanted = false;
+}
+
+void pgraph_mtl_end_frame(NV2AState *d)
+{
+    PGRAPHMtlState *r = d->pgraph.mtl_renderer_state;
+    MtlSurface *surface, *next;
+
+    if (!r->frame_ahead) {
+        pgraph_mtl_wait(d);
+        return;
+    }
+
+    mtl_backend_end_frame(r->backend);
+
+    /* Write backs from earlier frames have finished */
+    QTAILQ_FOREACH_SAFE(surface, &r->retired, entry, next) {
+        if (surface->retired_flip < r->guest_flips) {
+            free_retired(r, surface);
+        }
+    }
 }
 
 void pgraph_mtl_surface_upload_if_pending(NV2AState *d, MtlSurface *surface)
@@ -270,6 +294,7 @@ static void remove_surface(NV2AState *d, MtlSurface *surface, bool store_queued)
 
     if (store_queued) {
         surface->image = NULL;
+        surface->retired_flip = r->guest_flips;
         QTAILQ_INSERT_TAIL(&r->retired, surface, entry);
         return;
     }

@@ -74,7 +74,16 @@ struct SettingsView: View {
                     Label("Metal Renderer (Experimental)", systemImage: "hammer")
                 }
 
-                Text("In development: expect missing or wrong graphics and stutter, plus a small pulsing square. Leave off to play. Changes apply on the next launch.")
+                Text("In development: expect missing or wrong graphics and stutter. Leave off to play. Changes apply on the next launch.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
+                Toggle(isOn: $store.metalFrameAheadEnabled) {
+                    Label("Metal: CPU Runs One Frame Ahead (Test)", systemImage: "forward.frame")
+                }
+                .disabled(!store.metalRendererEnabled)
+
+                Text("Off: the CPU waits for the GPU to finish each frame. On: it starts the next frame without waiting. May be faster, or may cause uneven frame pacing, input delay or graphical glitches. Changes apply on the next launch.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 

@@ -32,7 +32,8 @@ typedef struct MtlSurface {
 
     bool swizzled; /* Layout in video memory; pitch is then width * bpp */
     uint64_t write_seq; /* When the guest last wrote it */
-    bool uniform; /* One clear color all over, so either layout reads the same */
+    bool uniform;
+    uint64_t retired_flip; /* Frame whose commands hold the write back */ /* One clear color all over, so either layout reads the same */
     bool draw_dirty;       /* The GPU copy is newer than video memory */
     bool upload_pending;   /* Video memory is newer than the GPU copy */
     bool download_pending; /* The CPU is waiting for video memory */
@@ -146,7 +147,8 @@ struct PGRAPHMtlState {
      * keep watching guest accesses until it has.
      */
     QTAILQ_HEAD(, MtlSurface) retired;
-    bool retired_wanted; /* The guest CPU is waiting for one */
+    bool retired_wanted;
+    bool frame_ahead; /* CPU may run one frame ahead of the GPU */ /* The guest CPU is waiting for one */
 
     bool downloads_pending;
     QemuEvent downloads_complete;
@@ -190,6 +192,8 @@ struct PGRAPHMtlState {
 /* surface.c */
 /* Waits for the GPU, including every queued write to video memory */
 void pgraph_mtl_wait(NV2AState *d);
+/* The wait at a guest flip */
+void pgraph_mtl_end_frame(NV2AState *d);
 void pgraph_mtl_init_surfaces(PGRAPHState *pg);
 void pgraph_mtl_finalize_surfaces(PGRAPHState *pg);
 void pgraph_mtl_clear_surface(NV2AState *d, uint32_t parameter);
