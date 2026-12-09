@@ -101,6 +101,16 @@ final class EmulatorFileStore: ObservableObject {
             UserDefaults.standard.set(timerBusyWaitEnabled, forKey: Self.timerBusyWaitEnabledKey)
         }
     }
+    @Published var tcgProfileEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(tcgProfileEnabled, forKey: Self.tcgProfileEnabledKey)
+        }
+    }
+    @Published var audioFastRamEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(audioFastRamEnabled, forKey: Self.audioFastRamEnabledKey)
+        }
+    }
     @Published var xboxCameraPeripheralEnabled: Bool {
         didSet {
             let effectiveValue = Self.xboxCameraPeripheralAvailable && xboxCameraPeripheralEnabled
@@ -213,6 +223,8 @@ final class EmulatorFileStore: ObservableObject {
     static let metalFrameAheadEnabledKey = "DukeXMetalFrameAheadEnabled"
     static let audioAllCoresEnabledKey = "DukeXAudioAllCoresEnabled"
     static let timerBusyWaitEnabledKey = "DukeXTimerBusyWaitEnabled"
+    static let tcgProfileEnabledKey = "DukeXTCGProfileEnabled"
+    static let audioFastRamEnabledKey = "DukeXAudioFastRamEnabled"
     static let xboxCameraPeripheralAvailable = false
     static let xboxCameraPeripheralEnabledKey = "DukeXXboxCameraPeripheralEnabled"
     static let xboxHeadsetMicPeripheralEnabledKey = "DukeXXboxHeadsetMicPeripheralEnabled"
@@ -373,6 +385,8 @@ final class EmulatorFileStore: ObservableObject {
         metalFrameAheadEnabled = UserDefaults.standard.bool(forKey: Self.metalFrameAheadEnabledKey)
         audioAllCoresEnabled = UserDefaults.standard.bool(forKey: Self.audioAllCoresEnabledKey)
         timerBusyWaitEnabled = UserDefaults.standard.bool(forKey: Self.timerBusyWaitEnabledKey)
+        tcgProfileEnabled = UserDefaults.standard.bool(forKey: Self.tcgProfileEnabledKey)
+        audioFastRamEnabled = UserDefaults.standard.object(forKey: Self.audioFastRamEnabledKey) as? Bool ?? true
         let effectiveXboxCameraPeripheralEnabled = Self.xboxCameraPeripheralAvailable
             && (UserDefaults.standard.object(forKey: Self.xboxCameraPeripheralEnabledKey) as? Bool ?? false)
         xboxCameraPeripheralEnabled = effectiveXboxCameraPeripheralEnabled

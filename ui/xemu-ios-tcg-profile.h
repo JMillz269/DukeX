@@ -1,0 +1,21 @@
+/*
+ * iOS: opt-in sampling profiler for the emulated CPU thread
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+#ifndef XEMU_IOS_TCG_PROFILE_H
+#define XEMU_IOS_TCG_PROFILE_H
+
+#include <stdint.h>
+
+/*
+ * Call from the vCPU thread itself. Starts a sampler thread that logs, every
+ * five seconds, where the vCPU thread spent its time. jit_lo/jit_hi bound the
+ * executable TCG code buffer; guest_pc returns the guest instruction pointer
+ * (read without stopping the vCPU, so only roughly right).
+ */
+void xemu_ios_tcg_profile_start(uintptr_t jit_lo, uintptr_t jit_hi,
+                                uint64_t (*guest_pc)(void *opaque),
+                                void *opaque);
+
+#endif

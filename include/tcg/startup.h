@@ -59,4 +59,9 @@ void tcg_register_thread(void);
  */
 void tcg_prologue_init(void);
 
+#ifdef CONFIG_IOS
+/* Executable address range of the TCG code buffer (iOS CPU profiler). */
+void tcg_ios_code_range(uintptr_t *lo, uintptr_t *hi);
+#endif
+
 #endif

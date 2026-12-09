@@ -91,6 +91,57 @@ static float clampf(float v, float min, float max)
     }
 }
 
+/*
+ * Direct guest RAM reads. Every voice reads well over a hundred registers and
+ * sample words per audio frame, and each ldl_le_phys() walks QEMU's address
+ * space lookup. The voice table, sample data and scatter-gather pages all live
+ * in main RAM, so read those straight from the host mapping (same values).
+ * Anything outside RAM takes the original path.
+ */
+static bool vp_fast_ram;
+
+static inline uint32_t vp_ldl(MCPXAPUState *d, hwaddr addr)
+{
+    if (vp_fast_ram && addr + 4 <= d->ram_size) {
+        return ldl_le_p(d->ram_ptr + addr);
+    }
+    return ldl_le_phys(&address_space_memory, addr);
+}
+
+static inline uint32_t vp_ldw(MCPXAPUState *d, hwaddr addr)
+{
+    if (vp_fast_ram && addr + 2 <= d->ram_size) {
+        return lduw_le_p(d->ram_ptr + addr);
+    }
+    return lduw_le_phys(&address_space_memory, addr);
+}
+
+static inline uint32_t vp_ldb(MCPXAPUState *d, hwaddr addr)
+{
+    if (vp_fast_ram && addr + 1 <= d->ram_size) {
+        return ldub_p(d->ram_ptr + addr);
+    }
+    return ldub_phys(&address_space_memory, addr);
+}
+
+#ifdef CONFIG_IOS
+/* Per worker counters, only written by that worker, read racily for the log. */
+typedef struct VpStat {
+    uint64_t calls, voice_ns, resample_ns, input_ns, unity, lpf;
+    char pad[16];
+} __attribute__((aligned(64))) VpStat;
+
+static VpStat vp_stat[MAX_VOICE_WORKERS];
+static __thread VpStat *vp_stat_cur;
+
+static inline int64_t vp_stat_now(void)
+{
+    return vp_stat_cur ? qemu_clock_get_ns(QEMU_CLOCK_REALTIME) : 0;
+}
+#else
+static inline int64_t vp_stat_now(void) { return 0; }
+#endif
+
 static float attenuate(uint16_t vol)
 {
     vol &= 0xFFF;
@@ -101,8 +152,7 @@ static uint32_t voice_get_mask(MCPXAPUState *d, uint16_t voice_handle,
                                hwaddr offset, uint32_t mask)
 {
     hwaddr voice = d->regs[NV_PAPU_VPVADDR] + voice_handle * NV_PAVS_SIZE;
-    return (ldl_le_phys(&address_space_memory, voice + offset) & mask) >>
-           ctz32(mask);
+    return (vp_ldl(d, voice + offset) & mask) >> ctz32(mask);
 }
 
 static void voice_set_mask(MCPXAPUState *d, uint16_t voice_handle,
@@ -110,7 +160,7 @@ static void voice_set_mask(MCPXAPUState *d, uint16_t voice_handle,
 {
     hwaddr voice = d->regs[NV_PAPU_VPVADDR]
                     + voice_handle * NV_PAVS_SIZE;
-    uint32_t v = ldl_le_phys(&address_space_memory, voice + offset) & ~mask;
+    uint32_t v = vp_ldl(d, voice + offset) & ~mask;
     stl_le_phys(&address_space_memory, voice + offset,
                 v | ((val << ctz32(mask)) & mask));
 }
@@ -664,12 +714,12 @@ const MemoryRegionOps vp_ops = {
     .write = vp_write,
 };
 
-static hwaddr get_data_ptr(hwaddr sge_base, unsigned int max_sge, uint32_t addr)
+static hwaddr get_data_ptr(MCPXAPUState *d, hwaddr sge_base,
+                           unsigned int max_sge, uint32_t addr)
 {
     unsigned int entry = addr / TARGET_PAGE_SIZE;
     assert(entry <= max_sge);
-    uint32_t prd_address =
-        ldl_le_phys(&address_space_memory, sge_base + entry * 4 * 2);
+    uint32_t prd_address = vp_ldl(d, sge_base + entry * 4 * 2);
     // uint32_t prd_control =
     //     ldl_le_phys(&address_space_memory, sge_base + entry * 4 * 2 + 4);
     DPRINTF("Addr: 0x%08X, control: 0x%08X\n", prd_address, prd_control);
@@ -955,8 +1005,8 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
         }
 
         hwaddr addr = d->regs[NV_PAPU_VPSSLADDR] + page * 8;
-        segment_offset = ldl_le_phys(&address_space_memory, addr);
-        segment_length = ldl_le_phys(&address_space_memory, addr + 4);
+        segment_offset = vp_ldl(d, addr);
+        segment_length = vp_ldl(d, addr + 4);
         assert(segment_offset != 0);
         assert(segment_length != 0);
         seg_len = (segment_length >> 0) & 0xffff;
@@ -1026,10 +1076,10 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
                     linear_addr += ba;
                     for (unsigned int word_index = 0;
                          word_index < (9 * samples_per_block); word_index++) {
-                        hwaddr addr = get_data_ptr(d->regs[NV_PAPU_VPSGEADDR],
+                        hwaddr addr = get_data_ptr(d, d->regs[NV_PAPU_VPSGEADDR],
                                                    0xFFFFFFFF, linear_addr);
                         adpcm_block[word_index] =
-                            ldl_le_phys(&address_space_memory, addr);
+                            vp_ldl(d, addr);
                         linear_addr += 4;
                     }
                 }
@@ -1052,7 +1102,7 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
                 addr = segment_offset + cbo * block_size;
             } else {
                 uint32_t linear_addr = ba + cbo * block_size;
-                addr = get_data_ptr(d->regs[NV_PAPU_VPSGEADDR], 0xFFFFFFFF,
+                addr = get_data_ptr(d, d->regs[NV_PAPU_VPSGEADDR], 0xFFFFFFFF,
                                     linear_addr);
             }
 
@@ -1061,19 +1111,19 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
                 float fval;
                 switch (sample_size) {
                 case NV_PAVS_VOICE_CFG_FMT_SAMPLE_SIZE_U8:
-                    ival = ldub_phys(&address_space_memory, addr);
+                    ival = vp_ldb(d, addr);
                     fval = uint8_to_float(ival & 0xff);
                     break;
                 case NV_PAVS_VOICE_CFG_FMT_SAMPLE_SIZE_S16:
-                    ival = lduw_le_phys(&address_space_memory, addr);
+                    ival = vp_ldw(d, addr);
                     fval = int16_to_float(ival & 0xffff);
                     break;
                 case NV_PAVS_VOICE_CFG_FMT_SAMPLE_SIZE_S24:
-                    ival = ldl_le_phys(&address_space_memory, addr);
+                    ival = vp_ldl(d, addr);
                     fval = int24_to_float(ival);
                     break;
                 case NV_PAVS_VOICE_CFG_FMT_SAMPLE_SIZE_S32:
-                    ival = ldl_le_phys(&address_space_memory, addr);
+                    ival = vp_ldl(d, addr);
                     fval = int32_to_float(ival);
                     break;
                 default:
@@ -1128,6 +1178,7 @@ static long voice_resample_callback(void *cb_data, float **data)
     MCPXAPUState *d = container_of(filter, MCPXAPUState, vp.filters[v]);
 
     int sample_count = 0;
+    int64_t input_start = vp_stat_now();
     while (sample_count < NUM_SAMPLES_PER_FRAME) {
         int active = voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE,
                                     NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE);
@@ -1143,6 +1194,11 @@ static long voice_resample_callback(void *cb_data, float **data)
         sample_count += count;
     }
 
+#ifdef CONFIG_IOS
+    if (vp_stat_cur) {
+        vp_stat_cur->input_ns += vp_stat_now() - input_start;
+    }
+#endif
     if (sample_count < NUM_SAMPLES_PER_FRAME) {
         /* Starvation causes SRC hang on repeated calls. Provide silence. */
         memset(&filter->resample_buf[2*sample_count], 0,
@@ -1178,8 +1234,14 @@ static int voice_resample(MCPXAPUState *d, uint16_t v, float samples[][2],
         }
     }
 
+    int64_t resample_start = vp_stat_now();
     int count = src_callback_read(filter->resampler, rate, requested_num,
                                   (float *)samples);
+#ifdef CONFIG_IOS
+    if (vp_stat_cur) {
+        vp_stat_cur->resample_ns += vp_stat_now() - resample_start;
+    }
+#endif
     if (count == -1) {
         DPRINTF("resample error\n");
     }
@@ -1285,10 +1347,10 @@ static void get_multipass_samples(MCPXAPUState *d,
     dump_multipass_unused_debug_info(d, v);
 }
 
-static void voice_process(MCPXAPUState *d,
-                          float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME],
-                          float sample_buf[NUM_SAMPLES_PER_FRAME][2],
-                          uint16_t v, int voice_list)
+static void voice_process_inner(MCPXAPUState *d,
+                                float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME],
+                                float sample_buf[NUM_SAMPLES_PER_FRAME][2],
+                                uint16_t v, int voice_list)
 {
     assert(v < MCPX_HW_MAX_VOICES);
     bool stereo = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT,
@@ -1319,6 +1381,11 @@ static void voice_process(MCPXAPUState *d,
                                NV_PAVS_VOICE_CFG_ENV0_EF_PITCHSCALE);
     float rate = 1.0 / powf(2.0f, (p + ps * 32 * ef_value) / 4096.0f);
     dbg->rate = rate;
+#ifdef CONFIG_IOS
+    if (vp_stat_cur && rate == 1.0f) {
+        vp_stat_cur->unity++;
+    }
+#endif
 
     float ea_value = voice_step_envelope(
         d, v, NV_PAVS_VOICE_CFG_ENV0, NV_PAVS_VOICE_CFG_ENVA,
@@ -1435,6 +1502,11 @@ static void voice_process(MCPXAPUState *d,
         /* 0:Bypass 1:DLS2 2:ParaEQ 3(Mono):DLS2+ParaEQ 3(Stereo):Bypass */
         lpf = stereo ? (fmode == 1) : (fmode & 1);
     }
+#ifdef CONFIG_IOS
+    if (vp_stat_cur && lpf) {
+        vp_stat_cur->lpf++;
+    }
+#endif
     if (lpf) {
         for (int ch = 0; ch < 2; ch++) {
             // FIXME: Cutoff modulation via NV_PAVS_VOICE_CFG_ENV1_EF_FCSCALE
@@ -1522,6 +1594,23 @@ static void voice_process(MCPXAPUState *d,
     }
 }
 
+static void voice_process(MCPXAPUState *d,
+                          float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME],
+                          float sample_buf[NUM_SAMPLES_PER_FRAME][2],
+                          uint16_t v, int voice_list)
+{
+#ifdef CONFIG_IOS
+    int64_t start = vp_stat_now();
+    voice_process_inner(d, mixbins, sample_buf, v, voice_list);
+    if (vp_stat_cur) {
+        vp_stat_cur->calls++;
+        vp_stat_cur->voice_ns += vp_stat_now() - start;
+    }
+#else
+    voice_process_inner(d, mixbins, sample_buf, v, voice_list);
+#endif
+}
+
 static void get_voice_bin_src_dst(MCPXAPUState *d, int v,
                                   uint32_t *src, uint32_t *dst, uint32_t *clr)
 {
@@ -1592,6 +1681,9 @@ static void *voice_worker_thread(void *arg)
 
     int worker_id = ctz64(vwd->workers_pending);
     VoiceWorker *self = &d->vp.voice_work_dispatch.workers[worker_id];
+#ifdef CONFIG_IOS
+    vp_stat_cur = &vp_stat[worker_id];
+#endif
     self->queue_len = 0;
 
     do {
@@ -1784,6 +1876,10 @@ static void voice_work_init(MCPXAPUState *d)
     }
     vwd->num_workers = MAX(1, MIN(num_workers, MAX_VOICE_WORKERS));
 #ifdef CONFIG_IOS
+    {
+        const char *fast_ram = getenv("XEMU_IOS_AUDIO_FAST_RAM");
+        vp_fast_ram = !(fast_ram && strcmp(fast_ram, "0") == 0);
+    }
     fprintf(stderr, "xemu_ios: audio: voice_workers=%d\n", vwd->num_workers);
 #endif
     vwd->workers = g_malloc0_n(vwd->num_workers, sizeof(VoiceWorker));
@@ -1822,6 +1918,57 @@ static void voice_work_finalize(MCPXAPUState *d)
     vwd->workers = NULL;
 }
 
+#ifdef CONFIG_IOS
+/* Called once per audio frame on the APU frame thread; logs every 5 s. */
+static void vp_stats_frame(MCPXAPUState *d, int voices, int64_t dispatch_ns)
+{
+    static int64_t window_start, dispatch_total;
+    static uint64_t frames, voices_total;
+    static int voices_max;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+
+    frames++;
+    voices_total += voices;
+    voices_max = MAX(voices_max, voices);
+    dispatch_total += dispatch_ns;
+    if (!window_start) {
+        window_start = now;
+    }
+    if (now - window_start < 5000000000LL) {
+        return;
+    }
+
+    static VpStat last;
+    VpStat sum = { 0 };
+    for (int i = 0; i < d->vp.voice_work_dispatch.num_workers; i++) {
+        sum.calls += vp_stat[i].calls;
+        sum.voice_ns += vp_stat[i].voice_ns;
+        sum.resample_ns += vp_stat[i].resample_ns;
+        sum.input_ns += vp_stat[i].input_ns;
+        sum.unity += vp_stat[i].unity;
+        sum.lpf += vp_stat[i].lpf;
+    }
+    uint64_t calls = sum.calls - last.calls;
+    fprintf(stderr,
+            "xemu_ios: audio: frames=%" PRIu64 " voices_avg=%.1f voices_max=%d "
+            "voice_ms=%.0f resample_ms=%.0f (of which input_ms=%.0f) "
+            "unity_rate=%.0f%% lpf=%.0f%% dispatch_avg_us=%.0f fast_ram=%d\n",
+            frames, frames ? (double)voices_total / frames : 0.0, voices_max,
+            (sum.voice_ns - last.voice_ns) / 1e6,
+            (sum.resample_ns - last.resample_ns) / 1e6,
+            (sum.input_ns - last.input_ns) / 1e6,
+            calls ? 100.0 * (sum.unity - last.unity) / calls : 0.0,
+            calls ? 100.0 * (sum.lpf - last.lpf) / calls : 0.0,
+            frames ? dispatch_total / 1e3 / frames : 0.0, vp_fast_ram);
+
+    last = sum;
+    window_start = now;
+    frames = voices_total = 0;
+    voices_max = 0;
+    dispatch_total = 0;
+}
+#endif
+
 void mcpx_apu_vp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME])
 {
     memset(d->vp.sample_buf, 0, sizeof(d->vp.sample_buf));
@@ -1855,7 +2002,15 @@ void mcpx_apu_vp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_P
             d->regs[current] = d->regs[next];
         }
     }
+#ifdef CONFIG_IOS
+    int64_t dispatch_start = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    int queued_voices = d->vp.voice_work_dispatch.queue_len;
+#endif
     voice_work_dispatch(d, mixbins);
+#ifdef CONFIG_IOS
+    vp_stats_frame(d, queued_voices,
+                   qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - dispatch_start);
+#endif
 
     if (d->monitor.point == MCPX_APU_DEBUG_MON_VP) {
         /* Mix all voices together to hear any audible voice */

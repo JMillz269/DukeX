@@ -103,6 +103,22 @@ struct SettingsView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 
+                Toggle(isOn: $store.audioFastRamEnabled) {
+                    Label("Audio: Fast Memory Reads", systemImage: "memorychip")
+                }
+
+                Text("On: audio voices read guest memory directly, which uses less CPU. Off: the old, slower way. Turn off only to compare, or if audio sounds wrong. Changes apply on the next launch.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
+                Toggle(isOn: $store.tcgProfileEnabled) {
+                    Label("CPU: Profile Emulation (Test)", systemImage: "chart.bar")
+                }
+
+                Text("Samples where the emulated CPU thread spends its time and writes a summary to the log every 5 seconds. Uses a little CPU itself, so leave off when comparing heat. Changes apply on the next launch.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
                 VStack(alignment: .leading, spacing: 4) {
                     Label("Display Sync", systemImage: "display")
                     Text("Default Accurate. Controls display synchronization and frame presentation timing; Accurate uses FIFO with display sync for the most compatible output. Changes apply on the next launch.")

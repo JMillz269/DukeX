@@ -31,6 +31,7 @@
 #include "qemu/qtree.h"
 #include "qapi/error.h"
 #include "tcg/tcg.h"
+#include "tcg/startup.h"
 #include "tcg/ios-jit.h"
 #include "exec/translation-block.h"
 #include "tcg-internal.h"
@@ -84,6 +85,15 @@ static struct tcg_region_state region;
  */
 static void *region_trees;
 static size_t tree_size;
+
+#ifdef CONFIG_IOS
+/* Executable address range of the code buffer, for the iOS profiler. */
+void tcg_ios_code_range(uintptr_t *lo, uintptr_t *hi)
+{
+    *lo = (uintptr_t)tcg_splitwx_to_rx(region.start_aligned);
+    *hi = *lo + region.total_size;
+}
+#endif
 
 bool in_code_gen_buffer(const void *p)
 {

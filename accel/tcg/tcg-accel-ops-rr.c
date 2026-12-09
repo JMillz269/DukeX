@@ -38,6 +38,11 @@
 #include "tcg-accel-ops-icount.h"
 
 #ifdef CONFIG_IOS
+/* ui/xemu-ios-tcg-profile.c */
+void xemu_ios_tcg_profile_start(uintptr_t jit_lo, uintptr_t jit_hi,
+                                uint64_t (*guest_pc)(void *opaque),
+                                void *opaque);
+
 static void ios_rr_watchdog_log(const char *fmt, ...)
 {
     char buf[512];
@@ -55,6 +60,25 @@ static void ios_rr_watchdog_log(const char *fmt, ...)
         len = (int)sizeof(buf) - 1;
     }
     (void)write(STDERR_FILENO, buf, len);
+}
+
+static uint64_t ios_rr_profile_guest_pc(void *opaque)
+{
+    CPUState *cpu = opaque;
+
+    return cpu->cc->get_pc(cpu);
+}
+
+static void ios_rr_start_profile(CPUState *cpu)
+{
+    const char *env = getenv("XEMU_IOS_TCG_PROFILE");
+    uintptr_t lo, hi;
+
+    if (!env || strcmp(env, "1") != 0) {
+        return;
+    }
+    tcg_ios_code_range(&lo, &hi);
+    xemu_ios_tcg_profile_start(lo, hi, ios_rr_profile_guest_pc, cpu);
 }
 
 static bool ios_rr_return_trace_enabled(void)
@@ -307,6 +331,7 @@ static void *rr_cpu_thread_fn(void *arg)
     fprintf(stderr, "xemu_ios: rr cpu thread started cpu=%d tid=%" PRId64 "\n",
             cpu->cpu_index, (int64_t)cpu->thread_id);
     ios_rr_start_watchdog(cpu);
+    ios_rr_start_profile(cpu);
 #endif
 
     /* wait for initial kick-off after machine start */
