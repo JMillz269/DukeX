@@ -771,6 +771,12 @@ struct ContentView: View {
     }
 
     private func launch(_ target: AutoJITLaunchTarget) throws {
+        // Say so before building a plan or asking for JIT.
+        guard !runtime.needsAppRestart else {
+            store.message = EmulatorCoreRuntime.restartMessage
+            return
+        }
+
         let plan = try makePlan(for: target)
         activeRuntimeWasGame = target == .game
         guard plan.requiresJITHandoff && store.autoJITBeforeLaunchEnabled else {
@@ -1035,6 +1041,11 @@ struct ContentView: View {
     }
 
     private func launchRuntime(_ plan: XemuLaunchPlan, target: AutoJITLaunchTarget) {
+        guard !runtime.needsAppRestart else {
+            store.message = EmulatorCoreRuntime.restartMessage
+            return
+        }
+
         if target == .game {
             emulatorPresence.start(titleID: plan.titleID, gameName: plan.gameName)
         } else {

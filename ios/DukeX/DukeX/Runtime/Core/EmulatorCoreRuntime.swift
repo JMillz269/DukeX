@@ -88,6 +88,19 @@ final class EmulatorCoreRuntime: ObservableObject {
 
     @Published private(set) var state: RunState
 
+    // The core sets up its global state once and cannot do it again, even
+    // after xemu_ios_main returns. A second start in this process aborts.
+    private static var hasStartedCore = false
+
+    var needsAppRestart: Bool {
+        Self.hasStartedCore && !state.isRunning
+    }
+
+    static let restartMessage = UserMessage(
+        title: "Restart DukeX",
+        detail: "DukeX can start one session each time it is opened. Close the app completely, open it again, then start your game."
+    )
+
     private var handle: UnsafeMutableRawPointer?
     private var entryPoint: XemuMain?
     private var primeCoroutines: XemuPrimeCoroutines?
@@ -114,7 +127,7 @@ final class EmulatorCoreRuntime: ObservableObject {
     }
 
     func launch(plan: XemuLaunchPlan) {
-        guard !state.isRunning else {
+        guard !state.isRunning, !Self.hasStartedCore else {
             return
         }
 
@@ -143,6 +156,7 @@ final class EmulatorCoreRuntime: ObservableObject {
                 cameraEnabled: xboxCameraEnabled,
                 cameraLogURL: cameraLogURL
             )
+            Self.hasStartedCore = true
             state = .running(plan.gameName)
             NSLog("Launching Xemu core for %@", plan.gameName)
             if let logURL {
