@@ -119,6 +119,14 @@ struct SettingsView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 
+                Toggle(isOn: $store.fastX87Enabled) {
+                    Label("CPU: Fast x87 Math", systemImage: "function")
+                }
+
+                Text("On: the game's older-style floating-point math (Halo uses it heavily) runs on the phone's own FPU when the result is guaranteed to be identical, and only falls back to the slow software version for unusual values. Off: always use the software version. Changes apply on the next launch.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
                 Toggle(isOn: $store.gpuMipTargetsEnabled) {
                     Label("GPU: Mipmaps From Render Targets", systemImage: "square.stack.3d.down.right")
                 }

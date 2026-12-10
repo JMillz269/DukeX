@@ -415,10 +415,220 @@ static void merge_exception_flags(CPUX86State *env, int old_flags)
 #endif
 }
 
+#if defined(CONFIG_IOS) && !defined(USE_HARD_FPU)
+/*
+ * Fast x87 path (see fpu_fast_x87.h): plain values under round-to-nearest
+ * are computed on the host's double unit with results and status bits
+ * identical to softfloat; everything else falls through to softfloat.
+ */
+#define FX87_FAST 1
+#include "fpu_fast_x87.h"
+
+enum {
+    FX87_S_ARITH,
+    FX87_S_CMP,
+    FX87_S_LOAD,
+    FX87_S_STORE,
+    FX87_S_N,
+};
+
+static struct {
+    uint64_t fast[FX87_S_N];
+    uint64_t slow[FX87_S_N];
+    uint64_t pc[4];
+    uint64_t rc_other;
+    uint64_t ops;
+    int64_t last_log_us;
+} fx87_stats;
+
+static bool fx87_enabled(void)
+{
+    static int cached = -1;
+
+    if (unlikely(cached < 0)) {
+        const char *v = getenv("XEMU_IOS_FAST_X87");
+        cached = !(v && v[0] == '0');
+        fprintf(stderr, "xemu_ios: x87: fast path %s\n",
+                cached ? "on" : "off");
+    }
+    return cached;
+}
+
+static void fx87_log(void)
+{
+    int64_t now = g_get_monotonic_time();
+
+    if (now - fx87_stats.last_log_us < 5 * G_USEC_PER_SEC) {
+        return;
+    }
+    if (fx87_stats.last_log_us) {
+        fprintf(stderr,
+                "xemu_ios: x87: arith fast=%" PRIu64 " slow=%" PRIu64
+                " cmp fast=%" PRIu64 " slow=%" PRIu64
+                " load fast=%" PRIu64 " slow=%" PRIu64
+                " store fast=%" PRIu64 " slow=%" PRIu64
+                " pc24=%" PRIu64 " pc53=%" PRIu64 " pc64=%" PRIu64
+                " rc_other=%" PRIu64 "\n",
+                fx87_stats.fast[FX87_S_ARITH], fx87_stats.slow[FX87_S_ARITH],
+                fx87_stats.fast[FX87_S_CMP], fx87_stats.slow[FX87_S_CMP],
+                fx87_stats.fast[FX87_S_LOAD], fx87_stats.slow[FX87_S_LOAD],
+                fx87_stats.fast[FX87_S_STORE], fx87_stats.slow[FX87_S_STORE],
+                fx87_stats.pc[0], fx87_stats.pc[2], fx87_stats.pc[3],
+                fx87_stats.rc_other);
+    }
+    memset(&fx87_stats, 0, offsetof(typeof(fx87_stats), last_log_us));
+    fx87_stats.last_log_us = now;
+}
+
+static inline void fx87_count(int kind, bool fast)
+{
+    if (fast) {
+        fx87_stats.fast[kind]++;
+    } else {
+        fx87_stats.slow[kind]++;
+    }
+    if (unlikely((++fx87_stats.ops & 0xfffff) == 0)) {
+        fx87_log();
+    }
+}
+
+/* What merge_exception_flags() does when only "inexact" can be raised. */
+static inline void fx87_done(CPUX86State *env, bool inexact)
+{
+    if (inexact) {
+        env->fp_status.float_exception_flags |= float_flag_inexact;
+    }
+    fpu_set_exception(env, inexact ? FPUS_PE : 0);
+}
+
+static inline bool fx87_try_arith(CPUX86State *env, FX87Op op,
+                                  floatx80 a, floatx80 b, floatx80 *res)
+{
+    bool inexact;
+
+    if (!fx87_enabled()) {
+        return false;
+    }
+    if (env->fpuc & FPU_RC_MASK) {
+        fx87_stats.rc_other++;
+    } else {
+        fx87_stats.pc[(env->fpuc >> 8) & 3]++;
+    }
+    if (fx87_arith(op, a, b, env->fpuc, res, &inexact)) {
+        fx87_done(env, inexact);
+        fx87_count(FX87_S_ARITH, true);
+        return true;
+    }
+    fx87_count(FX87_S_ARITH, false);
+    return false;
+}
+
+static inline bool fx87_try_compare(CPUX86State *env, floatx80 a, floatx80 b,
+                                    int *rel)
+{
+    if (!fx87_enabled()) {
+        return false;
+    }
+    if (fx87_compare(a, b, rel)) {
+        fx87_done(env, false);
+        fx87_count(FX87_S_CMP, true);
+        return true;
+    }
+    fx87_count(FX87_S_CMP, false);
+    return false;
+}
+
+/*
+ * FLD m32/m64 is exact on real hardware whatever the precision control.
+ * softfloat rounds an m64 load to the current precision, which real x87
+ * does not do, so for m64 loads under PC=24/53 this path follows the
+ * hardware rather than softfloat.
+ */
+static inline bool fx87_try_load32(CPUX86State *env, uint32_t v,
+                                   floatx80 *out)
+{
+    if (!fx87_enabled()) {
+        return false;
+    }
+    if (fx87_load_f32(v, out)) {
+        fx87_done(env, false);
+        fx87_count(FX87_S_LOAD, true);
+        return true;
+    }
+    fx87_count(FX87_S_LOAD, false);
+    return false;
+}
+
+static inline bool fx87_try_load64(CPUX86State *env, uint64_t v,
+                                   floatx80 *out)
+{
+    if (!fx87_enabled()) {
+        return false;
+    }
+    if (fx87_load_f64(v, out)) {
+        fx87_done(env, false);
+        fx87_count(FX87_S_LOAD, true);
+        return true;
+    }
+    fx87_count(FX87_S_LOAD, false);
+    return false;
+}
+
+static inline bool fx87_try_store32(CPUX86State *env, floatx80 a,
+                                    uint32_t *out)
+{
+    bool inexact;
+
+    if (!fx87_enabled()) {
+        return false;
+    }
+    if (fx87_store_f32(a, env->fpuc, out, &inexact)) {
+        fx87_done(env, inexact);
+        fx87_count(FX87_S_STORE, true);
+        return true;
+    }
+    fx87_count(FX87_S_STORE, false);
+    return false;
+}
+
+static inline bool fx87_try_store64(CPUX86State *env, floatx80 a,
+                                    uint64_t *out)
+{
+    if (!fx87_enabled()) {
+        return false;
+    }
+    if (fx87_store_f64(a, out)) {
+        fx87_done(env, false);
+        fx87_count(FX87_S_STORE, true);
+        return true;
+    }
+    fx87_count(FX87_S_STORE, false);
+    return false;
+}
+
+#define FX87_ARITH(op, a, b, dst) do {                         \
+        floatx80 fx87_r_;                                      \
+        if (fx87_try_arith(env, (op), (a), (b), &fx87_r_)) {   \
+            (dst) = fx87_r_;                                   \
+            return;                                            \
+        }                                                      \
+    } while (0)
+#else
+#define FX87_ARITH(op, a, b, dst) do { } while (0)
+#endif
+
 static inline floatx80 helper_fdiv(CPUX86State *env, floatx80 a, floatx80 b)
 {
-    int old_flags = save_exception_flags(env);
-    floatx80 ret = floatx80_div(a, b, &env->fp_status);
+    int old_flags;
+    floatx80 ret;
+
+#ifdef FX87_FAST
+    if (fx87_try_arith(env, FX87_DIV, a, b, &ret)) {
+        return ret;
+    }
+#endif
+    old_flags = save_exception_flags(env);
+    ret = floatx80_div(a, b, &env->fp_status);
     merge_exception_flags(env, old_flags);
     return ret;
 }
@@ -437,12 +647,18 @@ static void fpu_raise_exception(CPUX86State *env, uintptr_t retaddr)
 
 void helper_flds_FT0(CPUX86State *env, uint32_t val)
 {
-    int old_flags = save_exception_flags(env);
+    int old_flags;
     union {
         float32 f;
         uint32_t i;
     } u;
 
+#ifdef FX87_FAST
+    if (fx87_try_load32(env, val, &FT0)) {
+        return;
+    }
+#endif
+    old_flags = save_exception_flags(env);
     u.i = val;
     FT0 = float32_to_floatx80(u.f, &env->fp_status);
     merge_exception_flags(env, old_flags);
@@ -450,12 +666,18 @@ void helper_flds_FT0(CPUX86State *env, uint32_t val)
 
 void helper_fldl_FT0(CPUX86State *env, uint64_t val)
 {
-    int old_flags = save_exception_flags(env);
+    int old_flags;
     union {
         float64 f;
         uint64_t i;
     } u;
 
+#ifdef FX87_FAST
+    if (fx87_try_load64(env, val, &FT0)) {
+        return;
+    }
+#endif
+    old_flags = save_exception_flags(env);
     u.i = val;
     FT0 = float64_to_floatx80(u.f, &env->fp_status);
     merge_exception_flags(env, old_flags);
@@ -468,7 +690,7 @@ void helper_fildl_FT0(CPUX86State *env, int32_t val)
 
 void helper_flds_ST0(CPUX86State *env, uint32_t val)
 {
-    int old_flags = save_exception_flags(env);
+    int old_flags;
     int new_fpstt;
     union {
         float32 f;
@@ -476,6 +698,14 @@ void helper_flds_ST0(CPUX86State *env, uint32_t val)
     } u;
 
     new_fpstt = (env->fpstt - 1) & 7;
+#ifdef FX87_FAST
+    if (fx87_try_load32(env, val, &env->fpregs[new_fpstt].d)) {
+        env->fpstt = new_fpstt;
+        env->fptags[new_fpstt] = 0; /* validate stack entry */
+        return;
+    }
+#endif
+    old_flags = save_exception_flags(env);
     u.i = val;
     env->fpregs[new_fpstt].d = float32_to_floatx80(u.f, &env->fp_status);
     env->fpstt = new_fpstt;
@@ -485,7 +715,7 @@ void helper_flds_ST0(CPUX86State *env, uint32_t val)
 
 void helper_fldl_ST0(CPUX86State *env, uint64_t val)
 {
-    int old_flags = save_exception_flags(env);
+    int old_flags;
     int new_fpstt;
     union {
         float64 f;
@@ -493,6 +723,14 @@ void helper_fldl_ST0(CPUX86State *env, uint64_t val)
     } u;
 
     new_fpstt = (env->fpstt - 1) & 7;
+#ifdef FX87_FAST
+    if (fx87_try_load64(env, val, &env->fpregs[new_fpstt].d)) {
+        env->fpstt = new_fpstt;
+        env->fptags[new_fpstt] = 0; /* validate stack entry */
+        return;
+    }
+#endif
+    old_flags = save_exception_flags(env);
     u.i = val;
     env->fpregs[new_fpstt].d = float64_to_floatx80(u.f, &env->fp_status);
     env->fpstt = new_fpstt;
@@ -535,12 +773,18 @@ void helper_fildll_ST0(CPUX86State *env, int64_t val)
 
 uint32_t helper_fsts_ST0(CPUX86State *env)
 {
-    int old_flags = save_exception_flags(env);
+    int old_flags;
     union {
         float32 f;
         uint32_t i;
     } u;
 
+#ifdef FX87_FAST
+    if (fx87_try_store32(env, ST0, &u.i)) {
+        return u.i;
+    }
+#endif
+    old_flags = save_exception_flags(env);
     u.f = floatx80_to_float32(ST0, &env->fp_status);
     merge_exception_flags(env, old_flags);
     return u.i;
@@ -548,12 +792,18 @@ uint32_t helper_fsts_ST0(CPUX86State *env)
 
 uint64_t helper_fstl_ST0(CPUX86State *env)
 {
-    int old_flags = save_exception_flags(env);
+    int old_flags;
     union {
         float64 f;
         uint64_t i;
     } u;
 
+#ifdef FX87_FAST
+    if (fx87_try_store64(env, ST0, &u.i)) {
+        return u.i;
+    }
+#endif
+    old_flags = save_exception_flags(env);
     u.f = floatx80_to_float64(ST0, &env->fp_status);
     merge_exception_flags(env, old_flags);
     return u.i;
@@ -724,9 +974,18 @@ static const int fcom_ccval[4] = {0x0100, 0x4000, 0x0000, 0x4500};
 
 void helper_fcom_ST0_FT0(CPUX86State *env)
 {
-    int old_flags = save_exception_flags(env);
+    int old_flags;
     FloatRelation ret;
 
+#ifdef FX87_FAST
+    int rel;
+
+    if (fx87_try_compare(env, ST0, FT0, &rel)) {
+        env->fpus = (env->fpus & ~0x4500) | fcom_ccval[rel + 1];
+        return;
+    }
+#endif
+    old_flags = save_exception_flags(env);
     ret = floatx80_compare(ST0, FT0, &env->fp_status);
     env->fpus = (env->fpus & ~0x4500) | fcom_ccval[ret + 1];
     merge_exception_flags(env, old_flags);
@@ -734,9 +993,18 @@ void helper_fcom_ST0_FT0(CPUX86State *env)
 
 void helper_fucom_ST0_FT0(CPUX86State *env)
 {
-    int old_flags = save_exception_flags(env);
+    int old_flags;
     FloatRelation ret;
 
+#ifdef FX87_FAST
+    int rel;
+
+    if (fx87_try_compare(env, ST0, FT0, &rel)) {
+        env->fpus = (env->fpus & ~0x4500) | fcom_ccval[rel + 1];
+        return;
+    }
+#endif
+    old_flags = save_exception_flags(env);
     ret = floatx80_compare_quiet(ST0, FT0, &env->fp_status);
     env->fpus = (env->fpus & ~0x4500) | fcom_ccval[ret + 1];
     merge_exception_flags(env, old_flags);
@@ -746,10 +1014,21 @@ static const int fcomi_ccval[4] = {CC_C, CC_Z, 0, CC_Z | CC_P | CC_C};
 
 void helper_fcomi_ST0_FT0(CPUX86State *env)
 {
-    int old_flags = save_exception_flags(env);
+    int old_flags;
     int eflags;
     FloatRelation ret;
 
+#ifdef FX87_FAST
+    int rel;
+
+    if (fx87_try_compare(env, ST0, FT0, &rel)) {
+        eflags = cpu_cc_compute_all(env) & ~(CC_Z | CC_P | CC_C);
+        CC_SRC = eflags | fcomi_ccval[rel + 1];
+        CC_OP = CC_OP_EFLAGS;
+        return;
+    }
+#endif
+    old_flags = save_exception_flags(env);
     ret = floatx80_compare(ST0, FT0, &env->fp_status);
     eflags = cpu_cc_compute_all(env) & ~(CC_Z | CC_P | CC_C);
     CC_SRC = eflags | fcomi_ccval[ret + 1];
@@ -759,10 +1038,21 @@ void helper_fcomi_ST0_FT0(CPUX86State *env)
 
 void helper_fucomi_ST0_FT0(CPUX86State *env)
 {
-    int old_flags = save_exception_flags(env);
+    int old_flags;
     int eflags;
     FloatRelation ret;
 
+#ifdef FX87_FAST
+    int rel;
+
+    if (fx87_try_compare(env, ST0, FT0, &rel)) {
+        eflags = cpu_cc_compute_all(env) & ~(CC_Z | CC_P | CC_C);
+        CC_SRC = eflags | fcomi_ccval[rel + 1];
+        CC_OP = CC_OP_EFLAGS;
+        return;
+    }
+#endif
+    old_flags = save_exception_flags(env);
     ret = floatx80_compare_quiet(ST0, FT0, &env->fp_status);
     eflags = cpu_cc_compute_all(env) & ~(CC_Z | CC_P | CC_C);
     CC_SRC = eflags | fcomi_ccval[ret + 1];
@@ -772,28 +1062,40 @@ void helper_fucomi_ST0_FT0(CPUX86State *env)
 
 void helper_fadd_ST0_FT0(CPUX86State *env)
 {
-    int old_flags = save_exception_flags(env);
+    int old_flags;
+
+    FX87_ARITH(FX87_ADD, ST0, FT0, ST0);
+    old_flags = save_exception_flags(env);
     ST0 = floatx80_add(ST0, FT0, &env->fp_status);
     merge_exception_flags(env, old_flags);
 }
 
 void helper_fmul_ST0_FT0(CPUX86State *env)
 {
-    int old_flags = save_exception_flags(env);
+    int old_flags;
+
+    FX87_ARITH(FX87_MUL, ST0, FT0, ST0);
+    old_flags = save_exception_flags(env);
     ST0 = floatx80_mul(ST0, FT0, &env->fp_status);
     merge_exception_flags(env, old_flags);
 }
 
 void helper_fsub_ST0_FT0(CPUX86State *env)
 {
-    int old_flags = save_exception_flags(env);
+    int old_flags;
+
+    FX87_ARITH(FX87_SUB, ST0, FT0, ST0);
+    old_flags = save_exception_flags(env);
     ST0 = floatx80_sub(ST0, FT0, &env->fp_status);
     merge_exception_flags(env, old_flags);
 }
 
 void helper_fsubr_ST0_FT0(CPUX86State *env)
 {
-    int old_flags = save_exception_flags(env);
+    int old_flags;
+
+    FX87_ARITH(FX87_SUB, FT0, ST0, ST0);
+    old_flags = save_exception_flags(env);
     ST0 = floatx80_sub(FT0, ST0, &env->fp_status);
     merge_exception_flags(env, old_flags);
 }
@@ -812,28 +1114,40 @@ void helper_fdivr_ST0_FT0(CPUX86State *env)
 
 void helper_fadd_STN_ST0(CPUX86State *env, int st_index)
 {
-    int old_flags = save_exception_flags(env);
+    int old_flags;
+
+    FX87_ARITH(FX87_ADD, ST(st_index), ST0, ST(st_index));
+    old_flags = save_exception_flags(env);
     ST(st_index) = floatx80_add(ST(st_index), ST0, &env->fp_status);
     merge_exception_flags(env, old_flags);
 }
 
 void helper_fmul_STN_ST0(CPUX86State *env, int st_index)
 {
-    int old_flags = save_exception_flags(env);
+    int old_flags;
+
+    FX87_ARITH(FX87_MUL, ST(st_index), ST0, ST(st_index));
+    old_flags = save_exception_flags(env);
     ST(st_index) = floatx80_mul(ST(st_index), ST0, &env->fp_status);
     merge_exception_flags(env, old_flags);
 }
 
 void helper_fsub_STN_ST0(CPUX86State *env, int st_index)
 {
-    int old_flags = save_exception_flags(env);
+    int old_flags;
+
+    FX87_ARITH(FX87_SUB, ST(st_index), ST0, ST(st_index));
+    old_flags = save_exception_flags(env);
     ST(st_index) = floatx80_sub(ST(st_index), ST0, &env->fp_status);
     merge_exception_flags(env, old_flags);
 }
 
 void helper_fsubr_STN_ST0(CPUX86State *env, int st_index)
 {
-    int old_flags = save_exception_flags(env);
+    int old_flags;
+
+    FX87_ARITH(FX87_SUB, ST0, ST(st_index), ST(st_index));
+    old_flags = save_exception_flags(env);
     ST(st_index) = floatx80_sub(ST0, ST(st_index), &env->fp_status);
     merge_exception_flags(env, old_flags);
 }
