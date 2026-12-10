@@ -199,14 +199,19 @@ static bool ios_jit_try_direct_rx_copy(void *dst, const void *src, size_t size)
 {
     static bool checked;
     static bool enabled;
-    const char *env = getenv("XEMU_IOS_DIRECT_RWX_COPY");
+    static int env_on = -1;
     size_t page_size = getpagesize();
     uintptr_t start = (uintptr_t)dst & ~(uintptr_t)(page_size - 1);
     uintptr_t end = ROUND_UP((uintptr_t)dst + size, page_size);
     size_t len = end - start;
     int saved_errno;
 
-    if (env == NULL || g_ascii_strcasecmp(env, "1") != 0) {
+    if (env_on < 0) {
+        const char *env = getenv("XEMU_IOS_DIRECT_RWX_COPY");
+
+        env_on = env != NULL && g_ascii_strcasecmp(env, "1") == 0;
+    }
+    if (!env_on) {
         return false;
     }
 
@@ -277,12 +282,17 @@ void xemu_ios_universal_jit_set_alias_backed(bool enabled)
 
 bool xemu_ios_universal_jit_is_enabled(void)
 {
-    const char *env = getenv("XEMU_IOS_UNIVERSAL_JIT");
+    /* Called on hot paths: read the environment only once. */
+    static int env_enabled = -1;
 
-    return universal_jit_enabled ||
-           (env != NULL && g_ascii_strcasecmp(env, "0") != 0 &&
-            g_ascii_strcasecmp(env, "false") != 0 &&
-            g_ascii_strcasecmp(env, "no") != 0);
+    if (env_enabled < 0) {
+        const char *env = getenv("XEMU_IOS_UNIVERSAL_JIT");
+
+        env_enabled = env != NULL && g_ascii_strcasecmp(env, "0") != 0 &&
+                      g_ascii_strcasecmp(env, "false") != 0 &&
+                      g_ascii_strcasecmp(env, "no") != 0;
+    }
+    return universal_jit_enabled || env_enabled;
 }
 
 void *xemu_ios_universal_jit_prepare_region(void *addr, size_t size)

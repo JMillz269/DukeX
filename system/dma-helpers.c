@@ -120,9 +120,14 @@ static void ios_dma_blk_log(DMAAIOCB *dbs, const char *phase, int ret,
 
 static bool ios_dma_sync_enabled(void)
 {
-    const char *env = getenv("XEMU_IOS_SYNC_DMA");
+    static int cached = -1;
 
-    return !env || strcmp(env, "0") != 0;
+    if (cached < 0) {
+        const char *env = getenv("XEMU_IOS_SYNC_DMA");
+
+        cached = !env || strcmp(env, "0") != 0;
+    }
+    return cached;
 }
 
 static void ios_dma_sync_log(const char *phase, int ret, uint64_t offset,

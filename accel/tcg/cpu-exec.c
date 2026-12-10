@@ -146,10 +146,30 @@ static uint32_t ios_tcg_insn_limit(CPUState *cpu)
     return normal_limit;
 }
 
+/*
+ * These are checked for every block the CPU loop looks up, so read the
+ * environment once: getenv() scans the whole environment each call, which
+ * cost about 18% of the vCPU thread's time.
+ */
 static bool ios_tcg_limit_blocks_enabled(void)
 {
-    return ios_tcg_env_present("XEMU_IOS_TCG_MAX_INSNS") ||
-           ios_tcg_env_present("XEMU_IOS_TCG_IRQ_INSNS");
+    static int cached = -1;
+
+    if (cached < 0) {
+        cached = ios_tcg_env_present("XEMU_IOS_TCG_MAX_INSNS") ||
+                 ios_tcg_env_present("XEMU_IOS_TCG_IRQ_INSNS");
+    }
+    return cached;
+}
+
+static bool ios_tcg_nochain_enabled(void)
+{
+    static int cached = -1;
+
+    if (cached < 0) {
+        cached = ios_tcg_env_enabled("XEMU_IOS_TCG_NOCHAIN");
+    }
+    return cached;
 }
 
 static void ios_tcg_log_tb(CPUState *cpu, const TCGTBCPUState *s,
@@ -1174,7 +1194,7 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
             }
 
 #ifdef CONFIG_IOS
-            if (ios_tcg_env_enabled("XEMU_IOS_TCG_NOCHAIN")) {
+            if (ios_tcg_nochain_enabled()) {
                 s.cflags |= CF_NO_GOTO_TB | CF_NO_GOTO_PTR;
             }
             if (ios_tcg_limit_blocks_enabled() && !exact_cflags) {

@@ -24,9 +24,14 @@
 #ifdef CONFIG_IOS
 static bool ios_nv2a_write_trace_enabled(void)
 {
-    const char *trace = getenv("XEMU_IOS_NV2A_WRITE_TRACE");
+    static int cached = -1;
 
-    return trace && strcmp(trace, "0") != 0;
+    if (cached < 0) {
+        const char *trace = getenv("XEMU_IOS_NV2A_WRITE_TRACE");
+
+        cached = trace && strcmp(trace, "0") != 0;
+    }
+    return cached;
 }
 #endif
 
