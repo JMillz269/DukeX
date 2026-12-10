@@ -21,6 +21,8 @@ GTAGS
 *.depend_raw
 *.swp
 *.patch
+# vcpkg overlay port patches are part of the build
+!ios/ci/ports/**/*.patch
 *.gcov
 
 build.log
