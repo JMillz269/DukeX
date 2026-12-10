@@ -34,21 +34,18 @@ static struct {
 static uint64_t ios_hold_calls, ios_hold_ns, ios_hold_max_ns, ios_hold_over_1ms;
 static int64_t ios_lk_last_log_us;
 
+/* Which code holds pg->lock (no clock reads: this runs once per method). */
 static int ios_pg_owner_site;
-static int64_t ios_pg_owner_since_ns, ios_pg_last_release_ns;
 static unsigned ios_slow_logs;
 
 void ios_nv2a_pg_owner(int site)
 {
-    qatomic_set(&ios_pg_owner_since_ns, qemu_clock_get_ns(QEMU_CLOCK_REALTIME));
     qatomic_set(&ios_pg_owner_site, site);
 }
 
 void ios_nv2a_pg_release(void)
 {
     qatomic_set(&ios_pg_owner_site, 0);
-    qatomic_set(&ios_pg_last_release_ns,
-                qemu_clock_get_ns(QEMU_CLOCK_REALTIME));
 }
 
 static void ios_nv2a_lock_log(void)
@@ -93,7 +90,7 @@ static void ios_nv2a_lock_maybe_log(void)
     }
 }
 
-static bool ios_nv2a_lock_stats_enabled(void)
+bool ios_nv2a_lock_stats_enabled(void)
 {
     static int cached = -1;
 
@@ -114,7 +111,6 @@ void ios_nv2a_lock(QemuMutex *m, int site)
     if (qemu_mutex_trylock(m) != 0) {
         int64_t t0 = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
         int owner = qatomic_read(&ios_pg_owner_site);
-        int64_t owner_age = owner ? t0 - qatomic_read(&ios_pg_owner_since_ns) : 0;
         qemu_mutex_lock(m);
         int64_t t1 = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
         uint64_t w = t1 - t0;
@@ -123,10 +119,8 @@ void ios_nv2a_lock(QemuMutex *m, int site)
             ios_slow_logs++;
             fprintf(stderr,
                     "xemu_ios: nv2a-lock slow: site=%s wait=%.2fms"
-                    " owner_at_start=%d owner_age=%.2fms"
-                    " since_last_puller_release=%.2fms\n",
-                    ios_lk_names[site], w / 1e6, owner, owner_age / 1e6,
-                    (t1 - qatomic_read(&ios_pg_last_release_ns)) / 1e6);
+                    " owner_at_start=%d\n",
+                    ios_lk_names[site], w / 1e6, owner);
         }
         qatomic_inc(&ios_lk[site].contended);
         qatomic_add(&ios_lk[site].wait_ns, w);

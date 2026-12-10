@@ -252,7 +252,9 @@ static ssize_t pfifo_run_puller(NV2AState *d, uint32_t method_entry,
         qemu_mutex_lock(&d->pgraph.lock);
         NV2A_PG_OWNER(2);
 #ifdef CONFIG_IOS
-        int64_t ios_hold_t0 = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+        /* Two clock reads per method: only while profiling. */
+        int64_t ios_hold_t0 = ios_nv2a_lock_stats_enabled() ?
+                              qemu_clock_get_ns(QEMU_CLOCK_REALTIME) : 0;
 #endif
 
         if (can_fifo_access(d)) {
@@ -262,7 +264,10 @@ static ssize_t pfifo_run_puller(NV2AState *d, uint32_t method_entry,
         }
 
 #ifdef CONFIG_IOS
-        ios_nv2a_hold_stat(qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - ios_hold_t0);
+        if (ios_hold_t0) {
+            ios_nv2a_hold_stat(qemu_clock_get_ns(QEMU_CLOCK_REALTIME) -
+                               ios_hold_t0);
+        }
 #endif
         NV2A_PG_RELEASE();
         qemu_mutex_unlock(&d->pgraph.lock);

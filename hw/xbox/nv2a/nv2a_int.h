@@ -170,13 +170,24 @@ enum {
     IOS_LK_COUNT
 };
 void ios_nv2a_lock(QemuMutex *m, int site);
+bool ios_nv2a_lock_stats_enabled(void);
 void ios_nv2a_pg_owner(int site);
 void ios_nv2a_pg_release(void);
 void ios_nv2a_hold_stat(int64_t held_ns);
 #define NV2A_MMIO_LOCK(m, site) ios_nv2a_lock((m), (site))
 #define NV2A_PG_MMIO_LOCK(pg, site) ios_nv2a_lock(&(pg)->lock, (site))
-#define NV2A_PG_OWNER(site) ios_nv2a_pg_owner(site)
-#define NV2A_PG_RELEASE() ios_nv2a_pg_release()
+#define NV2A_PG_OWNER(site)                    \
+    do {                                       \
+        if (ios_nv2a_lock_stats_enabled()) {   \
+            ios_nv2a_pg_owner(site);           \
+        }                                      \
+    } while (0)
+#define NV2A_PG_RELEASE()                      \
+    do {                                       \
+        if (ios_nv2a_lock_stats_enabled()) {   \
+            ios_nv2a_pg_release();             \
+        }                                      \
+    } while (0)
 #else
 #define NV2A_MMIO_LOCK(m, site) qemu_mutex_lock(m)
 #define NV2A_PG_MMIO_LOCK(pg, site) qemu_mutex_lock(&(pg)->lock)
