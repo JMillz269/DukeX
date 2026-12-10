@@ -61,6 +61,10 @@ print_vcpkg_failure() {
   done
 }
 
+# Overlay ports (ios/ci/ports): libepoxy without GL backends, libsamplerate
+# with the unity-rate coefficient cache (port-version 2). The CI cache key
+# hashes this file, so edit this comment when an overlay port changes to
+# make vcpkg rebuild it instead of keeping the installed copy.
 if ! "${DEPS_DIR}/vcpkg/vcpkg" install \
     --triplet arm64-ios \
     --overlay-triplets="${SOURCE_DIR}/ios/ci/triplets" \
