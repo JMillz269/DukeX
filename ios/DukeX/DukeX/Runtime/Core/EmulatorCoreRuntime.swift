@@ -1053,10 +1053,13 @@ extension EmulatorCoreRuntime {
 
     // MARK: What the core was started with
 
-    /// Variables that change with every launch and are not settings.
+    /// Variables that change with every launch or game and are not settings.
+    /// The pipeline cache path is per game but only used by the Vulkan
+    /// renderer, which cannot switch games anyway.
     private static let volatileEnvironmentKeys: Set<String> = [
         "XEMU_IOS_CAMERA_LOG_PATH",
-        "XEMU_IOS_PVIDEO_DUMP_PATH"
+        "XEMU_IOS_PVIDEO_DUMP_PATH",
+        "XEMU_IOS_VK_PIPELINE_CACHE_PATH"
     ]
 
     fileprivate static func coreEnvironmentSnapshot() -> [String: String] {
