@@ -136,10 +136,13 @@ typedef struct VpStat {
 
 static VpStat vp_stat[MAX_VOICE_WORKERS];
 static __thread VpStat *vp_stat_cur;
+/* Timing reads the clock several times per voice: only while profiling. */
+static bool vp_timing;
 
 static inline int64_t vp_stat_now(void)
 {
-    return vp_stat_cur ? qemu_clock_get_ns(QEMU_CLOCK_REALTIME) : 0;
+    return vp_stat_cur && vp_timing ? qemu_clock_get_ns(QEMU_CLOCK_REALTIME)
+                                    : 0;
 }
 #else
 static inline int64_t vp_stat_now(void) { return 0; }
@@ -1883,6 +1886,8 @@ static void voice_work_init(MCPXAPUState *d)
     {
         const char *fast_ram = getenv("XEMU_IOS_AUDIO_FAST_RAM");
         vp_fast_ram = !(fast_ram && strcmp(fast_ram, "0") == 0);
+        const char *prof = getenv("XEMU_IOS_TCG_PROFILE");
+        vp_timing = prof && prof[0] == '1';
     }
     fprintf(stderr, "xemu_ios: audio: voice_workers=%d\n", vwd->num_workers);
 #endif
