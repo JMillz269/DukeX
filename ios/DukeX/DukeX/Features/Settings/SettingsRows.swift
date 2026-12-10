@@ -98,6 +98,8 @@ struct CoreStatusRow: View {
             return "Core Ready"
         case .running:
             return "Core Running"
+        case .parked:
+            return "Core Paused"
         case .exited:
             return "Core Exited"
         case .failed:
@@ -113,6 +115,8 @@ struct CoreStatusRow: View {
             return url.lastPathComponent
         case .running(let game):
             return game
+        case .parked(let game):
+            return game.isEmpty ? "Ready for the next game" : "Left \(game); ready for the next game"
         case .exited(let status):
             return "Exit status \(status)"
         case .failed(let message), .unavailable(let message):
@@ -126,6 +130,8 @@ struct CoreStatusRow: View {
             return "checkmark.circle.fill"
         case .running:
             return "play.circle.fill"
+        case .parked:
+            return "pause.circle"
         case .exited:
             return "stop.circle"
         case .failed:
@@ -141,6 +147,8 @@ struct CoreStatusRow: View {
             return .green
         case .running:
             return .accentColor
+        case .parked:
+            return .secondary
         case .exited:
             return .secondary
         case .failed:

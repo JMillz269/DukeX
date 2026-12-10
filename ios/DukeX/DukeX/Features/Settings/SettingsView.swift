@@ -428,10 +428,7 @@ struct SettingsView: View {
     }
 
     private var isRuntimeUsingHDD: Bool {
-        if case .running = runtimeState {
-            return true
-        }
-        return false
+        runtimeState.usesCoreFiles
     }
 
     private func pushSavesToCloud() {

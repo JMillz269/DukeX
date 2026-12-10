@@ -55,12 +55,15 @@ final class EmulatorCoreRuntime: ObservableObject {
         case unavailable(String)
         case ready(URL)
         case running(String)
+        /// The core is still loaded but paused with no game on screen; the
+        /// next launch switches discs instead of starting a new core.
+        case parked(String)
         case exited(Int32)
         case failed(String)
 
         var canLaunch: Bool {
             switch self {
-            case .ready, .exited:
+            case .ready, .exited, .parked:
                 return true
             default:
                 return false
@@ -73,6 +76,19 @@ final class EmulatorCoreRuntime: ObservableObject {
             }
             return false
         }
+
+        var isParked: Bool {
+            if case .parked = self {
+                return true
+            }
+            return false
+        }
+
+        /// The core has the HDD, EEPROM and BIOS files open (running or
+        /// parked), so nothing else may write to them.
+        var usesCoreFiles: Bool {
+            isRunning || isParked
+        }
     }
 
     private typealias XemuMain = @convention(c) (
@@ -80,11 +96,15 @@ final class EmulatorCoreRuntime: ObservableObject {
         UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
     ) -> Int32
     private typealias XemuPrimeCoroutines = @convention(c) (CUnsignedInt) -> Void
-    private typealias XemuSetExternalMetalLayer = @convention(c) (UnsafeMutableRawPointer?) -> Void
+    fileprivate typealias XemuSetExternalMetalLayer = @convention(c) (UnsafeMutableRawPointer?) -> Void
     private typealias XemuRequestShutdown = @convention(c) () -> Void
-    private typealias QemuSystemResetRequest = @convention(c) (Int32) -> Void
+    fileprivate typealias QemuSystemResetRequest = @convention(c) (Int32) -> Void
+    private typealias XemuPark = @convention(c) () -> Void
+    private typealias XemuParkComplete = @convention(c) () -> Bool
+    private typealias XemuCanSwitchDisc = @convention(c) () -> Bool
+    private typealias XemuSwitchDisc = @convention(c) (UnsafePointer<CChar>?) -> Void
 
-    private static let qemuShutdownCauseGuestReset: Int32 = 7
+    fileprivate static let qemuShutdownCauseGuestReset: Int32 = 7
 
     @Published private(set) var state: RunState
 
@@ -93,7 +113,7 @@ final class EmulatorCoreRuntime: ObservableObject {
     private static var hasStartedCore = false
 
     var needsAppRestart: Bool {
-        Self.hasStartedCore && !state.isRunning
+        Self.hasStartedCore && !state.isRunning && !state.isParked
     }
 
     static let restartMessage = UserMessage(
@@ -101,12 +121,27 @@ final class EmulatorCoreRuntime: ObservableObject {
         detail: "DukeX can start one session each time it is opened. Close the app completely, open it again, then start your game."
     )
 
+    static let settingsChangedRestartMessage = UserMessage(
+        title: "Restart DukeX",
+        detail: "Some settings changed since the last game started, and they only apply when DukeX opens. Close the app completely, open it again, then start your game."
+    )
+
+    // Game switching: the presenter of the running session, and what the core
+    // was started with (startup-only settings must match to switch in place).
+    private static var sessionController: CoreSessionController?
+    private static var runningSignature: [String]?
+    private static var runningCameraLogURL: URL?
+
     private var handle: UnsafeMutableRawPointer?
     private var entryPoint: XemuMain?
     private var primeCoroutines: XemuPrimeCoroutines?
     private var setExternalMetalLayer: XemuSetExternalMetalLayer?
     private var requestShutdown: XemuRequestShutdown?
     private var requestSystemReset: QemuSystemResetRequest?
+    private var park: XemuPark?
+    private var parkComplete: XemuParkComplete?
+    private var canSwitchDisc: XemuCanSwitchDisc?
+    private var switchDisc: XemuSwitchDisc?
     private var setXboxCameraFrameProvider: XemuSetXboxCameraFrameProvider?
     private var setGameplayTouchCallback: XemuSetGameplayTouchCallback?
     private var setInputDiagnosticCallback: XemuSetInputDiagnosticCallback?
@@ -118,7 +153,8 @@ final class EmulatorCoreRuntime: ObservableObject {
     }
 
     func refresh(bundle: Bundle = .main) {
-        guard !state.isRunning else {
+        // A started core (running, parked or ended) keeps its state.
+        guard !state.isRunning, !Self.hasStartedCore else {
             return
         }
         state = Self.resolveCoreURL(in: bundle).map(RunState.ready) ??
@@ -141,6 +177,12 @@ final class EmulatorCoreRuntime: ObservableObject {
             let setExternalMetalLayer = loadSetExternalMetalLayer()
             let requestShutdown = loadRequestShutdown()
             let requestSystemReset = loadRequestSystemReset()
+            let parkCore = loadSwitchingSymbols()
+            let parkHandler: (() -> Void)? = parkCore.map { park in
+                return { [weak self] () -> Void in
+                    self?.parkAfterExit(park)
+                }
+            }
             let setXboxCameraFrameProvider = loadSetXboxCameraFrameProvider()
             let setGameplayTouchCallback = loadSetGameplayTouchCallback()
             let setInputDiagnosticCallback: XemuSetInputDiagnosticCallback? = nil
@@ -152,6 +194,7 @@ final class EmulatorCoreRuntime: ObservableObject {
                 runLogURL: logURL
             )
             XboxCameraDiagnosticLog.configure(cameraLogURL)
+            Self.runningCameraLogURL = cameraLogURL
             Self.configureCameraDiagnosticEnvironment(
                 cameraEnabled: xboxCameraEnabled,
                 cameraLogURL: cameraLogURL
@@ -215,6 +258,7 @@ final class EmulatorCoreRuntime: ObservableObject {
                             setInputDiagnosticCallback: setInputDiagnosticCallback,
                             requestShutdown: requestShutdown,
                             requestSystemReset: requestSystemReset,
+                            parkCore: parkHandler,
                             session: NativeMetalPresenterSession(
                                 title: plan.gameName,
                                 isDashboard: plan.isDashboard,
@@ -235,6 +279,114 @@ final class EmulatorCoreRuntime: ObservableObject {
             NSLog("Xemu core launch failed: %@", error.localizedDescription)
             state = .failed(error.localizedDescription)
         }
+    }
+
+    // MARK: Switching games without restarting
+
+    /// Resolves the core's park and disc-switch entry points. Returns the park
+    /// function only if all of them exist (an older core shuts down instead).
+    private func loadSwitchingSymbols() -> XemuPark? {
+        guard let handle else {
+            return nil
+        }
+        guard let parkSymbol = dlsym(handle, "xemu_ios_park"),
+              let completeSymbol = dlsym(handle, "xemu_ios_park_complete"),
+              let canSwitchSymbol = dlsym(handle, "xemu_ios_can_switch_disc"),
+              let switchSymbol = dlsym(handle, "xemu_ios_switch_disc") else {
+            NSLog("Core has no game switching entry points; exiting a game ends the session")
+            return nil
+        }
+        let park = unsafeBitCast(parkSymbol, to: XemuPark.self)
+        self.park = park
+        parkComplete = unsafeBitCast(completeSymbol, to: XemuParkComplete.self)
+        canSwitchDisc = unsafeBitCast(canSwitchSymbol, to: XemuCanSwitchDisc.self)
+        switchDisc = unsafeBitCast(switchSymbol, to: XemuSwitchDisc.self)
+        return park
+    }
+
+    /// Called when the player leaves a game. Only the Metal renderer can move to
+    /// a new display layer, so with Vulkan the session ends as before.
+    private func parkAfterExit(_ park: XemuPark) {
+        guard canSwitchDisc?() == true else {
+            NSLog("Game switching needs the Metal renderer; ending the session")
+            requestShutdown?()
+            return
+        }
+
+        let gameName: String
+        if case .running(let name) = state {
+            gameName = name
+        } else {
+            gameName = ""
+        }
+        NSLog("Parking core after leaving %@", gameName)
+        park()
+        Task { @MainActor [weak self] in
+            // Wait (bounded) until the machine is paused and its disks are
+            // flushed, so the HDD image is consistent for cloud save upload.
+            for _ in 0..<300 {
+                if self?.parkComplete?() == true {
+                    break
+                }
+                try? await Task.sleep(nanoseconds: 10_000_000)
+            }
+            Self.sessionController?.hide()
+            self?.state = .parked(gameName)
+            NSLog("Core parked")
+        }
+    }
+
+    /// Starts a new game in the parked core: same core, new disc, machine reset.
+    /// Returns false if that is not possible, for example because settings that
+    /// only apply at startup changed; the caller then asks for an app restart.
+    func switchGame(to plan: XemuLaunchPlan) -> Bool {
+        guard state.isParked,
+              let controller = Self.sessionController,
+              let runningSignature = Self.runningSignature,
+              let switchDisc,
+              canSwitchDisc?() == true else {
+            return false
+        }
+
+        // Apply this launch's environment the way a fresh start would, and
+        // compare: a difference means a setting the core read at startup.
+        let previousEnvironment = Self.coreEnvironmentSnapshot()
+        Self.applyCoreEnvironment(
+            arguments: plan.arguments,
+            jitMode: plan.jitMode,
+            universalJITEnabled: plan.universalJITEnabled,
+            xboxCameraEnabled: plan.xboxCameraEnabled,
+            xboxHeadsetMicEnabled: plan.xboxHeadsetMicEnabled,
+            cameraLogURL: Self.runningCameraLogURL
+        )
+        let signature = Self.sessionSignature(arguments: plan.arguments)
+        guard signature == runningSignature else {
+            let changed = Set(signature).symmetricDifference(Set(runningSignature))
+            NSLog("Game switch needs a restart; changed: %@", changed.sorted().joined(separator: ", "))
+            Self.restoreCoreEnvironment(previousEnvironment)
+            return false
+        }
+
+        let session = NativeMetalPresenterSession(
+            title: plan.gameName,
+            isDashboard: plan.isDashboard,
+            manicSkinPortraitURL: plan.manicSkinPortraitURL,
+            manicSkinLandscapeURL: plan.manicSkinLandscapeURL
+        )
+        guard controller.show(session) else {
+            NSLog("Game switch failed: presenter did not start")
+            return false
+        }
+
+        fputs("\n=== DukeX Game Switch ===\nDate: \(ISO8601DateFormatter().string(from: Date()))\nTarget: \(plan.gameName)\nDisc: \(plan.dvdPath.isEmpty ? "none" : plan.dvdPath)\n\n", stderr)
+        if plan.xboxCameraEnabled {
+            XboxCameraFrameSource.shared.start()
+            loadSetXboxCameraFrameProvider()?(dukexXboxCameraFrameProvider)
+        }
+        plan.dvdPath.withCString { switchDisc($0) }
+        state = .running(plan.gameName)
+        NSLog("Switched game to %@", plan.gameName)
+        return true
     }
 
     func prepareBeforeAutoJIT(coroutineReserve: CUnsignedInt = 640) throws {
@@ -566,22 +718,15 @@ final class EmulatorCoreRuntime: ObservableObject {
         }
     }
 
-    private static func invoke(
-        _ entryPoint: XemuMain,
+    /// Sets the environment the core reads (most of it once, at startup).
+    private static func applyCoreEnvironment(
         arguments: [String],
         jitMode: RuntimeJITMode,
         universalJITEnabled: Bool,
         xboxCameraEnabled: Bool,
         xboxHeadsetMicEnabled: Bool,
-        cameraLogURL: URL?,
-        setExternalMetalLayer: XemuSetExternalMetalLayer?,
-        setXboxCameraFrameProvider: XemuSetXboxCameraFrameProvider?,
-        setGameplayTouchCallback: XemuSetGameplayTouchCallback?,
-        setInputDiagnosticCallback: XemuSetInputDiagnosticCallback?,
-        requestShutdown: XemuRequestShutdown?,
-        requestSystemReset: QemuSystemResetRequest?,
-        session: NativeMetalPresenterSession
-    ) -> Int32 {
+        cameraLogURL: URL?
+    ) {
         MetalDiagnostics.configurePerformanceHUD()
         // Always use the native CAMetalLayer presenter: this build has no working
         // OpenGL path on iOS. Don't decide by bundle ID, which changes when the
@@ -719,62 +864,64 @@ final class EmulatorCoreRuntime: ObservableObject {
         )
         NSLog("XEMU_IOS_DEPTH_CLAMP=%@", depthClampEnabled ? "1" : "0")
         NSLog("Xemu core argv: %@", arguments.joined(separator: " "))
+    }
 
-        let presenterHost = useVulkanSwapchain ? NativeMetalPresenterHost() : nil
-        var gameplayTouchCallbackRegistered = false
-        var inputDiagnosticCallbackRegistered = false
-            if let presenterHost {
-                if let layerPointer = presenterHost.start(
-                    session: session,
-                onExitRequested: {
-                    XboxCameraDiagnosticLog.write("exit requested from native presenter")
-                    setXboxCameraFrameProvider?(nil)
-                    if xboxCameraEnabled {
-                        XboxCameraFrameSource.shared.stop()
-                    }
-                    NotificationCenter.default.post(name: .dukeXReturnToGamesRequested, object: nil)
+    private static func invoke(
+        _ entryPoint: XemuMain,
+        arguments: [String],
+        jitMode: RuntimeJITMode,
+        universalJITEnabled: Bool,
+        xboxCameraEnabled: Bool,
+        xboxHeadsetMicEnabled: Bool,
+        cameraLogURL: URL?,
+        setExternalMetalLayer: XemuSetExternalMetalLayer?,
+        setXboxCameraFrameProvider: XemuSetXboxCameraFrameProvider?,
+        setGameplayTouchCallback: XemuSetGameplayTouchCallback?,
+        setInputDiagnosticCallback: XemuSetInputDiagnosticCallback?,
+        requestShutdown: XemuRequestShutdown?,
+        requestSystemReset: QemuSystemResetRequest?,
+        parkCore: (() -> Void)?,
+        session: NativeMetalPresenterSession
+    ) -> Int32 {
+        let useVulkanSwapchain = true
+        applyCoreEnvironment(
+            arguments: arguments,
+            jitMode: jitMode,
+            universalJITEnabled: universalJITEnabled,
+            xboxCameraEnabled: xboxCameraEnabled,
+            xboxHeadsetMicEnabled: xboxHeadsetMicEnabled,
+            cameraLogURL: cameraLogURL
+        )
+
+        let controller = CoreSessionController(
+            setExternalMetalLayer: setExternalMetalLayer,
+            setGameplayTouchCallback: setGameplayTouchCallback,
+            setInputDiagnosticCallback: setInputDiagnosticCallback,
+            requestSystemReset: requestSystemReset,
+            onExitRequested: {
+                XboxCameraDiagnosticLog.write("exit requested from native presenter")
+                setXboxCameraFrameProvider?(nil)
+                if xboxCameraEnabled {
+                    XboxCameraFrameSource.shared.stop()
+                }
+                NotificationCenter.default.post(name: .dukeXReturnToGamesRequested, object: nil)
+                if let parkCore {
+                    // Keep the core for the next game: pause it, hide the game.
+                    parkCore()
+                } else {
                     requestShutdown?()
-                },
-                onRestartRequested: {
-                    guard let requestSystemReset else {
-                        NSLog("qemu_system_reset_request unavailable; in-place restart request ignored")
-                        return false
-                    }
-
-                    NSLog("Requesting in-place Xemu system reset for %@", session.displayTitle)
-                    requestSystemReset(Self.qemuShutdownCauseGuestReset)
-                    return true
                 }
-                ) {
-                    setExternalMetalLayer?(layerPointer)
-                    setInputDiagnosticCallback?(dukexInputDiagnosticCallback)
-                    inputDiagnosticCallbackRegistered = setInputDiagnosticCallback != nil
-                    setGameplayTouchCallback?(dukexGameplayTouchCallback)
-                    gameplayTouchCallbackRegistered = setGameplayTouchCallback != nil
-                    NativeMetalDiagnostics.log(
-                        "CORE_BRIDGE",
-                        "externalLayer=\(String(format: "0x%llx", UInt64(UInt(bitPattern: layerPointer)))) gameplayCallbackRegistered=\(gameplayTouchCallbackRegistered ? 1 : 0) inputDiagnosticsRegistered=\(inputDiagnosticCallbackRegistered ? 1 : 0) setExternalAvailable=\(setExternalMetalLayer == nil ? 0 : 1)"
-                    )
-                    NSLog(
-                        "Native CAMetalLayer presenter active: 0x%llx",
-                        UInt64(UInt(bitPattern: layerPointer))
-                )
-            } else {
-                setExternalMetalLayer?(nil)
-                NSLog("Native CAMetalLayer presenter unavailable; falling back to SDL Metal layer")
             }
+        )
+        if useVulkanSwapchain {
+            controller.show(session)
         }
+        Self.sessionController = controller
+        Self.runningSignature = Self.sessionSignature(arguments: arguments)
         defer {
-            if useVulkanSwapchain {
-                if gameplayTouchCallbackRegistered {
-                    setGameplayTouchCallback?(nil)
-                }
-                if inputDiagnosticCallbackRegistered {
-                    setInputDiagnosticCallback?(nil)
-                }
-                setExternalMetalLayer?(nil)
-                presenterHost?.stop()
-            }
+            Self.sessionController = nil
+            Self.runningSignature = nil
+            controller.hide()
         }
 
         let argv = arguments.map { strdup($0) } + [nil]
@@ -810,6 +957,190 @@ final class EmulatorCoreRuntime: ObservableObject {
             return "Unknown dynamic loader error."
         }
         return String(cString: error)
+    }
+}
+
+extension EmulatorCoreRuntime {
+    /// Owns the on-screen game presenter of the running core. A parked core has
+    /// none; switching games shows a new one, and the core moves to its layer.
+    @MainActor
+    fileprivate final class CoreSessionController {
+        private let setExternalMetalLayer: XemuSetExternalMetalLayer?
+        private let setGameplayTouchCallback: XemuSetGameplayTouchCallback?
+        private let setInputDiagnosticCallback: XemuSetInputDiagnosticCallback?
+        private let requestSystemReset: QemuSystemResetRequest?
+        private let onExitRequested: () -> Void
+        private var presenterHost: NativeMetalPresenterHost?
+        private var gameplayTouchCallbackRegistered = false
+        private var inputDiagnosticCallbackRegistered = false
+
+        init(
+            setExternalMetalLayer: XemuSetExternalMetalLayer?,
+            setGameplayTouchCallback: XemuSetGameplayTouchCallback?,
+            setInputDiagnosticCallback: XemuSetInputDiagnosticCallback?,
+            requestSystemReset: QemuSystemResetRequest?,
+            onExitRequested: @escaping () -> Void
+        ) {
+            self.setExternalMetalLayer = setExternalMetalLayer
+            self.setGameplayTouchCallback = setGameplayTouchCallback
+            self.setInputDiagnosticCallback = setInputDiagnosticCallback
+            self.requestSystemReset = requestSystemReset
+            self.onExitRequested = onExitRequested
+        }
+
+        @discardableResult
+        func show(_ session: NativeMetalPresenterSession) -> Bool {
+            hide()
+
+            let presenterHost = NativeMetalPresenterHost()
+            let requestSystemReset = self.requestSystemReset
+            guard let layerPointer = presenterHost.start(
+                session: session,
+                onExitRequested: { [weak self] in
+                    self?.onExitRequested()
+                },
+                onRestartRequested: {
+                    guard let requestSystemReset else {
+                        NSLog("qemu_system_reset_request unavailable; in-place restart request ignored")
+                        return false
+                    }
+
+                    NSLog("Requesting in-place Xemu system reset for %@", session.displayTitle)
+                    requestSystemReset(EmulatorCoreRuntime.qemuShutdownCauseGuestReset)
+                    return true
+                }
+            ) else {
+                setExternalMetalLayer?(nil)
+                NSLog("Native CAMetalLayer presenter unavailable; falling back to SDL Metal layer")
+                return false
+            }
+
+            self.presenterHost = presenterHost
+            setExternalMetalLayer?(layerPointer)
+            setInputDiagnosticCallback?(dukexInputDiagnosticCallback)
+            inputDiagnosticCallbackRegistered = setInputDiagnosticCallback != nil
+            setGameplayTouchCallback?(dukexGameplayTouchCallback)
+            gameplayTouchCallbackRegistered = setGameplayTouchCallback != nil
+            NativeMetalDiagnostics.log(
+                "CORE_BRIDGE",
+                "externalLayer=\(String(format: "0x%llx", UInt64(UInt(bitPattern: layerPointer)))) gameplayCallbackRegistered=\(gameplayTouchCallbackRegistered ? 1 : 0) inputDiagnosticsRegistered=\(inputDiagnosticCallbackRegistered ? 1 : 0) setExternalAvailable=\(setExternalMetalLayer == nil ? 0 : 1)"
+            )
+            NSLog(
+                "Native CAMetalLayer presenter active: 0x%llx",
+                UInt64(UInt(bitPattern: layerPointer))
+            )
+            return true
+        }
+
+        func hide() {
+            if gameplayTouchCallbackRegistered {
+                setGameplayTouchCallback?(nil)
+                gameplayTouchCallbackRegistered = false
+            }
+            if inputDiagnosticCallbackRegistered {
+                setInputDiagnosticCallback?(nil)
+                inputDiagnosticCallbackRegistered = false
+            }
+            guard let presenterHost else {
+                return
+            }
+            // The core keeps its own reference to the layer until it gets a new one.
+            setExternalMetalLayer?(nil)
+            presenterHost.stop()
+            self.presenterHost = nil
+        }
+    }
+
+    // MARK: What the core was started with
+
+    /// Variables that change with every launch and are not settings.
+    private static let volatileEnvironmentKeys: Set<String> = [
+        "XEMU_IOS_CAMERA_LOG_PATH",
+        "XEMU_IOS_PVIDEO_DUMP_PATH"
+    ]
+
+    fileprivate static func coreEnvironmentSnapshot() -> [String: String] {
+        var result: [String: String] = [:]
+        guard var pointer = environ else {
+            return result
+        }
+        while let entry = pointer.pointee {
+            let item = String(cString: entry)
+            if let equals = item.firstIndex(of: "=") {
+                let key = String(item[..<equals])
+                if key.hasPrefix("XEMU_") || key.hasPrefix("MVK_") {
+                    result[key] = String(item[item.index(after: equals)...])
+                }
+            }
+            pointer += 1
+        }
+        return result
+    }
+
+    fileprivate static func restoreCoreEnvironment(_ previous: [String: String]) {
+        for key in coreEnvironmentSnapshot().keys where previous[key] == nil {
+            unsetenv(key)
+        }
+        for (key, value) in previous {
+            setenv(key, value, 1)
+        }
+    }
+
+    /// Everything a running core cannot change: arguments, config file (except
+    /// the disc), the identity of the system files, and the environment.
+    fileprivate static func sessionSignature(arguments: [String]) -> [String] {
+        var lines = ["argv=" + arguments.joined(separator: " ")]
+
+        if let index = arguments.firstIndex(of: "-config_path"),
+           index + 1 < arguments.count {
+            let configPath = arguments[index + 1]
+            if let contents = try? String(contentsOfFile: configPath, encoding: .utf8) {
+                for rawLine in contents.split(separator: "\n") {
+                    let line = rawLine.trimmingCharacters(in: .whitespaces)
+                    if line.isEmpty || line.hasPrefix("dvd_path") || line.hasPrefix("games_dir") {
+                        continue
+                    }
+                    lines.append("config:" + line)
+                    if let path = systemFilePath(inConfigLine: line) {
+                        lines.append("file:\(path)=\(fileIdentity(path))")
+                    }
+                }
+            } else {
+                lines.append("config:unreadable")
+            }
+        }
+
+        for (key, value) in coreEnvironmentSnapshot() where !volatileEnvironmentKeys.contains(key) {
+            lines.append("env:\(key)=\(value)")
+        }
+        return lines.sorted()
+    }
+
+    /// The path in a 'bootrom_path = "..."' style line (BIOS, MCPX, HDD, EEPROM).
+    private static func systemFilePath(inConfigLine line: String) -> String? {
+        let keys = ["bootrom_path", "flashrom_path", "hdd_path", "eeprom_path"]
+        guard keys.contains(where: { line.hasPrefix($0) }),
+              let equals = line.firstIndex(of: "=") else {
+            return nil
+        }
+        var value = line[line.index(after: equals)...].trimmingCharacters(in: .whitespaces)
+        guard value.count >= 2, value.hasPrefix("\""), value.hasSuffix("\"") else {
+            return nil
+        }
+        value = String(value.dropFirst().dropLast())
+        return value
+            .replacingOccurrences(of: "\\\"", with: "\"")
+            .replacingOccurrences(of: "\\\\", with: "\\")
+    }
+
+    /// Replacing a file (for example importing a new HDD image) gives it a new
+    /// file number; the core keeps the old file open, so that needs a restart.
+    private static func fileIdentity(_ path: String) -> String {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: path),
+              let number = attributes[.systemFileNumber] as? NSNumber else {
+            return "missing"
+        }
+        return number.stringValue
     }
 }
 

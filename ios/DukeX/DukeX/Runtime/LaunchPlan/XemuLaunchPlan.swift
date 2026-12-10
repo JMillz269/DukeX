@@ -9,6 +9,8 @@ struct XemuLaunchPlan: Identifiable {
     let requiresJITHandoff: Bool
     let universalJITEnabled: Bool
     let gameName: String
+    /// Disc image path, or empty for the dashboard.
+    let dvdPath: String
     let titleID: String?
     let isDashboard: Bool
     let xboxCameraEnabled: Bool
@@ -131,6 +133,7 @@ struct XemuLaunchPlan: Identifiable {
             requiresJITHandoff: requiresJITHandoff,
             universalJITEnabled: effectiveUniversalJITEnabled,
             gameName: launchName,
+            dvdPath: dvdPath,
             titleID: titleID,
             isDashboard: game == nil,
             xboxCameraEnabled: xboxCameraEnabled,

@@ -98,6 +98,12 @@ static SDL_Window *m_window;
 bool xemu_ios_vulkan_presenter_enabled(void);
 void *xemu_ios_get_metal_layer(void);
 void xemu_ios_set_external_metal_layer(void *metal_layer);
+void *xemu_ios_copy_external_metal_layer(void);
+void xemu_ios_release_metal_layer(void *layer);
+void xemu_ios_park(void);
+bool xemu_ios_park_complete(void);
+bool xemu_ios_can_switch_disc(void);
+void xemu_ios_switch_disc(const char *path);
 void xemu_ios_request_shutdown(void);
 void xemu_ios_destroy_metal_view(void);
 typedef void (*XemuIOSGameplayTouchCallback)(void);
@@ -119,6 +125,10 @@ bool xemu_ios_vulkan_presenter_enabled(void)
 
 static SDL_MetalView ios_metal_view;
 static void *ios_external_metal_layer;
+/* Set while no game is shown: the emulated machine is paused and nothing is
+ * presented; the render loop only keeps the app's run loop going. */
+static bool ios_parked;
+static bool ios_park_done; /* machine paused and block devices flushed */
 static XemuIOSGameplayTouchCallback ios_gameplay_touch_callback;
 static XemuIOSGameplayTouchEventCallback ios_gameplay_touch_event_callback;
 
@@ -129,11 +139,62 @@ enum {
     XEMU_IOS_GAMEPLAY_TOUCH_CANCELLED = 3,
 };
 
+/*
+ * The external layer is retained here while it is current, so the GPU
+ * thread can take its own reference (xemu_ios_copy_external_metal_layer)
+ * without racing the app releasing it.
+ */
+static QemuMutex ios_layer_lock;
+static gsize ios_layer_lock_once;
+
+static void ios_layer_lock_init(void)
+{
+    if (g_once_init_enter(&ios_layer_lock_once)) {
+        qemu_mutex_init(&ios_layer_lock);
+        g_once_init_leave(&ios_layer_lock_once, 1);
+    }
+}
+
 void xemu_ios_set_external_metal_layer(void *metal_layer)
 {
+    void *old;
+
+    ios_layer_lock_init();
+    if (metal_layer) {
+        CFRetain(metal_layer);
+    }
+    qemu_mutex_lock(&ios_layer_lock);
+    old = ios_external_metal_layer;
     ios_external_metal_layer = metal_layer;
+    qemu_mutex_unlock(&ios_layer_lock);
+    if (old) {
+        CFRelease(old);
+    }
     IOS_LOG("external CAMetalLayer %s %p",
             metal_layer ? "set" : "cleared", metal_layer);
+}
+
+/* Returns the current external layer retained (release with CFRelease), or
+ * NULL. */
+void *xemu_ios_copy_external_metal_layer(void)
+{
+    void *layer;
+
+    ios_layer_lock_init();
+    qemu_mutex_lock(&ios_layer_lock);
+    layer = ios_external_metal_layer;
+    if (layer) {
+        CFRetain(layer);
+    }
+    qemu_mutex_unlock(&ios_layer_lock);
+    return layer;
+}
+
+void xemu_ios_release_metal_layer(void *layer)
+{
+    if (layer) {
+        CFRelease(layer);
+    }
 }
 
 __attribute__((visibility("default")))
@@ -2276,6 +2337,12 @@ int main(int argc, char **argv)
         poll_events(scon);
 #ifdef CONFIG_IOS
         xemu_ios_cpu_stats_tick();
+        if (qatomic_read(&ios_parked)) {
+            /* Let UIKit run (the game library is on screen); no frames. */
+            ios_presenter_idle_until(qemu_clock_get_ns(QEMU_CLOCK_REALTIME) +
+                                     50000000);
+            continue;
+        }
         if (xemu_ios_vulkan_presenter_enabled()) {
             ios_refresh_metal_layer_hud();
             nv2a_get_framebuffer_surface();
@@ -2329,3 +2396,78 @@ void xemu_load_disc(const char *path, Error **errp)
 
     xbox_smc_update_tray_state();
 }
+
+#ifdef CONFIG_IOS
+/*
+ * Switching games without restarting the app. The core can only be set up
+ * once per process, so instead of shutting it down when the player leaves a
+ * game, the app parks it (machine paused, nothing presented) and later
+ * changes the disc and resets the machine. Both run on the QEMU main loop.
+ */
+static void ios_park_bh(void *opaque)
+{
+    if (runstate_is_running()) {
+        /* Also drains and flushes all block devices (the HDD image). */
+        vm_stop(RUN_STATE_PAUSED);
+    }
+    IOS_LOG("parked: machine paused (state %s)",
+            RunState_str(runstate_get()));
+    qatomic_set(&ios_park_done, true);
+}
+
+__attribute__((visibility("default")))
+void xemu_ios_park(void)
+{
+    qatomic_set(&ios_park_done, false);
+    qatomic_set(&ios_parked, true);
+    aio_bh_schedule_oneshot(qemu_get_aio_context(), ios_park_bh, NULL);
+}
+
+/* True once a park request has paused the machine and flushed its disks. */
+__attribute__((visibility("default")))
+bool xemu_ios_park_complete(void)
+{
+    return qatomic_read(&ios_park_done);
+}
+
+/* Only the Metal renderer can move to a new display layer. */
+__attribute__((visibility("default")))
+bool xemu_ios_can_switch_disc(void)
+{
+    return g_config.display.renderer == CONFIG_DISPLAY_RENDERER_METAL;
+}
+
+static void ios_switch_disc_bh(void *opaque)
+{
+    char *path = opaque;
+    Error *err = NULL;
+
+    if (runstate_is_running()) {
+        vm_stop(RUN_STATE_PAUSED);
+    }
+    if (path[0]) {
+        xemu_load_disc(path, &err);
+    } else {
+        xemu_eject_disc(&err);
+    }
+    if (err) {
+        IOS_LOG("switch: disc change failed: %s", error_get_pretty(err));
+        error_free(err);
+    }
+    qemu_system_reset(SHUTDOWN_CAUSE_GUEST_RESET);
+    vm_start();
+    IOS_LOG("switch: machine reset with %s", path[0] ? path : "no disc");
+    g_free(path);
+    qatomic_set(&ios_park_done, false);
+    qatomic_set(&ios_parked, false);
+}
+
+/* path: disc image to insert, or NULL / "" for none (dashboard). */
+__attribute__((visibility("default")))
+void xemu_ios_switch_disc(const char *path)
+{
+    IOS_LOG("switch: requested %s", path && path[0] ? path : "no disc");
+    aio_bh_schedule_oneshot(qemu_get_aio_context(), ios_switch_disc_bh,
+                            g_strdup(path ? path : ""));
+}
+#endif

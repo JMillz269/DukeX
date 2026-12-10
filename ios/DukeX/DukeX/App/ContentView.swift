@@ -676,7 +676,8 @@ struct ContentView: View {
 
     @MainActor
     private func pullCloudSavesAutomaticallyIfNeeded(reason: String) async {
-        await runAutomaticCloudSaveSync(reason: reason) { sessionKey, hdd, eeprom, directoryURL in
+        // Pulling writes into the HDD image: never while the core has it open.
+        await runAutomaticCloudSaveSync(reason: reason, writesCoreFiles: true) { sessionKey, hdd, eeprom, directoryURL in
             let result = try await XBLCloudSaveService().pullRemoteSaves(
                 sessionKey: sessionKey,
                 hdd: hdd,
@@ -704,6 +705,7 @@ struct ContentView: View {
     @MainActor
     private func runAutomaticCloudSaveSync(
         reason: String,
+        writesCoreFiles: Bool = false,
         operation: @escaping (
             _ sessionKey: String,
             _ hdd: LibraryFile,
@@ -715,6 +717,7 @@ struct ContentView: View {
             return
         }
         guard !runtime.state.isRunning,
+              !(writesCoreFiles && runtime.state.usesCoreFiles),
               !isAutomaticCloudSaveSyncRunning else {
             return
         }
@@ -779,6 +782,11 @@ struct ContentView: View {
 
         let plan = try makePlan(for: target)
         activeRuntimeWasGame = target == .game
+        // A parked core already has JIT: switch discs right away.
+        guard !runtime.state.isParked else {
+            launchRuntime(plan, target: target)
+            return
+        }
         guard plan.requiresJITHandoff && store.autoJITBeforeLaunchEnabled else {
             launchRuntime(plan, target: target)
             return
@@ -808,7 +816,7 @@ struct ContentView: View {
         }
 
         switch newState {
-        case .exited:
+        case .exited, .parked:
             activeRuntimeWasGame = false
             emulatorPresence.stop(reason: "game exit")
             Task { @MainActor in
@@ -1046,12 +1054,22 @@ struct ContentView: View {
             return
         }
 
+        if runtime.state.isParked {
+            guard runtime.switchGame(to: plan) else {
+                activeRuntimeWasGame = false
+                store.message = EmulatorCoreRuntime.settingsChangedRestartMessage
+                return
+            }
+        }
+
         if target == .game {
             emulatorPresence.start(titleID: plan.titleID, gameName: plan.gameName)
         } else {
             emulatorPresence.stop(reason: "dashboard launch")
         }
-        runtime.launch(plan: plan)
+        if !runtime.state.isRunning {
+            runtime.launch(plan: plan)
+        }
     }
 
     private func makePlan(for target: AutoJITLaunchTarget) throws -> XemuLaunchPlan {

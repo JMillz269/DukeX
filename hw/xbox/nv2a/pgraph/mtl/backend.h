@@ -281,6 +281,12 @@ bool mtl_backend_present(MtlBackend *backend, MtlImage *image, float aspect);
  * mtl_backend_wait() (true unless frame ahead is on).
  */
 void *mtl_backend_acquire_drawable(MtlBackend *backend);
+
+/*
+ * Present into a different CAMetalLayer from now on (the app made a new one,
+ * for example after switching games). Returns true if the layer changed.
+ */
+bool mtl_backend_set_layer(MtlBackend *backend, void *metal_layer);
 bool mtl_backend_present_drawable(MtlBackend *backend, void *drawable,
                                   MtlImage *image, float aspect,
                                   bool *wait_for_gpu);

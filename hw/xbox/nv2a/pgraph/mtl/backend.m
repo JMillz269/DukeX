@@ -1456,6 +1456,24 @@ static MTLViewport fit_viewport(double target_width, double target_height,
     return viewport;
 }
 
+bool mtl_backend_set_layer(MtlBackend *backend, void *metal_layer)
+{
+    @autoreleasepool {
+        CAMetalLayer *layer = (CAMetalLayer *)metal_layer;
+
+        if (!layer || layer == backend->layer ||
+            ![layer isKindOfClass:[CAMetalLayer class]]) {
+            return false;
+        }
+        layer.device = backend->device;
+        layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+        [layer retain];
+        [backend->layer release];
+        backend->layer = layer;
+        return true;
+    }
+}
+
 void *mtl_backend_acquire_drawable(MtlBackend *backend)
 {
     @autoreleasepool {

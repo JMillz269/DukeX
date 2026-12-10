@@ -17,6 +17,9 @@
 
 bool xemu_ios_vulkan_presenter_enabled(void);
 void *xemu_ios_get_metal_layer(void);
+void *xemu_ios_copy_external_metal_layer(void);
+void xemu_ios_release_metal_layer(void *layer);
+void xemu_ios_configure_presenter_metal_layer(void *metal_layer);
 
 #define STATS_INTERVAL_US (5 * G_USEC_PER_SEC)
 
@@ -205,6 +208,17 @@ static void pgraph_mtl_present(NV2AState *d)
     bool from_vram = false;
     bool unlock = present_unlocked();
     bool wait_for_gpu = false;
+
+    /* The app may have made a new layer (a new game session). */
+    void *current_layer = xemu_ios_copy_external_metal_layer();
+    if (current_layer) {
+        if (mtl_backend_set_layer(r->backend, current_layer)) {
+            xemu_ios_configure_presenter_metal_layer(current_layer);
+            fprintf(stderr, "xemu_ios: metal: presenting to new layer %p\n",
+                    current_layer);
+        }
+        xemu_ios_release_metal_layer(current_layer);
+    }
 
     /*
      * Waiting for a free drawable can take most of a display refresh. The
