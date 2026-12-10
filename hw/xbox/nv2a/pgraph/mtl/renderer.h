@@ -98,6 +98,7 @@ typedef struct MtlTextureSlot {
 typedef struct MtlStats {
     int64_t start_us;
     unsigned int presents, failed_presents, vram_presents, blank_presents;
+    unsigned int skipped_presents; /* the screen already showed this image */
     int64_t present_us;
     unsigned int flips;
     int64_t flip_wait_us;
@@ -190,6 +191,18 @@ struct PGRAPHMtlState {
 
     uint64_t guest_flips;
     MtlStats stats;
+
+    /* What the last present showed, to skip presenting the same image again */
+    struct {
+        bool valid;
+        const MtlSurface *surface;
+        uint64_t write_seq;
+        hwaddr addr;
+        unsigned int width, height;
+        float aspect;
+        double drawable_width, drawable_height;
+        int64_t time_us;
+    } last_present;
 };
 
 /* surface.c */

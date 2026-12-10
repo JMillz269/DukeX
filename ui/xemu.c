@@ -457,6 +457,21 @@ static void ios_presenter_idle_until(int64_t deadline_ns)
     }
 }
 
+/*
+ * Parked (the game library is on screen, no frames): let UIKit run. Its events
+ * are handled inside this wait, so waking rarely costs no responsiveness.
+ */
+static void ios_parked_idle(void)
+{
+    int64_t start = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+
+    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.25, false);
+    if (qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - start < 1000000) {
+        /* The run loop returned at once: do not spin. */
+        SDL_Delay(10);
+    }
+}
+
 static void ios_vulkan_presenter_wait(void)
 {
     static int64_t last_frame_ns;
@@ -1393,6 +1408,14 @@ static void *vblank_timer_thread(void *opaque)
     int64_t next_vblank = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
 
     while (!qatomic_read(&qemu_exiting)) {
+#ifdef CONFIG_IOS
+        /* Parked (no game on screen, machine paused): no vblanks needed. */
+        if (qatomic_read(&ios_parked)) {
+            SDL_Delay(100);
+            next_vblank = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+            continue;
+        }
+#endif
         // Schedule next vblank at fixed interval (absolute deadline)
         next_vblank += vblank_interval_ns;
 
@@ -2338,9 +2361,7 @@ int main(int argc, char **argv)
 #ifdef CONFIG_IOS
         xemu_ios_cpu_stats_tick();
         if (qatomic_read(&ios_parked)) {
-            /* Let UIKit run (the game library is on screen); no frames. */
-            ios_presenter_idle_until(qemu_clock_get_ns(QEMU_CLOCK_REALTIME) +
-                                     50000000);
+            ios_parked_idle();
             continue;
         }
         if (xemu_ios_vulkan_presenter_enabled()) {

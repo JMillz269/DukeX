@@ -287,6 +287,10 @@ void *mtl_backend_acquire_drawable(MtlBackend *backend);
  * for example after switching games). Returns true if the layer changed.
  */
 bool mtl_backend_set_layer(MtlBackend *backend, void *metal_layer);
+
+/* The layer's current drawable size in pixels (0 x 0 without a layer). */
+void mtl_backend_layer_drawable_size(MtlBackend *backend, double *width,
+                                     double *height);
 bool mtl_backend_present_drawable(MtlBackend *backend, void *drawable,
                                   MtlImage *image, float aspect,
                                   bool *wait_for_gpu);

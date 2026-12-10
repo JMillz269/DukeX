@@ -34,7 +34,7 @@ static void pgraph_mtl_log_stats(PGRAPHMtlState *r)
     }
 
     double seconds = elapsed / (double)G_USEC_PER_SEC;
-    unsigned int attempts = s->presents + s->failed_presents;
+    unsigned int attempts = s->presents + s->failed_presents + s->skipped_presents;
 
     fprintf(stderr,
             "xemu_ios: metal: %.1fs presents=%.1f/s guest_flips=%.1f/s "
@@ -46,13 +46,14 @@ static void pgraph_mtl_log_stats(PGRAPHMtlState *r)
     fprintf(stderr,
             "xemu_ios: metal: present_block=%.1f%% (avg %.2fms) "
             "uploads=%u/%.0fms downloads=%u/%.0fms flip_wait=%.0fms "
-            "vram_presents=%u blank_presents=%u\n",
+            "vram_presents=%u blank_presents=%u skipped_presents=%.1f/s\n",
             100.0 * s->present_us / elapsed,
             attempts ? s->present_us / 1000.0 / attempts : 0.0,
             s->uploads, s->upload_us / 1000.0,
             s->downloads, s->download_us / 1000.0,
             s->flip_wait_us / 1000.0,
-            s->vram_presents, s->blank_presents);
+            s->vram_presents, s->blank_presents,
+            s->skipped_presents / seconds);
     fprintf(stderr,
             "xemu_ios: metal: draw: drawn=%u no_target=%u no_shader=%u "
             "bad_vertices=%u cpu=%.1f%% vertex_data=%.1fMiB\n",
@@ -194,6 +195,60 @@ static bool present_unlocked(void)
     return cached;
 }
 
+static bool present_on_change(void)
+{
+    static int cached = -1;
+
+    if (cached < 0) {
+        const char *v = getenv("XEMU_IOS_PRESENT_ON_CHANGE");
+        cached = !(v && v[0] == '0');
+    }
+    return cached;
+}
+
+/* Re-present an unchanged image at least this often, in case a change was
+ * not seen (for example the layer was resized). */
+#define PRESENT_REFRESH_US 100000
+
+/*
+ * The app asks for a present every display refresh (60 a second), but most
+ * games draw 30 frames a second, so half the presents showed the image the
+ * screen already had. Skip those: the screen keeps showing the last image,
+ * so what is visible is the same, with less GPU and display work.
+ */
+static bool present_would_repeat(NV2AState *d, PGRAPHMtlState *r)
+{
+    VGADisplayParams params;
+    hwaddr addr;
+    double dw, dh;
+
+    if (!present_on_change() || !r->last_present.valid) {
+        return false;
+    }
+    if (g_get_monotonic_time() - r->last_present.time_us >=
+        PRESENT_REFRESH_US) {
+        return false;
+    }
+
+    d->vga.get_params(&d->vga, &params);
+    addr = d->pcrtc.start + params.line_offset;
+    MtlSurface *surface = pgraph_mtl_surface_get_within(d, addr);
+    if (!surface || surface->swizzled || surface->upload_pending) {
+        /* Drawn by the CPU in memory (or not known): always present. */
+        return false;
+    }
+    mtl_backend_layer_drawable_size(r->backend, &dw, &dh);
+    return surface == r->last_present.surface &&
+           surface->write_seq == r->last_present.write_seq &&
+           addr == r->last_present.addr &&
+           surface->width == r->last_present.width &&
+           surface->height == r->last_present.height &&
+           display_aspect(surface->width, surface->height) ==
+               r->last_present.aspect &&
+           dw == r->last_present.drawable_width &&
+           dh == r->last_present.drawable_height;
+}
+
 static void pgraph_mtl_present(NV2AState *d)
 {
     PGRAPHState *pg = &d->pgraph;
@@ -213,11 +268,35 @@ static void pgraph_mtl_present(NV2AState *d)
     void *current_layer = xemu_ios_copy_external_metal_layer();
     if (current_layer) {
         if (mtl_backend_set_layer(r->backend, current_layer)) {
+            r->last_present.valid = false;
             xemu_ios_configure_presenter_metal_layer(current_layer);
             fprintf(stderr, "xemu_ios: metal: presenting to new layer %p\n",
                     current_layer);
         }
         xemu_ios_release_metal_layer(current_layer);
+    }
+
+    if (present_would_repeat(d, r)) {
+        r->stats.skipped_presents++;
+        /*
+         * Keep the CPU-waits-for-GPU point of a present when frame ahead is
+         * off: removing waits caused frame drops elsewhere (Neroli).
+         */
+        if (!r->frame_ahead) {
+            bool unlock_wait = present_unlocked();
+            if (unlock_wait) {
+                NV2A_PG_RELEASE();
+                qemu_mutex_unlock(&pg->lock);
+            }
+            mtl_backend_wait(r->backend);
+            if (unlock_wait) {
+                qemu_mutex_lock(&pg->lock);
+                NV2A_PG_OWNER(3);
+            }
+        }
+        r->stats.present_us += g_get_monotonic_time() - start;
+        pgraph_mtl_log_stats(r);
+        return;
     }
 
     /*
@@ -254,14 +333,28 @@ static void pgraph_mtl_present(NV2AState *d)
                      (unsigned)(d->pcrtc.start + params.line_offset), width,
                      height, from_vram ? "memory" : "target");
 
-    if (mtl_backend_present_drawable(r->backend, drawable, image,
-                                     display_aspect(width, height),
+    float aspect = display_aspect(width, height);
+    if (mtl_backend_present_drawable(r->backend, drawable, image, aspect,
                                      &wait_for_gpu)) {
         r->stats.presents++;
         r->stats.vram_presents += from_vram;
         r->stats.blank_presents += image == NULL;
+
+        /* Remember a target's image; memory and blank images always present. */
+        r->last_present.valid = !from_vram && image != NULL;
+        r->last_present.surface = surface;
+        r->last_present.write_seq = surface ? surface->write_seq : 0;
+        r->last_present.addr = d->pcrtc.start + params.line_offset;
+        r->last_present.width = width;
+        r->last_present.height = height;
+        r->last_present.aspect = aspect;
+        mtl_backend_layer_drawable_size(r->backend,
+                                        &r->last_present.drawable_width,
+                                        &r->last_present.drawable_height);
+        r->last_present.time_us = g_get_monotonic_time();
     } else {
         r->stats.failed_presents++;
+        r->last_present.valid = false;
     }
 
     /* The CPU still waits for the GPU here (unless frame ahead is on). */

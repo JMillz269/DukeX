@@ -1474,6 +1474,15 @@ bool mtl_backend_set_layer(MtlBackend *backend, void *metal_layer)
     }
 }
 
+void mtl_backend_layer_drawable_size(MtlBackend *backend, double *width,
+                                     double *height)
+{
+    CGSize size = backend->layer ? backend->layer.drawableSize : CGSizeZero;
+
+    *width = size.width;
+    *height = size.height;
+}
+
 void *mtl_backend_acquire_drawable(MtlBackend *backend)
 {
     @autoreleasepool {

@@ -119,6 +119,14 @@ struct SettingsView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 
+                Toggle(isOn: $store.presentOnChangeEnabled) {
+                    Label("GPU: Present Only New Frames", systemImage: "rectangle.on.rectangle")
+                }
+
+                Text("On: a frame is sent to the screen only when the game drew a new one (a 30 fps game no longer shows every frame twice), which saves GPU and display work. Off: every screen refresh is redrawn. Changes apply on the next launch.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
                 Toggle(isOn: $store.presentUnlockedEnabled) {
                     Label("GPU: Unlock While Presenting", systemImage: "arrow.left.arrow.right")
                 }
