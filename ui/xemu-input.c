@@ -461,6 +461,39 @@ static void xemu_input_create_ios_touch_controller_if_needed(void)
     QTAILQ_INSERT_TAIL(&available_controllers, s_ios_touch_controller, entry);
 }
 
+/*
+ * With the touch controls off, player 1 belongs to the physical controller.
+ * A controller can land on another port (it was opened while the touch
+ * controls still held port 1, or an earlier session saved it to port 2),
+ * and games that only read player 1 then ignore it.  With exactly one
+ * controller connected and port 1 empty (or held by the keyboard), move it
+ * to port 1 and remember that.
+ */
+static void xemu_input_ios_claim_port1(void)
+{
+    ControllerState *iter, *pad = NULL;
+    ControllerState *port1 = xemu_input_get_bound(0);
+    int pads = 0;
+
+    if (port1 && port1->type != INPUT_DEVICE_SDL_KEYBOARD) {
+        return;
+    }
+    QTAILQ_FOREACH(iter, &available_controllers, entry) {
+        if (iter->type == INPUT_DEVICE_SDL_GAMEPAD) {
+            pads++;
+            pad = iter;
+        }
+    }
+    if (pads != 1 || pad->bound == 0) {
+        return;
+    }
+    xemu_ios_input_diagnostic_log("controller '%s' moved from port %d to port 1",
+                                  pad->name ? pad->name : "(unnamed)",
+                                  pad->bound + 1);
+    xemu_input_bind(0, pad, 1);
+    xemu_input_rebind_xmu(0);
+}
+
 static void xemu_input_update_ios_touch_binding(void)
 {
     if (qatomic_read(&s_ios_touch_requested_active)) {
@@ -485,6 +518,8 @@ static void xemu_input_update_ios_touch_binding(void)
         xemu_input_bind(bound, NULL, 0);
         xemu_ios_input_diagnostic_log("touch_binding unbound port=%d", bound + 1);
     }
+
+    xemu_input_ios_claim_port1();
 }
 
 static bool xemu_input_has_sdl_gamepad(void)
@@ -1014,13 +1049,23 @@ ControllerState *xemu_input_get_bound(int index)
 
 void xemu_input_bind(int index, ControllerState *state, int save)
 {
-    // FIXME: Attempt to disable rumble when unbinding so it's not left
-    // in rumble mode
-
     // Unbind existing controller
     if (bound_controllers[index]) {
         assert(bound_controllers[index]->device != NULL);
         Error *err = NULL;
+
+        /*
+         * Stop rumble: the last strengths the game set stay in the
+         * controller state, and xemu_input_update_rumble keeps sending
+         * them for every open controller, bound or not, so an unbound
+         * controller could rumble forever.
+         */
+        bound_controllers[index]->rumble_l = 0;
+        bound_controllers[index]->rumble_r = 0;
+        if (bound_controllers[index]->type == INPUT_DEVICE_SDL_GAMEPAD &&
+            bound_controllers[index]->sdl_gamepad) {
+            SDL_RumbleGamepad(bound_controllers[index]->sdl_gamepad, 0, 0, 0);
+        }
 
         // Unbind any XMUs
         for (int i = 0; i < 2; i++) {
