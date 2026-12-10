@@ -205,6 +205,7 @@ static ssize_t pfifo_run_puller(NV2AState *d, uint32_t method_entry,
         // TODO: this is fucked
         qemu_mutex_unlock(&d->pfifo.lock);
         qemu_mutex_lock(&d->pgraph.lock);
+        NV2A_PG_OWNER(1);
 
         // Switch contexts if necessary
         if (can_fifo_access(d)) {
@@ -216,6 +217,7 @@ static ssize_t pfifo_run_puller(NV2AState *d, uint32_t method_entry,
             }
         }
 
+        NV2A_PG_RELEASE();
         qemu_mutex_unlock(&d->pgraph.lock);
         NV2A_YIELD_TO_MMIO(&d->pgraph);
         qemu_mutex_lock(&d->pfifo.lock);
@@ -241,6 +243,7 @@ static ssize_t pfifo_run_puller(NV2AState *d, uint32_t method_entry,
         // TODO: this is fucked
         qemu_mutex_unlock(&d->pfifo.lock);
         qemu_mutex_lock(&d->pgraph.lock);
+        NV2A_PG_OWNER(2);
 #ifdef CONFIG_IOS
         int64_t ios_hold_t0 = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
 #endif
@@ -254,6 +257,7 @@ static ssize_t pfifo_run_puller(NV2AState *d, uint32_t method_entry,
 #ifdef CONFIG_IOS
         ios_nv2a_hold_stat(qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - ios_hold_t0);
 #endif
+        NV2A_PG_RELEASE();
         qemu_mutex_unlock(&d->pgraph.lock);
         NV2A_YIELD_TO_MMIO(&d->pgraph);
         qemu_mutex_lock(&d->pfifo.lock);
