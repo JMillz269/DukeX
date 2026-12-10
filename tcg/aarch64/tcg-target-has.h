@@ -28,6 +28,9 @@
 
 #define TCG_TARGET_HAS_tst              1
 
+/* xemu: x87 "hard FPU" ops (tcg-target-fp.c.inc) */
+#define TCG_TARGET_HAS_fpu              1
+
 #define TCG_TARGET_HAS_v64              1
 #define TCG_TARGET_HAS_v128             1
 #define TCG_TARGET_HAS_v256             0

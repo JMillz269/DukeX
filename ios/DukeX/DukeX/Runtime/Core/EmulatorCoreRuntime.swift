@@ -750,6 +750,10 @@ final class EmulatorCoreRuntime: ObservableObject {
             UserDefaults.standard.object(forKey: EmulatorFileStore.audioFastRamEnabledKey) as? Bool ?? true
         let spinYield =
             UserDefaults.standard.object(forKey: EmulatorFileStore.spinYieldEnabledKey) as? Bool ?? true
+        let hardFPU =
+            UserDefaults.standard.object(forKey: EmulatorFileStore.hardFPUEnabledKey) as? Bool ?? false
+        let firstFitLocks =
+            UserDefaults.standard.object(forKey: EmulatorFileStore.firstFitLocksEnabledKey) as? Bool ?? true
         let fastX87 =
             UserDefaults.standard.object(forKey: EmulatorFileStore.fastX87EnabledKey) as? Bool ?? true
         let gpuMipTargets =
@@ -799,6 +803,8 @@ final class EmulatorCoreRuntime: ObservableObject {
             ("XEMU_IOS_PRESENT_ON_CHANGE", presentOnChange ? "1" : "0"),
             ("XEMU_IOS_GPU_MIP_TARGETS", gpuMipTargets ? "1" : "0"),
             ("XEMU_IOS_FAST_X87", fastX87 ? "1" : "0"),
+            ("XEMU_IOS_HARD_FPU", hardFPU ? "1" : "0"),
+            ("XEMU_IOS_FIRSTFIT_MUTEX", firstFitLocks ? "1" : "0"),
             ("XEMU_IOS_DISABLE_SHADER_DEPTH", "1"),
             ("XEMU_IOS_STRICT_SURFACE_TEXTURE_FORMATS", "0"),
             ("XEMU_IOS_FALLBACK_GENERATION_FILTER", "1"),

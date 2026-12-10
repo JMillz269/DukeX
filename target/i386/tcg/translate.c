@@ -4248,6 +4248,19 @@ void tcg_x86_init(void)
 
 #if defined(XBOX) && defined(__x86_64__)
     g_use_hard_fpu = g_config.perf.hard_fpu;
+#elif defined(CONFIG_IOS) && defined(__aarch64__)
+    {
+        /*
+         * x87 math as host float/double ops in the JIT (AArch64 backend:
+         * tcg/aarch64/tcg-target-fp.c.inc).  Off by default: not bit-exact
+         * (80-bit precision becomes 64-bit, no x87 exception flags).
+         */
+        const char *v = getenv("XEMU_IOS_HARD_FPU");
+
+        g_use_hard_fpu = v && v[0] == '1';
+        fprintf(stderr, "xemu_ios: x87: hard FPU (JIT) %s\n",
+                g_use_hard_fpu ? "on" : "off");
+    }
 #endif
 }
 

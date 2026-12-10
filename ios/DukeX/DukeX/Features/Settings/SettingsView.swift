@@ -119,6 +119,22 @@ struct SettingsView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 
+                Toggle(isOn: $store.hardFPUEnabled) {
+                    Label("CPU: Hard FPU (JIT)", systemImage: "bolt")
+                }
+
+                Text("On: x87 math is compiled straight into the JIT as native floating-point instructions, like desktop xemu's Hard FPU option. Much faster in FPU-heavy games, but less exact: 80-bit precision becomes 64-bit and FPU exception flags are not tracked. Off: the exact software path (with Fast x87 Math). Changes apply on the next launch.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
+                Toggle(isOn: $store.firstFitLocksEnabled) {
+                    Label("CPU: Fast Locks", systemImage: "lock.open")
+                }
+
+                Text("On: the emulator's internal locks let a running thread take a lock straight back instead of always handing it to a sleeping thread (iOS's default), which cuts thousands of short sleeps a second. Off: iOS default. Changes apply on the next launch.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
                 Toggle(isOn: $store.fastX87Enabled) {
                     Label("CPU: Fast x87 Math", systemImage: "function")
                 }

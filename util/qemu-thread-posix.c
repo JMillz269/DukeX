@@ -35,6 +35,9 @@ static bool name_threads;
 #include "qemu/timer.h"
 
 int qemu_ios_bql_stats;
+#ifdef PTHREAD_MUTEX_POLICY_FIRSTFIT_NP
+static bool qemu_ios_firstfit_mutex(void);
+#endif
 
 /* Called when the BQL is created (after the app has set the environment). */
 void qemu_ios_bql_stats_setup(void)
@@ -42,6 +45,12 @@ void qemu_ios_bql_stats_setup(void)
     const char *v = getenv("XEMU_IOS_TCG_PROFILE");
 
     qemu_ios_bql_stats = v && v[0] == '1';
+#ifdef PTHREAD_MUTEX_POLICY_FIRSTFIT_NP
+    fprintf(stderr, "xemu_ios: mutex policy: %s\n",
+            qemu_ios_firstfit_mutex() ? "first-fit" : "default (fair-share)");
+#else
+    fprintf(stderr, "xemu_ios: mutex policy: first-fit not in SDK\n");
+#endif
 }
 
 typedef struct IosBqlSite {
@@ -54,7 +63,7 @@ typedef struct IosBqlSite {
 } IosBqlSite;
 
 #define IOS_BQL_SITES 64
-#define IOS_BQL_WAIT_NS 20000 /* a wait longer than this counts as contended */
+#define IOS_BQL_WAIT_NS 2000 /* a wait longer than this counts as contended */
 
 static IosBqlSite ios_bql_waits[IOS_BQL_SITES];
 static IosBqlSite ios_bql_holds[IOS_BQL_SITES];
@@ -178,7 +187,7 @@ void qemu_ios_bql_pre_unlock(void)
     }
     if (now - ios_bql_last_log_ns >= 5 * NANOSECONDS_PER_SECOND) {
         if (ios_bql_last_log_ns) {
-            ios_bql_report("waits (contended, by waiter)", ios_bql_waits);
+            ios_bql_report("waits over 2us (by waiter)", ios_bql_waits);
             ios_bql_report("holds (by holder)", ios_bql_holds);
             ios_bql_report("waits (by last holder)", ios_bql_blamed);
             if (ios_bql_dropped) {
@@ -232,11 +241,44 @@ static void compute_abs_deadline(struct timespec *ts, int ms)
     }
 }
 
+#if defined(CONFIG_IOS) && defined(PTHREAD_MUTEX_POLICY_FIRSTFIT_NP)
+/*
+ * Darwin mutexes default to a fair-share policy: an unlock hands the mutex
+ * to a sleeping waiter, so a thread that re-takes a lock it just released
+ * (the vCPU thread does this with the BQL thousands of times a second)
+ * goes to sleep behind the waiter every time.  QEMU is written for Linux
+ * mutexes, which let the running thread take the lock again.  First-fit
+ * gives that behaviour.  XEMU_IOS_FIRSTFIT_MUTEX=0 keeps the default.
+ */
+static bool qemu_ios_firstfit_mutex(void)
+{
+    const char *v = getenv("XEMU_IOS_FIRSTFIT_MUTEX");
+
+    return !(v && v[0] == '0');
+}
+
+static void qemu_ios_mutexattr_policy(pthread_mutexattr_t *attr)
+{
+    if (qemu_ios_firstfit_mutex()) {
+        pthread_mutexattr_setpolicy_np(attr, PTHREAD_MUTEX_POLICY_FIRSTFIT_NP);
+    }
+}
+#endif
+
 void qemu_mutex_init(QemuMutex *mutex)
 {
     int err;
 
+#if defined(CONFIG_IOS) && defined(PTHREAD_MUTEX_POLICY_FIRSTFIT_NP)
+    pthread_mutexattr_t attr;
+
+    pthread_mutexattr_init(&attr);
+    qemu_ios_mutexattr_policy(&attr);
+    err = pthread_mutex_init(&mutex->lock, &attr);
+    pthread_mutexattr_destroy(&attr);
+#else
     err = pthread_mutex_init(&mutex->lock, NULL);
+#endif
     if (err)
         error_exit(err, __func__);
     qemu_mutex_post_init(mutex);
@@ -299,6 +341,9 @@ void qemu_rec_mutex_init(QemuRecMutex *mutex)
 
     pthread_mutexattr_init(&attr);
     pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+#if defined(CONFIG_IOS) && defined(PTHREAD_MUTEX_POLICY_FIRSTFIT_NP)
+    qemu_ios_mutexattr_policy(&attr);
+#endif
     err = pthread_mutex_init(&mutex->m.lock, &attr);
     pthread_mutexattr_destroy(&attr);
     if (err) {

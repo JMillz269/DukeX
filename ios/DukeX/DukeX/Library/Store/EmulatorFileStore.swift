@@ -116,6 +116,16 @@ final class EmulatorFileStore: ObservableObject {
             UserDefaults.standard.set(presentUnlockedEnabled, forKey: Self.presentUnlockedEnabledKey)
         }
     }
+    @Published var hardFPUEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(hardFPUEnabled, forKey: Self.hardFPUEnabledKey)
+        }
+    }
+    @Published var firstFitLocksEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(firstFitLocksEnabled, forKey: Self.firstFitLocksEnabledKey)
+        }
+    }
     @Published var fastX87Enabled: Bool {
         didSet {
             UserDefaults.standard.set(fastX87Enabled, forKey: Self.fastX87EnabledKey)
@@ -254,6 +264,8 @@ final class EmulatorFileStore: ObservableObject {
     static let presentOnChangeEnabledKey = "DukeXPresentOnChangeEnabled"
     static let gpuMipTargetsEnabledKey = "DukeXGPUMipTargetsEnabled"
     static let fastX87EnabledKey = "DukeXFastX87Enabled"
+    static let hardFPUEnabledKey = "DukeXHardFPUEnabled"
+    static let firstFitLocksEnabledKey = "DukeXFirstFitLocksEnabled"
     static let presentUnlockedEnabledKey = "DukeXPresentUnlockedEnabled"
     static let xboxCameraPeripheralAvailable = false
     static let xboxCameraPeripheralEnabledKey = "DukeXXboxCameraPeripheralEnabled"
@@ -421,6 +433,8 @@ final class EmulatorFileStore: ObservableObject {
         presentOnChangeEnabled = UserDefaults.standard.object(forKey: Self.presentOnChangeEnabledKey) as? Bool ?? true
         gpuMipTargetsEnabled = UserDefaults.standard.object(forKey: Self.gpuMipTargetsEnabledKey) as? Bool ?? true
         fastX87Enabled = UserDefaults.standard.object(forKey: Self.fastX87EnabledKey) as? Bool ?? true
+        hardFPUEnabled = UserDefaults.standard.object(forKey: Self.hardFPUEnabledKey) as? Bool ?? false
+        firstFitLocksEnabled = UserDefaults.standard.object(forKey: Self.firstFitLocksEnabledKey) as? Bool ?? true
         presentUnlockedEnabled = UserDefaults.standard.object(forKey: Self.presentUnlockedEnabledKey) as? Bool ?? true
         let effectiveXboxCameraPeripheralEnabled = Self.xboxCameraPeripheralAvailable
             && (UserDefaults.standard.object(forKey: Self.xboxCameraPeripheralEnabledKey) as? Bool ?? false)

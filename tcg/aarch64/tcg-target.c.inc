@@ -1222,12 +1222,18 @@ static void tcg_out_ldst(TCGContext *s, AArch64Insn insn, TCGReg rd,
     tcg_out_ldst_r(s, insn, rd, rn, TCG_TYPE_I64, TCG_REG_TMP0);
 }
 
+#include "tcg-target-fp.c.inc"
+
 static bool tcg_out_mov(TCGContext *s, TCGType type, TCGReg ret, TCGReg arg)
 {
     if (ret == arg) {
         return true;
     }
     switch (type) {
+    case TCG_TYPE_F32:
+    case TCG_TYPE_F64:
+        aa64_fp_mov(s, type == TCG_TYPE_F64, ret, arg);
+        break;
     case TCG_TYPE_I32:
     case TCG_TYPE_I64:
         if (ret < 32 && arg < 32) {
@@ -1264,6 +1270,14 @@ static void tcg_out_ld(TCGContext *s, TCGType type, TCGReg ret,
     int lgsz;
 
     switch (type) {
+    case TCG_TYPE_F32:
+        insn = I3312_LDRVS;
+        lgsz = 2;
+        break;
+    case TCG_TYPE_F64:
+        insn = I3312_LDRVD;
+        lgsz = 3;
+        break;
     case TCG_TYPE_I32:
         insn = (ret < 32 ? I3312_LDRW : I3312_LDRVS);
         lgsz = 2;
@@ -1293,6 +1307,14 @@ static void tcg_out_st(TCGContext *s, TCGType type, TCGReg src,
     int lgsz;
 
     switch (type) {
+    case TCG_TYPE_F32:
+        insn = I3312_STRVS;
+        lgsz = 2;
+        break;
+    case TCG_TYPE_F64:
+        insn = I3312_STRVD;
+        lgsz = 3;
+        break;
     case TCG_TYPE_I32:
         insn = (src < 32 ? I3312_STRW : I3312_STRVS);
         lgsz = 2;
@@ -2897,7 +2919,9 @@ static inline void tcg_out_op(TCGContext *s, TCGOpcode opc, TCGType type,
                               const TCGArg args[TCG_MAX_OP_ARGS],
                               const int const_args[TCG_MAX_OP_ARGS])
 {
-    g_assert_not_reached();
+    if (!aa64_out_fp_op(s, opc, args)) {
+        g_assert_not_reached();
+    }
 }
 
 static void tcg_out_vec_op(TCGContext *s, TCGOpcode opc,
@@ -3389,7 +3413,7 @@ tcg_target_op_def(TCGOpcode op, TCGType type, unsigned flags)
         return C_O1_I2(w, 0, w);
 
     default:
-        return C_NotImplemented;
+        return aa64_fp_op_def(op);
     }
 }
 
@@ -3399,6 +3423,8 @@ static void tcg_target_init(TCGContext *s)
     tcg_target_available_regs[TCG_TYPE_I64] = 0xffffffffu;
     tcg_target_available_regs[TCG_TYPE_V64] = 0xffffffff00000000ull;
     tcg_target_available_regs[TCG_TYPE_V128] = 0xffffffff00000000ull;
+    tcg_target_available_regs[TCG_TYPE_F32] = 0xffffffff00000000ull;
+    tcg_target_available_regs[TCG_TYPE_F64] = 0xffffffff00000000ull;
 
     tcg_target_call_clobber_regs = -1ull;
     tcg_regset_reset_reg(tcg_target_call_clobber_regs, TCG_REG_X19);
