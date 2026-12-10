@@ -20,6 +20,9 @@
  */
 
 #include "nv2a_int.h"
+#ifdef CONFIG_IOS
+#include "ui/xemu-ios-tcg-profile.h"
+#endif
 
 #ifdef CONFIG_IOS
 static bool ios_nv2a_write_trace_enabled(void)
@@ -489,6 +492,9 @@ void *pfifo_thread(void *arg)
     pgraph_init_thread(d);
 
     rcu_register_thread();
+#ifdef CONFIG_IOS
+    xemu_ios_profile_register_thread("nv2a.pfifo_thread");
+#endif
 
     qemu_mutex_lock(&d->pfifo.lock);
     while (true) {

@@ -20,6 +20,9 @@
  */
 
 #include "apu_int.h"
+#ifdef CONFIG_IOS
+#include "ui/xemu-ios-tcg-profile.h"
+#endif
 
 MCPXAPUState *g_state; // Used via debug handlers
 
@@ -259,6 +262,9 @@ static void se_frame(MCPXAPUState *d)
 static void *mcpx_apu_frame_thread(void *arg)
 {
     MCPXAPUState *d = MCPX_APU_DEVICE(arg);
+#ifdef CONFIG_IOS
+    xemu_ios_profile_register_thread("mcpx.apu_thread");
+#endif
     qemu_mutex_lock(&d->lock);
     while (!qatomic_read(&d->exiting)) {
         if (d->pause_requested) {

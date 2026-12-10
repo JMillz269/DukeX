@@ -21,6 +21,9 @@
 
 #include "hw/xbox/mcpx/apu/apu_int.h"
 #include "adpcm.h"
+#ifdef CONFIG_IOS
+#include "ui/xemu-ios-tcg-profile.h"
+#endif
 
 static const struct {
     hwaddr top, current, next;
@@ -1683,6 +1686,7 @@ static void *voice_worker_thread(void *arg)
     VoiceWorker *self = &d->vp.voice_work_dispatch.workers[worker_id];
 #ifdef CONFIG_IOS
     vp_stat_cur = &vp_stat[worker_id];
+    xemu_ios_profile_register_thread("mcpx.voice_worker");
 #endif
     self->queue_len = 0;
 

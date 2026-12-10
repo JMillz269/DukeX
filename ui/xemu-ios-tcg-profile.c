@@ -12,6 +12,8 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "qemu/osdep.h"
+#include "qemu/thread.h"
+#include "qemu/atomic.h"
 #include <dlfcn.h>
 #include <mach/mach.h>
 #include <mach/arm/thread_status.h>
@@ -414,6 +416,215 @@ static void report(void)
     samples = in_jit = unknown = failed = 0;
 }
 
+/* Other threads registered for host-only profiling. */
+#define MAX_EXTRA 8
+#define TOP_EXTRA 16
+typedef struct ProfThread {
+    char label[40];
+    mach_port_t port;
+    uintptr_t stack_lo, stack_hi;
+    GHashTable *leaf;   /* name pointer -> count */
+    GHashTable *pairs;  /* "leaf<-caller" (owned) -> count */
+    unsigned int samples, failed;
+} ProfThread;
+static ProfThread extra[MAX_EXTRA];
+static int num_extra;
+static QemuMutex extra_lock;
+static bool extra_lock_ready;
+
+static bool profiling_requested(void)
+{
+    static int cached = -1;
+
+    if (cached < 0) {
+        const char *v = getenv("XEMU_IOS_TCG_PROFILE");
+        cached = v && v[0] == '1';
+    }
+    return cached;
+}
+
+void xemu_ios_profile_register_thread(const char *label)
+{
+    static gsize once;
+    ProfThread *t;
+    int i;
+
+    if (!profiling_requested()) {
+        return;
+    }
+    if (g_once_init_enter(&once)) {
+        qemu_mutex_init(&extra_lock);
+        extra_lock_ready = true;
+        g_once_init_leave(&once, 1);
+    }
+    qemu_mutex_lock(&extra_lock);
+    i = num_extra;
+    if (i < MAX_EXTRA) {
+        int same = 0;
+
+        for (int j = 0; j < i; j++) {
+            same += !strncmp(extra[j].label, label, strlen(label));
+        }
+        t = &extra[i];
+        if (same) {
+            g_snprintf(t->label, sizeof(t->label), "%s#%d", label, same);
+        } else {
+            g_strlcpy(t->label, label, sizeof(t->label));
+        }
+        t->port = mach_thread_self();
+        t->stack_hi = (uintptr_t)pthread_get_stackaddr_np(pthread_self());
+        t->stack_lo = t->stack_hi - pthread_get_stacksize_np(pthread_self());
+        t->leaf = g_hash_table_new(NULL, NULL);
+        t->pairs = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+        /* Publish only once filled in: the sampler reads num_extra. */
+        qatomic_store_release(&num_extra, i + 1);
+        fprintf(stderr, "xemu_ios: thread-profile: registered %s\n", t->label);
+    }
+    qemu_mutex_unlock(&extra_lock);
+}
+
+/* Suspend a thread, read pc and return addresses, resume. No calls between. */
+static bool sample_thread(mach_port_t port, uintptr_t lo, uintptr_t hi,
+                          uintptr_t *pc, uintptr_t *frames,
+                          unsigned int *nframes)
+{
+    arm_thread_state64_t state;
+    mach_msg_type_number_t count = ARM_THREAD_STATE64_COUNT;
+    bool ok;
+
+    *nframes = 0;
+    if (thread_suspend(port) != KERN_SUCCESS) {
+        return false;
+    }
+    ok = thread_get_state(port, ARM_THREAD_STATE64, (thread_state_t)&state,
+                          &count) == KERN_SUCCESS;
+    if (ok) {
+        const uintptr_t va_mask = 0x7FFFFFFFFFULL;
+        uintptr_t fp = (uintptr_t)arm_thread_state64_get_fp(state) & va_mask;
+
+        *pc = (uintptr_t)arm_thread_state64_get_pc(state);
+        frames[(*nframes)++] =
+            (uintptr_t)arm_thread_state64_get_lr(state) & va_mask;
+        while (*nframes < MAX_FRAMES && fp >= lo && fp + 16 <= hi &&
+               !(fp & 7)) {
+            const uintptr_t *f = (const uintptr_t *)fp;
+            uintptr_t next = f[0] & va_mask;
+
+            frames[(*nframes)++] = f[1] & va_mask;
+            if (next <= fp) {
+                break;
+            }
+            fp = next;
+        }
+    }
+    thread_resume(port);
+    return ok;
+}
+
+/* Name of the host function at pc (own image first, then dladdr). */
+static const char *host_name(uintptr_t pc)
+{
+    static const char unknown_name[] = "unknown";
+    const char *name = find_symbol(pc);
+    Dl_info info;
+
+    if (name) {
+        return name;
+    }
+    memset(&info, 0, sizeof(info));
+    if (dladdr((void *)pc, &info)) {
+        if (info.dli_sname && strcmp(info.dli_sname, "<redacted>")) {
+            return info.dli_sname;
+        }
+        if (info.dli_fbase) {
+            return image_label(&info);
+        }
+    }
+    return unknown_name;
+}
+
+static void sample_extra(ProfThread *t)
+{
+    uintptr_t pc, frames[MAX_FRAMES];
+    unsigned int nframes;
+    const char *leaf, *caller = NULL;
+    char key[256];
+    gpointer v;
+
+    if (!sample_thread(t->port, t->stack_lo, t->stack_hi, &pc, frames,
+                       &nframes)) {
+        t->failed++;
+        return;
+    }
+    t->samples++;
+    leaf = host_name(pc);
+    v = g_hash_table_lookup(t->leaf, leaf);
+    g_hash_table_insert(t->leaf, (gpointer)leaf,
+                        GUINT_TO_POINTER(GPOINTER_TO_UINT(v) + 1));
+
+    /* First caller that is a different function: shows where inlined or
+     * library work comes from. */
+    for (unsigned int i = 0; i < nframes && !caller; i++) {
+        const char *c = host_name(frames[i]);
+
+        if (c != leaf && strcmp(c, leaf)) {
+            caller = c;
+        }
+    }
+    g_snprintf(key, sizeof(key), "%s<-%s", leaf, caller ? caller : "?");
+    v = g_hash_table_lookup(t->pairs, key);
+    g_hash_table_replace(t->pairs, g_strdup(key),
+                         GUINT_TO_POINTER(GPOINTER_TO_UINT(v) + 1));
+}
+
+static void report_table(const char *label, const char *what, GHashTable *h,
+                         unsigned int total, unsigned int failed,
+                         unsigned int top)
+{
+    char line[2048];
+    size_t n;
+    GHashTableIter it;
+    gpointer k, v;
+    CallerCount *all = g_new(CallerCount, g_hash_table_size(h) + 1);
+    unsigned int used = 0;
+
+    g_hash_table_iter_init(&it, h);
+    while (g_hash_table_iter_next(&it, &k, &v)) {
+        all[used++] = (CallerCount){ k, GPOINTER_TO_UINT(v) };
+    }
+    qsort(all, used, sizeof(all[0]), by_caller_count);
+    n = g_snprintf(line, sizeof(line),
+                   "xemu_ios: thread-profile: %s %s samples=%u failed=%u |",
+                   label, what, total, failed);
+    for (unsigned int i = 0; i < used && i < top && n < sizeof(line) - 128;
+         i++) {
+        n += g_snprintf(line + n, sizeof(line) - n, " %s=%.1f%%",
+                        all[i].name, 100.0 * all[i].count / total);
+    }
+    fprintf(stderr, "%s\n", line);
+    g_free(all);
+}
+
+static void report_extra(void)
+{
+    int count = qatomic_load_acquire(&num_extra);
+
+    for (int i = 0; i < count; i++) {
+        ProfThread *t = &extra[i];
+
+        if (!t->samples) {
+            continue;
+        }
+        report_table(t->label, "functions", t->leaf, t->samples, t->failed,
+                     TOP_EXTRA);
+        report_table(t->label, "callers", t->pairs, t->samples, t->failed,
+                     12);
+        g_hash_table_remove_all(t->leaf);
+        g_hash_table_remove_all(t->pairs);
+        t->samples = t->failed = 0;
+    }
+}
+
 static void *sampler_thread(void *opaque)
 {
     int64_t window_start = g_get_monotonic_time();
@@ -503,8 +714,17 @@ static void *sampler_thread(void *opaque)
             }
         }
 
+        {
+            int count = qatomic_load_acquire(&num_extra);
+
+            for (int i = 0; i < count; i++) {
+                sample_extra(&extra[i]);
+            }
+        }
+
         if (g_get_monotonic_time() - window_start >= WINDOW_US) {
             report();
+            report_extra();
             window_start = g_get_monotonic_time();
         }
     }

@@ -22,4 +22,12 @@ void xemu_ios_tcg_profile_start(uintptr_t jit_lo, uintptr_t jit_hi,
                                                    void *buf, size_t len),
                                 void *opaque);
 
+/*
+ * Call from another thread (audio voice workers, the GPU command thread...)
+ * to have the same sampler profile it too: host functions only, logged as
+ * 'xemu_ios: thread-profile: LABEL'. Does nothing unless profiling is on
+ * (XEMU_IOS_TCG_PROFILE=1). Samples start once the vCPU profiler runs.
+ */
+void xemu_ios_profile_register_thread(const char *label);
+
 #endif
