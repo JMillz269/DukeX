@@ -119,11 +119,11 @@ struct SettingsView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 
-                Toggle(isOn: $store.nv2aFairLockEnabled) {
-                    Label("GPU: Fair Register Access", systemImage: "arrow.left.arrow.right")
+                Toggle(isOn: $store.presentUnlockedEnabled) {
+                    Label("GPU: Unlock While Presenting", systemImage: "arrow.left.arrow.right")
                 }
 
-                Text("On: the GPU command thread steps aside when the emulated CPU is waiting to read or write a graphics register, so the CPU stalls less. Off: the old behavior. Changes apply on the next launch.")
+                Text("On: while a frame waits to be shown (and for the GPU), the emulated CPU can still read and write graphics registers instead of stalling. Off: the old behavior. Changes apply on the next launch.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 

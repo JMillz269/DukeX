@@ -170,24 +170,16 @@ enum {
     IOS_LK_COUNT
 };
 void ios_nv2a_lock(QemuMutex *m, int site);
-void ios_nv2a_yield_to_mmio(PGRAPHState *pg);
 void ios_nv2a_pg_owner(int site);
 void ios_nv2a_pg_release(void);
 void ios_nv2a_hold_stat(int64_t held_ns);
 #define NV2A_MMIO_LOCK(m, site) ios_nv2a_lock((m), (site))
-#define NV2A_PG_MMIO_LOCK(pg, site)                  \
-    do {                                             \
-        qatomic_inc(&(pg)->mmio_waiters);            \
-        ios_nv2a_lock(&(pg)->lock, (site));          \
-        qatomic_dec(&(pg)->mmio_waiters);            \
-    } while (0)
-#define NV2A_YIELD_TO_MMIO(pg) ios_nv2a_yield_to_mmio(pg)
+#define NV2A_PG_MMIO_LOCK(pg, site) ios_nv2a_lock(&(pg)->lock, (site))
 #define NV2A_PG_OWNER(site) ios_nv2a_pg_owner(site)
 #define NV2A_PG_RELEASE() ios_nv2a_pg_release()
 #else
 #define NV2A_MMIO_LOCK(m, site) qemu_mutex_lock(m)
 #define NV2A_PG_MMIO_LOCK(pg, site) qemu_mutex_lock(&(pg)->lock)
-#define NV2A_YIELD_TO_MMIO(pg) do { } while (0)
 #define NV2A_PG_OWNER(site) do { } while (0)
 #define NV2A_PG_RELEASE() do { } while (0)
 #endif

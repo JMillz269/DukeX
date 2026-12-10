@@ -34,19 +34,6 @@ static struct {
 static uint64_t ios_hold_calls, ios_hold_ns, ios_hold_max_ns, ios_hold_over_1ms;
 static int64_t ios_lk_last_log_us;
 
-static uint64_t ios_yield_calls, ios_yield_spins;
-
-static bool ios_nv2a_fair_lock_enabled(void)
-{
-    static int cached = -1;
-
-    if (cached < 0) {
-        const char *v = getenv("XEMU_IOS_NV2A_FAIR_LOCK");
-        cached = !(v && v[0] == '0');
-    }
-    return cached;
-}
-
 static int ios_pg_owner_site;
 static int64_t ios_pg_owner_since_ns, ios_pg_last_release_ns;
 static unsigned ios_slow_logs;
@@ -89,32 +76,8 @@ static void ios_nv2a_lock_log(void)
     fprintf(stderr,
             "xemu_ios: nv2a-lock: (acquires/contended/wait/max)%s | "
             "pgraph_method holds=%" PRIu64 " total=%.1fms max=%.2fms"
-            " over_1ms=%" PRIu64 " yields=%" PRIu64 " yield_spins=%" PRIu64
-            " fair=%d\n",
-            buf, hc, hn / 1e6, hm / 1e6, ho,
-            qatomic_xchg(&ios_yield_calls, 0), qatomic_xchg(&ios_yield_spins, 0),
-            ios_nv2a_fair_lock_enabled());
-}
-
-/*
- * The PFIFO puller takes and drops the PGRAPH lock once per method (hundreds
- * of thousands of times a second).  pthread mutexes are not fair: it often
- * relocks before a woken guest MMIO thread can run, starving the vCPU for
- * milliseconds.  When an MMIO thread is waiting, step aside until it has
- * the lock (bounded).
- */
-void ios_nv2a_yield_to_mmio(PGRAPHState *pg)
-{
-    if (!qatomic_read(&pg->mmio_waiters) || !ios_nv2a_fair_lock_enabled()) {
-        return;
-    }
-    int i = 0;
-    while (qatomic_read(&pg->mmio_waiters) && i < 2000) {
-        sched_yield();
-        i++;
-    }
-    qatomic_inc(&ios_yield_calls);
-    qatomic_add(&ios_yield_spins, i);
+            " over_1ms=%" PRIu64 "\n",
+            buf, hc, hn / 1e6, hm / 1e6, ho);
 }
 
 static void ios_nv2a_lock_maybe_log(void)

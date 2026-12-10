@@ -180,6 +180,17 @@ static float display_aspect(unsigned int width, unsigned int height)
     return xemu_get_widescreen() ? 16.0f / 9.0f : 4.0f / 3.0f;
 }
 
+static bool present_unlocked(void)
+{
+    static int cached = -1;
+
+    if (cached < 0) {
+        const char *v = getenv("XEMU_IOS_PRESENT_UNLOCKED");
+        cached = !(v && v[0] == '0');
+    }
+    return cached;
+}
+
 static void pgraph_mtl_present(NV2AState *d)
 {
     PGRAPHState *pg = &d->pgraph;
@@ -192,6 +203,25 @@ static void pgraph_mtl_present(NV2AState *d)
     MtlImage *image = NULL;
     unsigned int width = 0, height = 0;
     bool from_vram = false;
+    bool unlock = present_unlocked();
+    bool wait_for_gpu = false;
+
+    /*
+     * Waiting for a free drawable can take most of a display refresh. The
+     * guest CPU reads and writes PGRAPH registers (its vblank interrupt
+     * handler does, 60 times a second), so do not hold pg->lock meanwhile.
+     * Only this (PFIFO) thread uses the Metal backend and frees surfaces, so
+     * nothing it relies on changes while the lock is dropped.
+     */
+    if (unlock) {
+        NV2A_PG_RELEASE();
+        qemu_mutex_unlock(&pg->lock);
+    }
+    void *drawable = mtl_backend_acquire_drawable(r->backend);
+    if (unlock) {
+        qemu_mutex_lock(&pg->lock);
+        NV2A_PG_OWNER(3);
+    }
 
     MtlSurface *surface = pgraph_mtl_surface_get_within(
         d, d->pcrtc.start + params.line_offset);
@@ -210,12 +240,27 @@ static void pgraph_mtl_present(NV2AState *d)
                      (unsigned)(d->pcrtc.start + params.line_offset), width,
                      height, from_vram ? "memory" : "target");
 
-    if (mtl_backend_present(r->backend, image, display_aspect(width, height))) {
+    if (mtl_backend_present_drawable(r->backend, drawable, image,
+                                     display_aspect(width, height),
+                                     &wait_for_gpu)) {
         r->stats.presents++;
         r->stats.vram_presents += from_vram;
         r->stats.blank_presents += image == NULL;
     } else {
         r->stats.failed_presents++;
+    }
+
+    /* The CPU still waits for the GPU here (unless frame ahead is on). */
+    if (wait_for_gpu) {
+        if (unlock) {
+            NV2A_PG_RELEASE();
+            qemu_mutex_unlock(&pg->lock);
+        }
+        mtl_backend_wait(r->backend);
+        if (unlock) {
+            qemu_mutex_lock(&pg->lock);
+            NV2A_PG_OWNER(3);
+        }
     }
 
     /* Includes the wait for a drawable and for the GPU */
@@ -247,6 +292,7 @@ static void pgraph_mtl_process_pending(NV2AState *d)
         qatomic_read(&d->pgraph.flush_pending)) {
         qemu_mutex_unlock(&d->pfifo.lock);
         qemu_mutex_lock(&d->pgraph.lock);
+        NV2A_PG_OWNER(4);
         if (qatomic_read(&r->downloads_pending)) {
             pgraph_mtl_process_pending_downloads(d);
         }
@@ -259,6 +305,7 @@ static void pgraph_mtl_process_pending(NV2AState *d)
         if (qatomic_read(&d->pgraph.flush_pending)) {
             pgraph_mtl_flush(d);
         }
+        NV2A_PG_RELEASE();
         qemu_mutex_unlock(&d->pgraph.lock);
         qemu_mutex_lock(&d->pfifo.lock);
     }

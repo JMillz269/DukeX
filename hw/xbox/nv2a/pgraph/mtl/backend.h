@@ -273,4 +273,16 @@ void mtl_backend_flush(MtlBackend *backend);
 /* Show an image (or black, if NULL) at the given aspect ratio. */
 bool mtl_backend_present(MtlBackend *backend, MtlImage *image, float aspect);
 
+/*
+ * The same in two steps, so the caller can drop locks while waiting.
+ * acquire_drawable blocks until the display has a free drawable (NULL if
+ * none). present_drawable draws into it, presents and commits, and consumes
+ * the drawable; *wait_for_gpu tells whether the caller must then call
+ * mtl_backend_wait() (true unless frame ahead is on).
+ */
+void *mtl_backend_acquire_drawable(MtlBackend *backend);
+bool mtl_backend_present_drawable(MtlBackend *backend, void *drawable,
+                                  MtlImage *image, float aspect,
+                                  bool *wait_for_gpu);
+
 #endif

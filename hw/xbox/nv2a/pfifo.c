@@ -219,7 +219,6 @@ static ssize_t pfifo_run_puller(NV2AState *d, uint32_t method_entry,
 
         NV2A_PG_RELEASE();
         qemu_mutex_unlock(&d->pgraph.lock);
-        NV2A_YIELD_TO_MMIO(&d->pgraph);
         qemu_mutex_lock(&d->pfifo.lock);
 
     } else if (method >= 0x100) {
@@ -259,7 +258,6 @@ static ssize_t pfifo_run_puller(NV2AState *d, uint32_t method_entry,
 #endif
         NV2A_PG_RELEASE();
         qemu_mutex_unlock(&d->pgraph.lock);
-        NV2A_YIELD_TO_MMIO(&d->pgraph);
         qemu_mutex_lock(&d->pfifo.lock);
     } else {
         assert(!"Unrecognized pfifo puller method");

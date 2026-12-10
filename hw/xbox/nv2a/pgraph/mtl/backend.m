@@ -1456,13 +1456,25 @@ static MTLViewport fit_viewport(double target_width, double target_height,
     return viewport;
 }
 
-bool mtl_backend_present(MtlBackend *backend, MtlImage *image, float aspect)
+void *mtl_backend_acquire_drawable(MtlBackend *backend)
 {
     @autoreleasepool {
         id<CAMetalDrawable> drawable = [backend->layer nextDrawable];
-        if (!drawable) {
-            return false;
-        }
+        return drawable ? (void *)[drawable retain] : NULL;
+    }
+}
+
+bool mtl_backend_present_drawable(MtlBackend *backend, void *handle,
+                                  MtlImage *image, float aspect,
+                                  bool *wait_for_gpu)
+{
+    *wait_for_gpu = false;
+    if (!handle) {
+        return false;
+    }
+
+    @autoreleasepool {
+        id<CAMetalDrawable> drawable = (id<CAMetalDrawable>)handle;
 
         id<MTLTexture> target = drawable.texture;
         MTLRenderPassDescriptor *pass =
@@ -1489,16 +1501,27 @@ bool mtl_backend_present(MtlBackend *backend, MtlImage *image, float aspect)
 
         [encoder endEncoding];
         [commands presentDrawable:drawable];
+        [drawable release];
 
         /*
-         * By default the CPU waits for the GPU here, as the Vulkan renderer
-         * does. With frame ahead, only the end of a guest frame waits.
+         * By default the CPU waits for the GPU after this, as the Vulkan
+         * renderer does (the caller does it). With frame ahead, only the end
+         * of a guest frame waits.
          */
-        if (backend->frame_ahead) {
-            mtl_backend_flush(backend);
-        } else {
-            mtl_backend_wait(backend);
-        }
+        mtl_backend_flush(backend);
+        *wait_for_gpu = !backend->frame_ahead;
         return true;
     }
+}
+
+bool mtl_backend_present(MtlBackend *backend, MtlImage *image, float aspect)
+{
+    bool wait_for_gpu;
+    bool ok = mtl_backend_present_drawable(
+        backend, mtl_backend_acquire_drawable(backend), image, aspect,
+        &wait_for_gpu);
+    if (wait_for_gpu) {
+        mtl_backend_wait(backend);
+    }
+    return ok;
 }
