@@ -1061,9 +1061,7 @@ extension EmulatorCoreRuntime {
 
     fileprivate static func coreEnvironmentSnapshot() -> [String: String] {
         var result: [String: String] = [:]
-        guard var pointer = environ else {
-            return result
-        }
+        var pointer = environ
         while let entry = pointer.pointee {
             let item = String(cString: entry)
             if let equals = item.firstIndex(of: "=") {
