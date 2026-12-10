@@ -195,16 +195,59 @@ static const char *own_or_jit_name(uintptr_t pc)
     return name;
 }
 
+/* Lock and wait wrappers: report who called them as well. */
+static bool is_wait_wrapper(const char *name)
+{
+    static const char *const prefixes[] = {
+        "_qemu_mutex_lock", "_qemu_rec_mutex_lock", "_qemu_mutex_unlock",
+        "_bql_lock", "_bql_unlock", "_qemu_cond_", "_qemu_sem_",
+        "_qemu_event_", "_qemu_lockcnt_", "_qemu_mutex_trylock",
+    };
+
+    for (size_t i = 0; i < G_N_ELEMENTS(prefixes); i++) {
+        if (g_str_has_prefix(name, prefixes[i]) ||
+            g_str_has_prefix(name, prefixes[i] + 1)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void add_sys_caller(const char *leaf, const uintptr_t *frames,
                            unsigned int nframes)
 {
     char key[256];
-    const char *caller = NULL;
+    const char *chain[4];
+    unsigned int depth = 0, real = 0;
+    int len;
 
-    for (unsigned int i = 0; i < nframes && !caller; i++) {
-        caller = own_or_jit_name(frames[i]);
+    /*
+     * First own/JIT frame, then keep going past lock wrappers until two
+     * callers that are not wrappers have been found.
+     */
+    for (unsigned int i = 0; i < nframes && depth < G_N_ELEMENTS(chain) &&
+                             real < 2; i++) {
+        const char *name = own_or_jit_name(frames[i]);
+
+        if (!name || (depth && !strcmp(name, chain[depth - 1]))) {
+            continue;
+        }
+        if (depth == 0 && !is_wait_wrapper(name)) {
+            chain[depth++] = name;
+            break;
+        }
+        chain[depth++] = name;
+        if (!is_wait_wrapper(name)) {
+            real++;
+        }
     }
-    g_snprintf(key, sizeof(key), "%s<-%s", leaf, caller ? caller : "?");
+    len = g_snprintf(key, sizeof(key), "%s", leaf);
+    if (!depth) {
+        g_strlcat(key, "<-?", sizeof(key));
+    }
+    for (unsigned int i = 0; i < depth && len < (int)sizeof(key); i++) {
+        len += g_snprintf(key + len, sizeof(key) - len, "<-%s", chain[i]);
+    }
     if (!sys_callers) {
         sys_callers = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     }

@@ -441,17 +441,30 @@ static struct {
     int64_t last_log_us;
 } fx87_stats;
 
-static bool fx87_enabled(void)
-{
-    static int cached = -1;
+/* -1 until read; bit 0: fast path on; bit 1: statistics (profiler on). */
+static int fx87_mode = -1;
 
-    if (unlikely(cached < 0)) {
-        const char *v = getenv("XEMU_IOS_FAST_X87");
-        cached = !(v && v[0] == '0');
-        fprintf(stderr, "xemu_ios: x87: fast path %s\n",
-                cached ? "on" : "off");
+static void fx87_init(void)
+{
+    const char *v = getenv("XEMU_IOS_FAST_X87");
+    const char *p = getenv("XEMU_IOS_TCG_PROFILE");
+
+    fx87_mode = (!(v && v[0] == '0') ? 1 : 0) | (p && p[0] == '1' ? 2 : 0);
+    fprintf(stderr, "xemu_ios: x87: fast path %s, stats %s\n",
+            fx87_mode & 1 ? "on" : "off", fx87_mode & 2 ? "on" : "off");
+}
+
+static inline bool fx87_enabled(void)
+{
+    if (unlikely(fx87_mode < 0)) {
+        fx87_init();
     }
-    return cached;
+    return fx87_mode & 1;
+}
+
+static inline bool fx87_stats_on(void)
+{
+    return fx87_mode & 2;
 }
 
 static void fx87_log(void)
@@ -482,6 +495,9 @@ static void fx87_log(void)
 
 static inline void fx87_count(int kind, bool fast)
 {
+    if (!fx87_stats_on()) {
+        return;
+    }
     if (fast) {
         fx87_stats.fast[kind]++;
     } else {
@@ -493,7 +509,7 @@ static inline void fx87_count(int kind, bool fast)
 }
 
 /* What merge_exception_flags() does when only "inexact" can be raised. */
-static inline void fx87_done(CPUX86State *env, bool inexact)
+static inline QEMU_ALWAYS_INLINE void fx87_done(CPUX86State *env, bool inexact)
 {
     if (inexact) {
         env->fp_status.float_exception_flags |= float_flag_inexact;
@@ -501,7 +517,7 @@ static inline void fx87_done(CPUX86State *env, bool inexact)
     fpu_set_exception(env, inexact ? FPUS_PE : 0);
 }
 
-static inline bool fx87_try_arith(CPUX86State *env, FX87Op op,
+static inline QEMU_ALWAYS_INLINE bool fx87_try_arith(CPUX86State *env, FX87Op op,
                                   floatx80 a, floatx80 b, floatx80 *res)
 {
     bool inexact;
@@ -509,10 +525,12 @@ static inline bool fx87_try_arith(CPUX86State *env, FX87Op op,
     if (!fx87_enabled()) {
         return false;
     }
-    if (env->fpuc & FPU_RC_MASK) {
-        fx87_stats.rc_other++;
-    } else {
-        fx87_stats.pc[(env->fpuc >> 8) & 3]++;
+    if (fx87_stats_on()) {
+        if (env->fpuc & FPU_RC_MASK) {
+            fx87_stats.rc_other++;
+        } else {
+            fx87_stats.pc[(env->fpuc >> 8) & 3]++;
+        }
     }
     if (fx87_arith(op, a, b, env->fpuc, res, &inexact)) {
         fx87_done(env, inexact);
@@ -523,7 +541,7 @@ static inline bool fx87_try_arith(CPUX86State *env, FX87Op op,
     return false;
 }
 
-static inline bool fx87_try_compare(CPUX86State *env, floatx80 a, floatx80 b,
+static inline QEMU_ALWAYS_INLINE bool fx87_try_compare(CPUX86State *env, floatx80 a, floatx80 b,
                                     int *rel)
 {
     if (!fx87_enabled()) {
@@ -544,7 +562,7 @@ static inline bool fx87_try_compare(CPUX86State *env, floatx80 a, floatx80 b,
  * does not do, so for m64 loads under PC=24/53 this path follows the
  * hardware rather than softfloat.
  */
-static inline bool fx87_try_load32(CPUX86State *env, uint32_t v,
+static inline QEMU_ALWAYS_INLINE bool fx87_try_load32(CPUX86State *env, uint32_t v,
                                    floatx80 *out)
 {
     if (!fx87_enabled()) {
@@ -559,7 +577,7 @@ static inline bool fx87_try_load32(CPUX86State *env, uint32_t v,
     return false;
 }
 
-static inline bool fx87_try_load64(CPUX86State *env, uint64_t v,
+static inline QEMU_ALWAYS_INLINE bool fx87_try_load64(CPUX86State *env, uint64_t v,
                                    floatx80 *out)
 {
     if (!fx87_enabled()) {
@@ -574,7 +592,7 @@ static inline bool fx87_try_load64(CPUX86State *env, uint64_t v,
     return false;
 }
 
-static inline bool fx87_try_store32(CPUX86State *env, floatx80 a,
+static inline QEMU_ALWAYS_INLINE bool fx87_try_store32(CPUX86State *env, floatx80 a,
                                     uint32_t *out)
 {
     bool inexact;
@@ -591,7 +609,7 @@ static inline bool fx87_try_store32(CPUX86State *env, floatx80 a,
     return false;
 }
 
-static inline bool fx87_try_store64(CPUX86State *env, floatx80 a,
+static inline QEMU_ALWAYS_INLINE bool fx87_try_store64(CPUX86State *env, floatx80 a,
                                     uint64_t *out)
 {
     if (!fx87_enabled()) {

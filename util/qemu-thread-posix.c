@@ -24,6 +24,174 @@
 
 static bool name_threads;
 
+#ifdef CONFIG_IOS
+/*
+ * BQL statistics, only while the CPU profiler is on (XEMU_IOS_TCG_PROFILE=1):
+ * who waits for the BQL and how long, who holds it and how long, and which
+ * holder was last before each wait.  Tables are only changed while the BQL
+ * is held, so they need no lock of their own.
+ */
+#include <pthread.h>
+#include "qemu/timer.h"
+
+int qemu_ios_bql_stats;
+
+/* Called when the BQL is created (after the app has set the environment). */
+void qemu_ios_bql_stats_setup(void)
+{
+    const char *v = getenv("XEMU_IOS_TCG_PROFILE");
+
+    qemu_ios_bql_stats = v && v[0] == '1';
+}
+
+typedef struct IosBqlSite {
+    const char *file;
+    int line;
+    char thread[24];
+    uint64_t n;
+    int64_t total_ns;
+    int64_t max_ns;
+} IosBqlSite;
+
+#define IOS_BQL_SITES 64
+#define IOS_BQL_WAIT_NS 20000 /* a wait longer than this counts as contended */
+
+static IosBqlSite ios_bql_waits[IOS_BQL_SITES];
+static IosBqlSite ios_bql_holds[IOS_BQL_SITES];
+static IosBqlSite ios_bql_blamed[IOS_BQL_SITES];
+static unsigned int ios_bql_dropped;
+
+static struct {
+    const char *file;
+    int line;
+    char thread[24];
+    int64_t since_ns;
+} ios_bql_holder;
+
+static int64_t ios_bql_last_log_ns;
+static __thread int64_t ios_bql_lock_start_ns;
+static __thread char ios_bql_tname[24];
+
+static const char *ios_bql_thread_name(void)
+{
+    if (!ios_bql_tname[0]) {
+        pthread_getname_np(pthread_self(), ios_bql_tname,
+                           sizeof(ios_bql_tname));
+        if (!ios_bql_tname[0]) {
+            snprintf(ios_bql_tname, sizeof(ios_bql_tname), "%p",
+                     (void *)pthread_self());
+        }
+    }
+    return ios_bql_tname;
+}
+
+static void ios_bql_add(IosBqlSite *table, const char *file, int line,
+                        const char *thread, int64_t ns)
+{
+    for (int i = 0; i < IOS_BQL_SITES; i++) {
+        IosBqlSite *e = &table[i];
+
+        if (!e->file) {
+            e->file = file;
+            e->line = line;
+            g_strlcpy(e->thread, thread, sizeof(e->thread));
+        } else if (e->file != file || e->line != line ||
+                   strcmp(e->thread, thread)) {
+            continue;
+        }
+        e->n++;
+        e->total_ns += ns;
+        if (ns > e->max_ns) {
+            e->max_ns = ns;
+        }
+        return;
+    }
+    ios_bql_dropped++;
+}
+
+static int ios_bql_by_total(const void *a, const void *b)
+{
+    int64_t x = ((const IosBqlSite *)a)->total_ns;
+    int64_t y = ((const IosBqlSite *)b)->total_ns;
+
+    return x < y ? 1 : x > y ? -1 : 0;
+}
+
+static void ios_bql_report(const char *what, IosBqlSite *table)
+{
+    char line[2048];
+    size_t n;
+
+    qsort(table, IOS_BQL_SITES, sizeof(table[0]), ios_bql_by_total);
+    n = snprintf(line, sizeof(line), "xemu_ios: bql %s:", what);
+    for (int i = 0; i < 8 && table[i].file && n < sizeof(line) - 160; i++) {
+        const char *base = strrchr(table[i].file, '/');
+
+        n += snprintf(line + n, sizeof(line) - n,
+                      " %s@%s:%d n=%" PRIu64 " total=%.1fms max=%.2fms",
+                      table[i].thread, base ? base + 1 : table[i].file,
+                      table[i].line, table[i].n, table[i].total_ns / 1e6,
+                      table[i].max_ns / 1e6);
+    }
+    fprintf(stderr, "%s\n", line);
+    memset(table, 0, sizeof(IosBqlSite) * IOS_BQL_SITES);
+}
+
+void qemu_ios_bql_pre_lock(void)
+{
+    ios_bql_lock_start_ns = get_clock();
+}
+
+void qemu_ios_bql_post_lock(const char *file, int line)
+{
+    int64_t now = get_clock();
+    const char *thread = ios_bql_thread_name();
+
+    /* Zero after a condition-variable wait: that is not a lock wait. */
+    if (ios_bql_lock_start_ns) {
+        int64_t waited = now - ios_bql_lock_start_ns;
+
+        ios_bql_lock_start_ns = 0;
+        if (waited >= IOS_BQL_WAIT_NS) {
+            ios_bql_add(ios_bql_waits, file, line, thread, waited);
+            if (ios_bql_holder.file) {
+                ios_bql_add(ios_bql_blamed, ios_bql_holder.file,
+                            ios_bql_holder.line, ios_bql_holder.thread,
+                            waited);
+            }
+        }
+    }
+    ios_bql_holder.file = file;
+    ios_bql_holder.line = line;
+    g_strlcpy(ios_bql_holder.thread, thread, sizeof(ios_bql_holder.thread));
+    ios_bql_holder.since_ns = now;
+}
+
+void qemu_ios_bql_pre_unlock(void)
+{
+    int64_t now = get_clock();
+
+    ios_bql_lock_start_ns = 0;
+    if (ios_bql_holder.file) {
+        ios_bql_add(ios_bql_holds, ios_bql_holder.file, ios_bql_holder.line,
+                    ios_bql_holder.thread, now - ios_bql_holder.since_ns);
+    }
+    if (now - ios_bql_last_log_ns >= 5 * NANOSECONDS_PER_SECOND) {
+        if (ios_bql_last_log_ns) {
+            ios_bql_report("waits (contended, by waiter)", ios_bql_waits);
+            ios_bql_report("holds (by holder)", ios_bql_holds);
+            ios_bql_report("waits (by last holder)", ios_bql_blamed);
+            if (ios_bql_dropped) {
+                fprintf(stderr, "xemu_ios: bql: %u samples not recorded "
+                        "(site table full)\n", ios_bql_dropped);
+                ios_bql_dropped = 0;
+            }
+        }
+        ios_bql_last_log_ns = now;
+    }
+}
+#endif
+
 void qemu_thread_naming(bool enable)
 {
     name_threads = enable;

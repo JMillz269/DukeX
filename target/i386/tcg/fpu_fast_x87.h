@@ -55,7 +55,7 @@ static inline uint64_t fx87_double_to_bits(double d)
 }
 
 /* Exact floatx80 -> double for zeros and normals of at most 53 bits. */
-static inline bool fx87_to_double(floatx80 a, double *out)
+static inline QEMU_ALWAYS_INLINE bool fx87_to_double(floatx80 a, double *out)
 {
     uint64_t m = a.low;
     unsigned e = a.high & 0x7fff;
@@ -110,7 +110,7 @@ static inline bool fx87_range_ok(double r)
  * a op b under the control word fpuc.  On success stores the result and
  * whether it was rounded (precision exception) and returns true.
  */
-static inline bool fx87_arith(FX87Op op, floatx80 a, floatx80 b,
+static inline QEMU_ALWAYS_INLINE bool fx87_arith(FX87Op op, floatx80 a, floatx80 b,
                               uint16_t fpuc, floatx80 *res, bool *inexact)
 {
 #ifdef __clang__
@@ -202,7 +202,7 @@ static inline bool fx87_is_plain(floatx80 a)
 }
 
 /* Ordered comparison of plain values: -1, 0, 1 like FloatRelation. */
-static inline bool fx87_compare(floatx80 a, floatx80 b, int *rel)
+static inline QEMU_ALWAYS_INLINE bool fx87_compare(floatx80 a, floatx80 b, int *rel)
 {
     bool na, nb, za, zb;
     unsigned ea, eb;

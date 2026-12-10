@@ -69,6 +69,10 @@
 /* The Big QEMU Lock (BQL) */
 static QemuMutex bql;
 
+#ifdef CONFIG_IOS
+void qemu_ios_bql_stats_setup(void); /* util/qemu-thread-posix.c */
+#endif
+
 /*
  * The chosen accelerator is supposed to register this.
  */
@@ -430,6 +434,9 @@ void qemu_init_cpu_loop(void)
     qemu_cond_init(&qemu_cpu_cond);
     qemu_cond_init(&qemu_pause_cond);
     qemu_mutex_init(&bql);
+#ifdef CONFIG_IOS
+    qemu_ios_bql_stats_setup();
+#endif
 
     qemu_thread_get_self(&io_thread);
 }
