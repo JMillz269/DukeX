@@ -6,6 +6,8 @@
 #ifndef XEMU_IOS_EXEC_STATS_H
 #define XEMU_IOS_EXEC_STATS_H
 
+#include "qemu/atomic.h"
+
 #ifdef CONFIG_IOS
 typedef struct XemuIosExecStats {
     uint64_t tb_exec;          /* TBs entered from cpu_exec_loop */
@@ -26,6 +28,81 @@ extern XemuIosExecStats xemu_ios_exec_stats;
 extern bool xemu_ios_exec_stats_on;
 
 void xemu_ios_exec_stats_report(double seconds);
+
+/*
+ * Device access and timer counters (util/qemu-thread-posix.c), on while
+ * the profiler is on: which MemoryRegions are read/written how often, from
+ * the vCPU or not, with or without the BQL held; and which timer callbacks
+ * run how often.
+ */
+#define XEMU_IOS_IO_SLOTS 128
+#define XEMU_IOS_TIMER_SLOTS 64
+
+typedef struct XemuIosIoStat {
+    void *mr;
+    const char *name;
+    uint64_t reads, writes, vcpu, nolock;
+} XemuIosIoStat;
+
+typedef struct XemuIosTimerStat {
+    void *cb;
+    uint64_t count;
+} XemuIosTimerStat;
+
+extern int xemu_ios_dev_stats_on;
+extern XemuIosIoStat xemu_ios_io_stats[XEMU_IOS_IO_SLOTS];
+extern XemuIosTimerStat xemu_ios_timer_stats[XEMU_IOS_TIMER_SLOTS];
+
+static inline void xemu_ios_count_io(void *mr, const char *name, bool write,
+                                     bool vcpu, bool locked)
+{
+    unsigned h = ((uintptr_t)mr >> 6) & (XEMU_IOS_IO_SLOTS - 1);
+
+    for (unsigned i = 0; i < XEMU_IOS_IO_SLOTS; i++) {
+        XemuIosIoStat *e = &xemu_ios_io_stats[(h + i) & (XEMU_IOS_IO_SLOTS - 1)];
+        void *k = qatomic_read(&e->mr);
+
+        if (!k) {
+            k = qatomic_cmpxchg(&e->mr, NULL, mr);
+            if (!k) {
+                e->name = name;
+                k = mr;
+            }
+        }
+        if (k == mr) {
+            if (write) {
+                e->writes++;
+            } else {
+                e->reads++;
+            }
+            e->vcpu += vcpu;
+            e->nolock += !locked;
+            return;
+        }
+    }
+}
+
+static inline void xemu_ios_count_timer(void *cb)
+{
+    unsigned h = ((uintptr_t)cb >> 4) & (XEMU_IOS_TIMER_SLOTS - 1);
+
+    for (unsigned i = 0; i < XEMU_IOS_TIMER_SLOTS; i++) {
+        XemuIosTimerStat *e =
+            &xemu_ios_timer_stats[(h + i) & (XEMU_IOS_TIMER_SLOTS - 1)];
+        void *k = qatomic_read(&e->cb);
+
+        if (!k) {
+            k = qatomic_cmpxchg(&e->cb, NULL, cb);
+            if (!k) {
+                k = cb;
+            }
+        }
+        if (k == cb) {
+            e->count++;
+            return;
+        }
+    }
+}
 
 #define XEMU_IOS_EXEC_STAT(field) do {              \
         if (unlikely(xemu_ios_exec_stats_on)) {     \

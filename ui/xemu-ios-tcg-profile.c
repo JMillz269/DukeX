@@ -401,6 +401,74 @@ static void report_cc_blocks(unsigned int total)
     cc_samples = 0;
 }
 
+/* Device accesses and timer callbacks (counted in memory.c/qemu-timer.c). */
+static int by_io_total(const void *a, const void *b)
+{
+    const XemuIosIoStat *x = a, *y = b;
+    uint64_t tx = x->reads + x->writes, ty = y->reads + y->writes;
+
+    return tx < ty ? 1 : tx > ty ? -1 : 0;
+}
+
+static int by_timer_count(const void *a, const void *b)
+{
+    const XemuIosTimerStat *x = a, *y = b;
+
+    return x->count < y->count ? 1 : x->count > y->count ? -1 : 0;
+}
+
+static void report_devices(double seconds)
+{
+    static XemuIosIoStat io[XEMU_IOS_IO_SLOTS];
+    static XemuIosTimerStat tm[XEMU_IOS_TIMER_SLOTS];
+    char line[2048];
+    size_t n;
+    unsigned int nio = 0, ntm = 0;
+
+    for (unsigned int i = 0; i < XEMU_IOS_IO_SLOTS; i++) {
+        XemuIosIoStat *e = &xemu_ios_io_stats[i];
+
+        if (qatomic_read(&e->mr) && (e->reads || e->writes)) {
+            io[nio++] = *e;
+        }
+        e->reads = e->writes = e->vcpu = e->nolock = 0;
+    }
+    for (unsigned int i = 0; i < XEMU_IOS_TIMER_SLOTS; i++) {
+        XemuIosTimerStat *e = &xemu_ios_timer_stats[i];
+
+        if (qatomic_read(&e->cb) && e->count) {
+            tm[ntm++] = *e;
+        }
+        e->count = 0;
+    }
+    qsort(io, nio, sizeof(io[0]), by_io_total);
+    n = g_snprintf(line, sizeof(line), "xemu_ios: io:");
+    for (unsigned int i = 0; i < nio && i < 14 && n < sizeof(line) - 120; i++) {
+        uint64_t total = io[i].reads + io[i].writes;
+
+        n += g_snprintf(line + n, sizeof(line) - n,
+                        " %s r=%.0f/s w=%.0f/s vcpu=%.0f%% nobql=%.0f%%",
+                        io[i].name ? io[i].name : "?", io[i].reads / seconds,
+                        io[i].writes / seconds, 100.0 * io[i].vcpu / total,
+                        100.0 * io[i].nolock / total);
+    }
+    fprintf(stderr, "%s\n", line);
+
+    qsort(tm, ntm, sizeof(tm[0]), by_timer_count);
+    n = g_snprintf(line, sizeof(line), "xemu_ios: timers:");
+    for (unsigned int i = 0; i < ntm && i < 12 && n < sizeof(line) - 100; i++) {
+        const char *sym = find_symbol((uintptr_t)tm[i].cb);
+        Dl_info info;
+
+        if (!sym && dladdr(tm[i].cb, &info) && info.dli_sname) {
+            sym = info.dli_sname;
+        }
+        n += g_snprintf(line + n, sizeof(line) - n, " %s=%.0f/s",
+                        sym ? sym : "?", tm[i].count / seconds);
+    }
+    fprintf(stderr, "%s\n", line);
+}
+
 static void add_guest(uint64_t pc)
 {
     uint64_t page = pc >> 12;
@@ -533,6 +601,7 @@ static void report(void)
     report_sys_callers(samples);
     report_cc_blocks(samples);
     xemu_ios_exec_stats_report(WINDOW_US / 1e6);
+    report_devices(WINDOW_US / 1e6);
 
     for (unsigned int i = 0; i < guest_used && i < 2; i++) {
         dump_page_once(top_guest[i].page, 100.0 * top_guest[i].count / samples);

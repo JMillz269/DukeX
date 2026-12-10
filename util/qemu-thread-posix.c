@@ -33,8 +33,12 @@ static bool name_threads;
  */
 #include <pthread.h>
 #include "qemu/timer.h"
+#include "qemu/xemu-ios-exec-stats.h"
 
 int qemu_ios_bql_stats;
+int xemu_ios_dev_stats_on;
+XemuIosIoStat xemu_ios_io_stats[XEMU_IOS_IO_SLOTS];
+XemuIosTimerStat xemu_ios_timer_stats[XEMU_IOS_TIMER_SLOTS];
 #ifdef PTHREAD_MUTEX_POLICY_FIRSTFIT_NP
 static bool qemu_ios_firstfit_mutex(void);
 #endif
@@ -45,6 +49,7 @@ void qemu_ios_bql_stats_setup(void)
     const char *v = getenv("XEMU_IOS_TCG_PROFILE");
 
     qemu_ios_bql_stats = v && v[0] == '1';
+    xemu_ios_dev_stats_on = qemu_ios_bql_stats;
 #ifdef PTHREAD_MUTEX_POLICY_FIRSTFIT_NP
     fprintf(stderr, "xemu_ios: mutex policy: %s\n",
             qemu_ios_firstfit_mutex() ? "first-fit" : "default (fair-share)");
@@ -68,6 +73,9 @@ typedef struct IosBqlSite {
 static IosBqlSite ios_bql_waits[IOS_BQL_SITES];
 static IosBqlSite ios_bql_holds[IOS_BQL_SITES];
 static IosBqlSite ios_bql_blamed[IOS_BQL_SITES];
+/* every acquisition, by thread, whatever the wait (n = acquisitions) */
+static IosBqlSite ios_bql_all[IOS_BQL_SITES];
+static const char ios_bql_all_file[] = "all";
 static unsigned int ios_bql_dropped;
 
 static struct {
@@ -161,6 +169,7 @@ void qemu_ios_bql_post_lock(const char *file, int line)
         int64_t waited = now - ios_bql_lock_start_ns;
 
         ios_bql_lock_start_ns = 0;
+        ios_bql_add(ios_bql_all, ios_bql_all_file, 0, thread, waited);
         if (waited >= IOS_BQL_WAIT_NS) {
             ios_bql_add(ios_bql_waits, file, line, thread, waited);
             if (ios_bql_holder.file) {
@@ -190,6 +199,8 @@ void qemu_ios_bql_pre_unlock(void)
             ios_bql_report("waits over 2us (by waiter)", ios_bql_waits);
             ios_bql_report("holds (by holder)", ios_bql_holds);
             ios_bql_report("waits (by last holder)", ios_bql_blamed);
+            ios_bql_report("all lock calls incl. uncontended (by thread)",
+                           ios_bql_all);
             if (ios_bql_dropped) {
                 fprintf(stderr, "xemu_ios: bql: %u samples not recorded "
                         "(site table full)\n", ios_bql_dropped);

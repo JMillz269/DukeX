@@ -14,6 +14,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/xemu-ios-exec-stats.h"
 #include "qemu/log.h"
 #include "qapi/error.h"
 #include "system/memory.h"
@@ -1477,6 +1478,12 @@ MemTxResult memory_region_dispatch_read(MemoryRegion *mr,
                                            mr->alias_offset + addr,
                                            pval, op, attrs);
     }
+#ifdef CONFIG_IOS
+    if (unlikely(xemu_ios_dev_stats_on)) {
+        xemu_ios_count_io(mr, mr->name, false, current_cpu != NULL,
+                          bql_locked());
+    }
+#endif
     if (!memory_region_access_valid(mr, addr, size, false, attrs)) {
         *pval = unassigned_mem_read(mr, addr, size);
         return MEMTX_DECODE_ERROR;
@@ -1526,6 +1533,12 @@ MemTxResult memory_region_dispatch_write(MemoryRegion *mr,
                                             mr->alias_offset + addr,
                                             data, op, attrs);
     }
+#ifdef CONFIG_IOS
+    if (unlikely(xemu_ios_dev_stats_on)) {
+        xemu_ios_count_io(mr, mr->name, true, current_cpu != NULL,
+                          bql_locked());
+    }
+#endif
     if (!memory_region_access_valid(mr, addr, size, true, attrs)) {
         unassigned_mem_write(mr, addr, data, size);
         return MEMTX_DECODE_ERROR;
