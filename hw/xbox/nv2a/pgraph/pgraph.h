@@ -139,6 +139,7 @@ typedef struct PGRAPHRenderer {
 typedef struct PGRAPHState {
     QemuMutex lock;
     QemuMutex renderer_lock;
+    int mmio_waiters; /* guest MMIO threads waiting for 'lock' (iOS fairness) */
 
     uint32_t pending_interrupts;
     uint32_t enabled_interrupts;

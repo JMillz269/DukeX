@@ -48,7 +48,7 @@ uint64_t pgraph_read(void *opaque, hwaddr addr, unsigned int size)
     NV2AState *d = (NV2AState *)opaque;
     PGRAPHState *pg = &d->pgraph;
 
-    NV2A_MMIO_LOCK(&pg->lock, IOS_LK_PGRAPH_R);
+    NV2A_PG_MMIO_LOCK(pg, IOS_LK_PGRAPH_R);
 
     uint64_t r = 0;
     switch (addr) {
@@ -113,7 +113,7 @@ void pgraph_write(void *opaque, hwaddr addr, uint64_t val, unsigned int size)
 #endif
 
     NV2A_MMIO_LOCK(&d->pfifo.lock, IOS_LK_PGRAPH_W_PFIFO); // FIXME: Factor out fifo lock here
-    NV2A_MMIO_LOCK(&pg->lock, IOS_LK_PGRAPH_W_PGRAPH);
+    NV2A_PG_MMIO_LOCK(pg, IOS_LK_PGRAPH_W_PGRAPH);
 
     switch (addr) {
     case NV_PGRAPH_INTR:

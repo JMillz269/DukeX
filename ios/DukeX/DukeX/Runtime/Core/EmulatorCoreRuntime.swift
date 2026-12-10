@@ -605,6 +605,8 @@ final class EmulatorCoreRuntime: ObservableObject {
             UserDefaults.standard.object(forKey: EmulatorFileStore.audioFastRamEnabledKey) as? Bool ?? true
         let spinYield =
             UserDefaults.standard.object(forKey: EmulatorFileStore.spinYieldEnabledKey) as? Bool ?? true
+        let nv2aFairLock =
+            UserDefaults.standard.object(forKey: EmulatorFileStore.nv2aFairLockEnabledKey) as? Bool ?? true
         let effectivePresentFPS = forceThirtyFPSLock ? "30" : presentPacingMode.presentFPS
         let effectivePresentMode = forceThirtyFPSLock ? "fifo" : presentPacingMode.vulkanPresentMode
         let effectiveDisplaySync = forceThirtyFPSLock ? true : presentPacingMode.displaySyncEnabled
@@ -642,6 +644,7 @@ final class EmulatorCoreRuntime: ObservableObject {
             ("XEMU_IOS_TCG_PROFILE", tcgProfile ? "1" : "0"),
             ("XEMU_IOS_AUDIO_FAST_RAM", audioFastRam ? "1" : "0"),
             ("XEMU_IOS_SPIN_YIELD", spinYield ? "1" : "0"),
+            ("XEMU_IOS_NV2A_FAIR_LOCK", nv2aFairLock ? "1" : "0"),
             ("XEMU_IOS_DISABLE_SHADER_DEPTH", "1"),
             ("XEMU_IOS_STRICT_SURFACE_TEXTURE_FORMATS", "0"),
             ("XEMU_IOS_FALLBACK_GENERATION_FILTER", "1"),

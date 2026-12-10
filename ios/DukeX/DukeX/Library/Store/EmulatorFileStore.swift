@@ -111,6 +111,11 @@ final class EmulatorFileStore: ObservableObject {
             UserDefaults.standard.set(audioFastRamEnabled, forKey: Self.audioFastRamEnabledKey)
         }
     }
+    @Published var nv2aFairLockEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(nv2aFairLockEnabled, forKey: Self.nv2aFairLockEnabledKey)
+        }
+    }
     @Published var spinYieldEnabled: Bool {
         didSet {
             UserDefaults.standard.set(spinYieldEnabled, forKey: Self.spinYieldEnabledKey)
@@ -231,6 +236,7 @@ final class EmulatorFileStore: ObservableObject {
     static let tcgProfileEnabledKey = "DukeXTCGProfileEnabled"
     static let audioFastRamEnabledKey = "DukeXAudioFastRamEnabled"
     static let spinYieldEnabledKey = "DukeXSpinYieldEnabled"
+    static let nv2aFairLockEnabledKey = "DukeXNV2AFairLockEnabled"
     static let xboxCameraPeripheralAvailable = false
     static let xboxCameraPeripheralEnabledKey = "DukeXXboxCameraPeripheralEnabled"
     static let xboxHeadsetMicPeripheralEnabledKey = "DukeXXboxHeadsetMicPeripheralEnabled"
@@ -394,6 +400,7 @@ final class EmulatorFileStore: ObservableObject {
         tcgProfileEnabled = UserDefaults.standard.bool(forKey: Self.tcgProfileEnabledKey)
         audioFastRamEnabled = UserDefaults.standard.object(forKey: Self.audioFastRamEnabledKey) as? Bool ?? true
         spinYieldEnabled = UserDefaults.standard.object(forKey: Self.spinYieldEnabledKey) as? Bool ?? true
+        nv2aFairLockEnabled = UserDefaults.standard.object(forKey: Self.nv2aFairLockEnabledKey) as? Bool ?? true
         let effectiveXboxCameraPeripheralEnabled = Self.xboxCameraPeripheralAvailable
             && (UserDefaults.standard.object(forKey: Self.xboxCameraPeripheralEnabledKey) as? Bool ?? false)
         xboxCameraPeripheralEnabled = effectiveXboxCameraPeripheralEnabled

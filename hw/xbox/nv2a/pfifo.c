@@ -217,6 +217,7 @@ static ssize_t pfifo_run_puller(NV2AState *d, uint32_t method_entry,
         }
 
         qemu_mutex_unlock(&d->pgraph.lock);
+        NV2A_YIELD_TO_MMIO(&d->pgraph);
         qemu_mutex_lock(&d->pfifo.lock);
 
     } else if (method >= 0x100) {
@@ -254,6 +255,7 @@ static ssize_t pfifo_run_puller(NV2AState *d, uint32_t method_entry,
         ios_nv2a_hold_stat(qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - ios_hold_t0);
 #endif
         qemu_mutex_unlock(&d->pgraph.lock);
+        NV2A_YIELD_TO_MMIO(&d->pgraph);
         qemu_mutex_lock(&d->pfifo.lock);
     } else {
         assert(!"Unrecognized pfifo puller method");

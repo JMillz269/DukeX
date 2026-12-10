@@ -119,6 +119,14 @@ struct SettingsView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 
+                Toggle(isOn: $store.nv2aFairLockEnabled) {
+                    Label("GPU: Fair Register Access", systemImage: "arrow.left.arrow.right")
+                }
+
+                Text("On: the GPU command thread steps aside when the emulated CPU is waiting to read or write a graphics register, so the CPU stalls less. Off: the old behavior. Changes apply on the next launch.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
                 Toggle(isOn: $store.tcgProfileEnabled) {
                     Label("CPU: Profile Emulation (Test)", systemImage: "chart.bar")
                 }
