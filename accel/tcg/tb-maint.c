@@ -31,6 +31,8 @@
 #include "system/tcg.h"
 #include "tcg/tcg.h"
 #include "tb-hash.h"
+#include "tb-jmp-cache.h"
+#include "qemu/xemu-ios-exec-stats.h"
 #include "tb-context.h"
 #include "tb-internal.h"
 #include "internal-common.h"
@@ -904,6 +906,41 @@ static void tb_jmp_cache_inval_tb(TranslationBlock *tb)
     CPUState *cpu;
 
     if (tb_cflags(tb) & CF_PCREL) {
+#ifdef CONFIG_IOS
+        /*
+         * A TB may be at any virtual address, so upstream empties every
+         * jump cache.  Halo invalidates hundreds of TBs a second (writes to
+         * pages holding code), and each full flush turns the next few
+         * thousand block lookups into hash-table searches.  Clearing just
+         * the entries that point at this TB removes the same stale
+         * references.  XEMU_IOS_JC_SCAN=0 restores the full flush.
+         */
+        static int scan = -1;
+
+        if (unlikely(scan < 0)) {
+            const char *v = getenv("XEMU_IOS_JC_SCAN");
+
+            scan = !(v && v[0] == '0');
+            fprintf(stderr, "xemu_ios: tb: jump cache %s on invalidate\n",
+                    scan ? "entry scan" : "full flush");
+        }
+        if (scan) {
+            XEMU_IOS_EXEC_STAT(jc_scan);
+            CPU_FOREACH(cpu) {
+                CPUJumpCache *jc = cpu->tb_jmp_cache;
+
+                if (!jc) {
+                    continue;
+                }
+                for (int i = 0; i < TB_JMP_CACHE_SIZE; i++) {
+                    if (qatomic_read(&jc->array[i].tb) == tb) {
+                        qatomic_set(&jc->array[i].tb, NULL);
+                    }
+                }
+            }
+            return;
+        }
+#endif
         /* A TB may be at any virtual address */
         CPU_FOREACH(cpu) {
             tcg_flush_jmp_cache(cpu);

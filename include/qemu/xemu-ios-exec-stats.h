@@ -16,6 +16,7 @@ typedef struct XemuIosExecStats {
     uint64_t ht_miss;          /* hash table misses (TB must be built) */
     uint64_t tlb_flush;        /* full or by-mmuidx TLB flushes */
     uint64_t jc_flush;         /* jump cache flushes */
+    uint64_t jc_scan;          /* TB invalidations handled by entry scan */
     uint64_t tlb_reset_dirty;  /* tlb_reset_dirty calls */
     uint64_t cc_all;           /* helper_cc_compute_all calls */
     uint64_t cc_all_op[64];    /* ... by CC_OP */

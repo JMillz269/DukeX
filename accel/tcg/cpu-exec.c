@@ -1443,12 +1443,12 @@ void xemu_ios_exec_stats_report(double seconds)
     fprintf(stderr,
             "xemu_ios: exec: tb_exec=%.0f/s lookup_helper=%.0f/s "
             "(to_epilogue=%.0f/s) tb_lookup=%.0f/s jc_miss=%.0f/s "
-            "ht_miss=%.0f/s tlb_flush=%.0f/s jc_flush=%.0f/s "
+            "ht_miss=%.0f/s tlb_flush=%.0f/s jc_flush=%.0f/s jc_scan=%.0f/s "
             "tlb_reset_dirty=%.0f/s cc_compute_all=%.0f/s |%s\n",
             st.tb_exec / seconds, st.lookup_helper / seconds,
             st.lookup_helper_miss / seconds, st.tb_lookup / seconds,
             st.jc_miss / seconds, st.ht_miss / seconds,
-            st.tlb_flush / seconds, st.jc_flush / seconds,
+            st.tlb_flush / seconds, st.jc_flush / seconds, st.jc_scan / seconds,
             st.tlb_reset_dirty / seconds, st.cc_all / seconds, ops);
 }
 #endif

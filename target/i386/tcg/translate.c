@@ -1166,6 +1166,113 @@ static CCPrepare gen_prepare_eflags_z(DisasContext *s, TCGv reg)
 /* return how to compute jump opcode 'b'.  'reg' can be clobbered
  * if needed; it may be used for CCPrepare.reg if that will
  * provide more freedom in the translation of a subsequent setcond. */
+#ifdef CONFIG_IOS
+static bool ios_fast_dyn_flags(void)
+{
+    static int on = -1;
+
+    if (unlikely(on < 0)) {
+        const char *v = getenv("XEMU_IOS_FAST_DYN_FLAGS");
+
+        on = !(v && v[0] == '0');
+        fprintf(stderr, "xemu_ios: tcg: run-time flag fast path %s\n",
+                on ? "on" : "off");
+    }
+    return on;
+}
+
+/*
+ * Condition whose flags come from an earlier block (cc_op unknown at
+ * translation time).  The usual case is a conditional jump right after
+ * another one: "cmp; jl a; jg b" puts the jg at the start of a new block.
+ * Upstream computes all of EFLAGS with helper_cc_compute_all there.  Test
+ * at run time whether the flags came from a 32-bit SUB/CMP (by far the
+ * most common) and evaluate the condition inline; otherwise compute EFLAGS
+ * with the helper.  Neither path changes the lazy flags state.
+ */
+static CCPrepare gen_prepare_cc_dynamic(DisasContext *s, int jcc_op)
+{
+    TCGv res = tcg_temp_new();
+    TCGv a = tcg_temp_new();
+    TCGv b = tcg_temp_new();
+    TCGLabel *slow = gen_new_label();
+    TCGLabel *done = gen_new_label();
+
+    tcg_gen_brcondi_i32(TCG_COND_NE, cpu_cc_op, CC_OP_SUBL, slow);
+    /* SUBL: cc_dst = result, cc_src = subtrahend, minuend = dst + src */
+    switch (jcc_op) {
+    case JCC_Z:
+        tcg_gen_ext32u_tl(a, cpu_cc_dst);
+        tcg_gen_setcondi_tl(TCG_COND_EQ, res, a, 0);
+        break;
+    case JCC_S:
+        tcg_gen_ext32s_tl(a, cpu_cc_dst);
+        tcg_gen_setcondi_tl(TCG_COND_LT, res, a, 0);
+        break;
+    case JCC_B:
+    case JCC_BE:
+        tcg_gen_add_tl(a, cpu_cc_dst, cpu_cc_src);
+        tcg_gen_ext32u_tl(a, a);
+        tcg_gen_ext32u_tl(b, cpu_cc_src);
+        tcg_gen_setcond_tl(jcc_op == JCC_B ? TCG_COND_LTU : TCG_COND_LEU,
+                           res, a, b);
+        break;
+    case JCC_L:
+    case JCC_LE:
+        tcg_gen_add_tl(a, cpu_cc_dst, cpu_cc_src);
+        tcg_gen_ext32s_tl(a, a);
+        tcg_gen_ext32s_tl(b, cpu_cc_src);
+        tcg_gen_setcond_tl(jcc_op == JCC_L ? TCG_COND_LT : TCG_COND_LE,
+                           res, a, b);
+        break;
+    case JCC_O:
+    default:
+        /* OF = bit 31 of (minuend ^ src) & (minuend ^ result) */
+        tcg_gen_add_tl(a, cpu_cc_dst, cpu_cc_src);
+        tcg_gen_xor_tl(b, a, cpu_cc_src);
+        tcg_gen_xor_tl(a, a, cpu_cc_dst);
+        tcg_gen_and_tl(a, a, b);
+        tcg_gen_extract_tl(res, a, 31, 1);
+        break;
+    }
+    tcg_gen_br(done);
+
+    gen_set_label(slow);
+    gen_mov_eflags(s, a);
+    switch (jcc_op) {
+    case JCC_Z:
+        tcg_gen_extract_tl(res, a, ctz32(CC_Z), 1);
+        break;
+    case JCC_S:
+        tcg_gen_extract_tl(res, a, ctz32(CC_S), 1);
+        break;
+    case JCC_B:
+        tcg_gen_extract_tl(res, a, ctz32(CC_C), 1);
+        break;
+    case JCC_BE:
+        tcg_gen_andi_tl(res, a, CC_Z | CC_C);
+        break;
+    case JCC_L:
+    case JCC_LE:
+        /* SF != OF, or also ZF */
+        tcg_gen_extract_tl(b, a, ctz32(CC_S), 1);
+        tcg_gen_extract_tl(res, a, ctz32(CC_O), 1);
+        tcg_gen_xor_tl(res, res, b);
+        if (jcc_op == JCC_LE) {
+            tcg_gen_extract_tl(b, a, ctz32(CC_Z), 1);
+            tcg_gen_or_tl(res, res, b);
+        }
+        break;
+    case JCC_O:
+    default:
+        tcg_gen_extract_tl(res, a, ctz32(CC_O), 1);
+        break;
+    }
+    gen_set_label(done);
+    return (CCPrepare) { .cond = TCG_COND_NE, .reg = res };
+}
+#endif
+
 static CCPrepare gen_prepare_cc(DisasContext *s, int b, TCGv reg)
 {
     int inv, jcc_op, cond;
@@ -1227,6 +1334,13 @@ static CCPrepare gen_prepare_cc(DisasContext *s, int b, TCGv reg)
 
     default:
     slow_jcc:
+#ifdef CONFIG_IOS
+        if (s->cc_op == CC_OP_DYNAMIC && jcc_op != JCC_P &&
+            ios_fast_dyn_flags()) {
+            cc = gen_prepare_cc_dynamic(s, jcc_op);
+            break;
+        }
+#endif
         /* This actually generates good code for JC, JZ and JS.  */
         switch (jcc_op) {
         case JCC_O:
@@ -2837,8 +2951,9 @@ static void gen_jmp_rel(DisasContext *s, MemOp ot, int diff, int tb_num)
 
 #ifdef CONFIG_IOS
     /*
-     * Short taken backward branch: every 1024th time, let the helper check
-     * whether the guest is just spinning on something external.
+     * Short taken backward branch: every 128th time, let the helper check
+     * whether the guest is just spinning on something external.  (Was
+     * 1024: Halo 1's tick-wait loop spun about 35 us between 50 us sleeps.)
      */
     if (diff < 0 && diff >= -64 && ios_spin_yield_enabled()) {
         TCGv_i32 ctr = tcg_temp_new_i32();
@@ -2847,7 +2962,7 @@ static void gen_jmp_rel(DisasContext *s, MemOp ot, int diff, int tb_num)
         tcg_gen_ld_i32(ctr, tcg_env, offsetof(CPUX86State, ios_spin_ctr));
         tcg_gen_addi_i32(ctr, ctr, 1);
         tcg_gen_st_i32(ctr, tcg_env, offsetof(CPUX86State, ios_spin_ctr));
-        tcg_gen_andi_i32(ctr, ctr, 0x3ff);
+        tcg_gen_andi_i32(ctr, ctr, 0x7f);
         tcg_gen_brcondi_i32(TCG_COND_NE, ctr, 0, skip);
         gen_helper_ios_spin_check(tcg_env);
         gen_set_label(skip);
