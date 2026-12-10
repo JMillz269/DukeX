@@ -22,6 +22,7 @@
 #include <mach-o/nlist.h>
 #include <pthread.h>
 #include "xemu-ios-tcg-profile.h"
+#include "qemu/xemu-ios-exec-stats.h"
 
 #define SAMPLE_US 2000
 #define WINDOW_US (5 * 1000 * 1000)
@@ -317,6 +318,89 @@ static void add_host(const void *key, const char *name)
     }
 }
 
+/*
+ * Samples inside helper_cc_compute_all, by the guest eip the CPU state
+ * holds at that moment (synced at block boundaries, so usually the start
+ * of the translated block that calls the helper).
+ */
+#define MAX_CC_BLOCKS 64
+static struct {
+    uint64_t block;
+    unsigned int count;
+} cc_blocks[MAX_CC_BLOCKS];
+static unsigned int cc_blocks_used, cc_samples;
+static uint64_t cc_dumped[32];
+static unsigned int cc_num_dumped;
+
+static void add_cc_block(uint64_t pc)
+{
+    uint64_t block = pc >> 4;
+
+    cc_samples++;
+    for (unsigned int i = 0; i < cc_blocks_used; i++) {
+        if (cc_blocks[i].block == block) {
+            cc_blocks[i].count++;
+            return;
+        }
+    }
+    if (cc_blocks_used < MAX_CC_BLOCKS) {
+        cc_blocks[cc_blocks_used].block = block;
+        cc_blocks[cc_blocks_used].count = 1;
+        cc_blocks_used++;
+    }
+}
+
+static int by_cc_count(const void *a, const void *b)
+{
+    return (int)((const typeof(cc_blocks[0]) *)b)->count -
+           (int)((const typeof(cc_blocks[0]) *)a)->count;
+}
+
+static void report_cc_blocks(unsigned int total)
+{
+    char line[1024];
+    size_t n;
+
+    if (!cc_samples) {
+        return;
+    }
+    qsort(cc_blocks, cc_blocks_used, sizeof(cc_blocks[0]), by_cc_count);
+    n = g_snprintf(line, sizeof(line),
+                   "xemu_ios: tcg-profile: cc_compute_all %.1f%% by guest "
+                   "block:", 100.0 * cc_samples / total);
+    for (unsigned int i = 0; i < cc_blocks_used && i < 10; i++) {
+        n += g_snprintf(line + n, sizeof(line) - n, " 0x%08" PRIx64 "=%.0f%%",
+                        cc_blocks[i].block << 4,
+                        100.0 * cc_blocks[i].count / cc_samples);
+    }
+    fprintf(stderr, "%s\n", line);
+
+    /* 96 bytes from 32 bytes before each of the top blocks, once each */
+    for (unsigned int i = 0; i < cc_blocks_used && i < 4 && guest_read_fn;
+         i++) {
+        uint64_t addr = (cc_blocks[i].block << 4) - 32;
+        uint8_t bytes[96];
+        bool seen = false;
+
+        for (unsigned int j = 0; j < cc_num_dumped; j++) {
+            seen |= cc_dumped[j] == addr;
+        }
+        if (seen || cc_num_dumped == G_N_ELEMENTS(cc_dumped) ||
+            !guest_read_fn(guest_pc_opaque, addr, bytes, sizeof(bytes))) {
+            continue;
+        }
+        cc_dumped[cc_num_dumped++] = addr;
+        n = g_snprintf(line, sizeof(line),
+                       "xemu_ios: tcg-profile: cc code 0x%08" PRIx64 ":", addr);
+        for (unsigned int k = 0; k < sizeof(bytes); k++) {
+            n += g_snprintf(line + n, sizeof(line) - n, "%02x", bytes[k]);
+        }
+        fprintf(stderr, "%s\n", line);
+    }
+    cc_blocks_used = 0;
+    cc_samples = 0;
+}
+
 static void add_guest(uint64_t pc)
 {
     uint64_t page = pc >> 12;
@@ -447,6 +531,8 @@ static void report(void)
     fprintf(stderr, "%s\n", line);
 
     report_sys_callers(samples);
+    report_cc_blocks(samples);
+    xemu_ios_exec_stats_report(WINDOW_US / 1e6);
 
     for (unsigned int i = 0; i < guest_used && i < 2; i++) {
         dump_page_once(top_guest[i].page, 100.0 * top_guest[i].count / samples);
@@ -751,9 +837,13 @@ static void *sampler_thread(void *opaque)
             }
             if (guest_pc_fn) {
                 uint64_t gpc = guest_pc_fn(guest_pc_opaque);
+                const char *sym = find_symbol(pc);
 
                 add_guest(gpc);
                 add_eip(gpc);
+                if (sym && strstr(sym, "helper_cc_compute_all")) {
+                    add_cc_block(gpc);
+                }
             }
         }
 
@@ -791,6 +881,7 @@ void xemu_ios_tcg_profile_start(uintptr_t lo, uintptr_t hi,
     guest_pc_fn = guest_pc;
     guest_read_fn = guest_read;
     guest_pc_opaque = opaque;
+    xemu_ios_exec_stats_on = true;
     fprintf(stderr, "xemu_ios: tcg-profile: started, jit=0x%" PRIxPTR "-0x%" PRIxPTR "\n",
             lo, hi);
     pthread_create(&thread, NULL, sampler_thread, NULL);

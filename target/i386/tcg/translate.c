@@ -4252,12 +4252,13 @@ void tcg_x86_init(void)
     {
         /*
          * x87 math as host float/double ops in the JIT (AArch64 backend:
-         * tcg/aarch64/tcg-target-fp.c.inc).  Off by default: not bit-exact
-         * (80-bit precision becomes 64-bit, no x87 exception flags).
+         * tcg/aarch64/tcg-target-fp.c.inc).  On by default, as on desktop
+         * xemu; not bit-exact (80-bit precision becomes 64-bit, no x87
+         * exception flags).  XEMU_IOS_HARD_FPU=0 uses the exact helpers.
          */
         const char *v = getenv("XEMU_IOS_HARD_FPU");
 
-        g_use_hard_fpu = v && v[0] == '1';
+        g_use_hard_fpu = !(v && v[0] == '0');
         fprintf(stderr, "xemu_ios: x87: hard FPU (JIT) %s\n",
                 g_use_hard_fpu ? "on" : "off");
     }

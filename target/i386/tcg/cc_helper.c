@@ -18,6 +18,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/xemu-ios-exec-stats.h"
 #include "cpu.h"
 #include "exec/helper-proto.h"
 #include "helper-tcg.h"
@@ -76,6 +77,12 @@ target_ulong helper_cc_compute_nz(target_ulong dst, target_ulong src1,
 target_ulong helper_cc_compute_all(target_ulong dst, target_ulong src1,
                                    target_ulong src2, int op)
 {
+#ifdef CONFIG_IOS
+    if (unlikely(xemu_ios_exec_stats_on)) {
+        xemu_ios_exec_stats.cc_all++;
+        xemu_ios_exec_stats.cc_all_op[op & 63]++;
+    }
+#endif
     switch (op) {
     default: /* should never happen */
         return 0;

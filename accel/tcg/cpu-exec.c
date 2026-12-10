@@ -30,6 +30,7 @@
 #include "exec/cpu-interrupt.h"
 #include "exec/page-protection.h"
 #include "exec/mmap-lock.h"
+#include "qemu/xemu-ios-exec-stats.h"
 #include "exec/translation-block.h"
 #include "tcg/tcg.h"
 #ifdef CONFIG_IOS
@@ -451,6 +452,7 @@ static inline TranslationBlock *tb_lookup(CPUState *cpu, TCGTBCPUState s)
     hash = tb_jmp_cache_hash_func(s.pc);
     jc = cpu->tb_jmp_cache;
 
+    XEMU_IOS_EXEC_STAT(tb_lookup);
     tb = qatomic_read(&jc->array[hash].tb);
     if (likely(tb &&
                jc->array[hash].pc == s.pc &&
@@ -460,8 +462,10 @@ static inline TranslationBlock *tb_lookup(CPUState *cpu, TCGTBCPUState s)
         goto hit;
     }
 
+    XEMU_IOS_EXEC_STAT(jc_miss);
     tb = tb_htable_lookup(cpu, s);
     if (tb == NULL) {
+        XEMU_IOS_EXEC_STAT(ht_miss);
         return NULL;
     }
 
@@ -599,6 +603,7 @@ const void *HELPER(lookup_tb_ptr)(CPUArchState *env)
      * The next TB, if we chain to it, will clear the flag again.
      */
     cpu->neg.can_do_io = true;
+    XEMU_IOS_EXEC_STAT(lookup_helper);
 
     TCGTBCPUState s = cpu->cc->tcg_ops->get_tb_cpu_state(cpu);
     s.cflags = curr_cflags(cpu);
@@ -609,6 +614,7 @@ const void *HELPER(lookup_tb_ptr)(CPUArchState *env)
 
     tb = tb_lookup(cpu, s);
     if (tb == NULL) {
+        XEMU_IOS_EXEC_STAT(lookup_helper_miss);
         return tcg_code_gen_epilogue;
     }
 
@@ -651,6 +657,7 @@ cpu_tb_exec(CPUState *cpu, TranslationBlock *itb, int *tb_exit)
     }
 
     qemu_thread_jit_execute();
+    XEMU_IOS_EXEC_STAT(tb_exec);
     ret = tcg_qemu_tb_exec(cpu_env(cpu), tb_ptr);
     cpu->neg.can_do_io = true;
     qemu_plugin_disable_mem_helpers(cpu);
@@ -1361,3 +1368,87 @@ void tcg_exec_unrealizefn(CPUState *cpu)
     tlb_destroy(cpu);
     g_free_rcu(cpu->tb_jmp_cache, rcu);
 }
+
+#ifdef CONFIG_IOS
+XemuIosExecStats xemu_ios_exec_stats;
+bool xemu_ios_exec_stats_on;
+
+static const char *xemu_ios_cc_op_name(int op)
+{
+    /* target/i386 CCOp order (cpu.h); anything else is printed as a number */
+    static const char *const names[] = {
+        "EFLAGS", "ADCX", "ADOX", "ADCOX",
+        "MULB", "MULW", "MULL", "MULQ",
+        "ADDB", "ADDW", "ADDL", "ADDQ",
+        "ADCB", "ADCW", "ADCL", "ADCQ",
+        "SUBB", "SUBW", "SUBL", "SUBQ",
+        "SBBB", "SBBW", "SBBL", "SBBQ",
+        "LOGICB", "LOGICW", "LOGICL", "LOGICQ",
+        "INCB", "INCW", "INCL", "INCQ",
+        "DECB", "DECW", "DECL", "DECQ",
+        "SHLB", "SHLW", "SHLL", "SHLQ",
+        "SARB", "SARW", "SARL", "SARQ",
+        "BMILGB", "BMILGW", "BMILGL", "BMILGQ",
+        "BLSIB", "BLSIW", "BLSIL", "BLSIQ",
+        "POPCNTB", "POPCNTW", "POPCNTL", "POPCNTQ",
+        "DYNAMIC",
+    };
+
+    return op >= 0 && op < (int)ARRAY_SIZE(names) ? names[op] : NULL;
+}
+
+void xemu_ios_exec_stats_report(double seconds)
+{
+    XemuIosExecStats st = xemu_ios_exec_stats;
+    char ops[512];
+    size_t n = 0;
+    int top[6], ntop = 0;
+
+    memset(&xemu_ios_exec_stats, 0, sizeof(xemu_ios_exec_stats));
+    if (seconds <= 0) {
+        return;
+    }
+    /* six most frequent CC_OPs for helper_cc_compute_all */
+    for (int k = 0; k < 6; k++) {
+        int best = -1;
+
+        for (int op = 0; op < 64; op++) {
+            bool used = false;
+
+            for (int j = 0; j < ntop; j++) {
+                used |= top[j] == op;
+            }
+            if (!used && st.cc_all_op[op] &&
+                (best < 0 || st.cc_all_op[op] > st.cc_all_op[best])) {
+                best = op;
+            }
+        }
+        if (best < 0) {
+            break;
+        }
+        top[ntop++] = best;
+    }
+    ops[0] = 0;
+    for (int j = 0; j < ntop && n < sizeof(ops) - 40; j++) {
+        const char *name = xemu_ios_cc_op_name(top[j]);
+
+        if (name) {
+            n += snprintf(ops + n, sizeof(ops) - n, " %s=%.0f/s", name,
+                          st.cc_all_op[top[j]] / seconds);
+        } else {
+            n += snprintf(ops + n, sizeof(ops) - n, " op%d=%.0f/s", top[j],
+                          st.cc_all_op[top[j]] / seconds);
+        }
+    }
+    fprintf(stderr,
+            "xemu_ios: exec: tb_exec=%.0f/s lookup_helper=%.0f/s "
+            "(to_epilogue=%.0f/s) tb_lookup=%.0f/s jc_miss=%.0f/s "
+            "ht_miss=%.0f/s tlb_flush=%.0f/s jc_flush=%.0f/s "
+            "tlb_reset_dirty=%.0f/s cc_compute_all=%.0f/s |%s\n",
+            st.tb_exec / seconds, st.lookup_helper / seconds,
+            st.lookup_helper_miss / seconds, st.tb_lookup / seconds,
+            st.jc_miss / seconds, st.ht_miss / seconds,
+            st.tlb_flush / seconds, st.jc_flush / seconds,
+            st.tlb_reset_dirty / seconds, st.cc_all / seconds, ops);
+}
+#endif

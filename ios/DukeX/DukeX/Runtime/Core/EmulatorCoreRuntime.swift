@@ -751,7 +751,7 @@ final class EmulatorCoreRuntime: ObservableObject {
         let spinYield =
             UserDefaults.standard.object(forKey: EmulatorFileStore.spinYieldEnabledKey) as? Bool ?? true
         let hardFPU =
-            UserDefaults.standard.object(forKey: EmulatorFileStore.hardFPUEnabledKey) as? Bool ?? false
+            UserDefaults.standard.object(forKey: EmulatorFileStore.hardFPUEnabledKey) as? Bool ?? true
         let firstFitLocks =
             UserDefaults.standard.object(forKey: EmulatorFileStore.firstFitLocksEnabledKey) as? Bool ?? false
         let fastX87 =

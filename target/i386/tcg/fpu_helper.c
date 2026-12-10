@@ -457,7 +457,7 @@ static void fx87_init(void)
      * which assumes round-to-nearest on the host, stays off.  Few x87
      * helpers run in that mode anyway.
      */
-    fx87_mode = (!(v && v[0] == '0') && !(h && h[0] == '1') ? 1 : 0) |
+    fx87_mode = (!(v && v[0] == '0') && (h && h[0] == '0') ? 1 : 0) |
                 (p && p[0] == '1' ? 2 : 0);
     fprintf(stderr, "xemu_ios: x87: fast path %s, stats %s\n",
             fx87_mode & 1 ? "on" : "off", fx87_mode & 2 ? "on" : "off");

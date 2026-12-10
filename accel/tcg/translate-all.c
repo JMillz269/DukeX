@@ -18,6 +18,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/xemu-ios-exec-stats.h"
 
 #include "trace.h"
 #include "disas/disas.h"
@@ -688,6 +689,7 @@ void tcg_flush_jmp_cache(CPUState *cpu)
 {
     CPUJumpCache *jc = cpu->tb_jmp_cache;
 
+    XEMU_IOS_EXEC_STAT(jc_flush);
     /* During early initialization, the cache may not yet be allocated. */
     if (unlikely(jc == NULL)) {
         return;
