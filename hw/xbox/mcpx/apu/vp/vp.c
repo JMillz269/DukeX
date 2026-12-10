@@ -187,6 +187,33 @@ static void voice_off(MCPXAPUState *d, uint16_t v)
     set_notify_status(d, v, notifier, NV1BA0_NOTIFICATION_STATUS_DONE_SUCCESS);
 }
 
+#ifdef CONFIG_IOS
+/*
+ * The only thread waiting on d->cond is the APU frame thread, and only for
+ * frame timing, pause/resume and halted/trapped polling; none of those
+ * depend on voice locks.  Signalling it on every voice lock/unlock wakes it
+ * early (it goes straight back to sleep) and makes it retake d->lock, which
+ * the vCPU then waits for.  Halo 1's loading screens do this thousands of
+ * times a second (signal 14% + lock wait 7% of vCPU time, apu_thread 16-21%
+ * of a core; logs 1fb0b069, 64c1ae33).  The lock itself still serialises
+ * the change against the frame being processed.
+ * XEMU_IOS_VOICE_LOCK_SIGNAL=1 restores the signal.
+ */
+static bool voice_lock_signal(void)
+{
+    static int on = -1;
+
+    if (unlikely(on < 0)) {
+        const char *v = getenv("XEMU_IOS_VOICE_LOCK_SIGNAL");
+
+        on = v && v[0] == '1';
+        fprintf(stderr, "xemu_ios: audio: voice lock %s the APU thread\n",
+                on ? "signals" : "does not signal");
+    }
+    return on;
+}
+#endif
+
 static void voice_lock(MCPXAPUState *d, uint16_t v, bool lock)
 {
     assert(v < MCPX_HW_MAX_VOICES);
@@ -199,6 +226,9 @@ static void voice_lock(MCPXAPUState *d, uint16_t v, bool lock)
         d->vp.voice_locked[v / 64] &= ~mask;
     }
 
+#ifdef CONFIG_IOS
+    if (voice_lock_signal())
+#endif
     qemu_cond_signal(&d->cond);
     qemu_mutex_unlock(&d->lock);
 }
