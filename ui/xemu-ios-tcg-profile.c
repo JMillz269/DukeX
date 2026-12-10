@@ -152,6 +152,108 @@ static EipEntry eips[MAX_EIP];
 static uint64_t dumped_pages[MAX_DUMPED];
 static unsigned int num_dumped;
 
+/*
+ * System library code (other images) whose symbols dladdr() reports as
+ * <redacted>: label it with the library name, and find the first caller in
+ * our own image (or JIT code) by walking frame pointers while the vCPU thread
+ * is suspended.
+ */
+#define MAX_FRAMES 16
+static uintptr_t stack_lo, stack_hi;
+static GHashTable *image_names;   /* dli_fbase -> "<redacted>@lib" */
+static GHashTable *sys_callers;   /* "leaf <- caller" -> count */
+static unsigned int sys_samples;
+
+static const char *image_label(const Dl_info *info)
+{
+    const char *name;
+
+    if (!image_names) {
+        image_names = g_hash_table_new(NULL, NULL);
+    }
+    name = g_hash_table_lookup(image_names, info->dli_fbase);
+    if (!name) {
+        const char *base = info->dli_fname ? strrchr(info->dli_fname, '/') : NULL;
+
+        base = base ? base + 1 : (info->dli_fname ? info->dli_fname : "?");
+        name = g_strdup_printf("<redacted>@%s", base);
+        g_hash_table_insert(image_names, info->dli_fbase, (gpointer)name);
+    }
+    return name;
+}
+
+static const char *own_or_jit_name(uintptr_t pc)
+{
+    const char *name;
+
+    if (pc >= jit_lo && pc < jit_hi) {
+        return "JIT";
+    }
+    name = find_symbol(pc);
+    return name;
+}
+
+static void add_sys_caller(const char *leaf, const uintptr_t *frames,
+                           unsigned int nframes)
+{
+    char key[256];
+    const char *caller = NULL;
+
+    for (unsigned int i = 0; i < nframes && !caller; i++) {
+        caller = own_or_jit_name(frames[i]);
+    }
+    g_snprintf(key, sizeof(key), "%s<-%s", leaf, caller ? caller : "?");
+    if (!sys_callers) {
+        sys_callers = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    }
+    gpointer v = g_hash_table_lookup(sys_callers, key);
+    g_hash_table_replace(sys_callers, g_strdup(key),
+                         GUINT_TO_POINTER(GPOINTER_TO_UINT(v) + 1));
+    sys_samples++;
+}
+
+typedef struct CallerCount {
+    const char *name;
+    unsigned int count;
+} CallerCount;
+
+static int by_caller_count(const void *a, const void *b)
+{
+    return (int)((const CallerCount *)b)->count -
+           (int)((const CallerCount *)a)->count;
+}
+
+static void report_sys_callers(unsigned int total)
+{
+    char line[2048];
+    size_t n;
+    GHashTableIter it;
+    gpointer k, v;
+    CallerCount *all;
+    unsigned int used = 0;
+
+    if (!sys_callers || !total) {
+        return;
+    }
+    all = g_new(CallerCount, g_hash_table_size(sys_callers));
+    g_hash_table_iter_init(&it, sys_callers);
+    while (g_hash_table_iter_next(&it, &k, &v)) {
+        all[used++] = (CallerCount){ k, GPOINTER_TO_UINT(v) };
+    }
+    qsort(all, used, sizeof(all[0]), by_caller_count);
+    n = g_snprintf(line, sizeof(line),
+                   "xemu_ios: tcg-profile: system code %.1f%%, by caller:",
+                   100.0 * sys_samples / total);
+    for (unsigned int i = 0; i < used && i < 12 && n < sizeof(line) - 128; i++) {
+        n += g_snprintf(line + n, sizeof(line) - n, " %s=%.1f%%", all[i].name,
+                        100.0 * all[i].count / total);
+    }
+    fprintf(stderr, "%s\n", line);
+    g_free(all);
+    g_hash_table_remove_all(sys_callers);
+    sys_samples = 0;
+}
+
 static HostEntry host[MAX_HOST];
 static unsigned int host_used;
 static GuestEntry guest[MAX_GUEST];
@@ -299,6 +401,8 @@ static void report(void)
     }
     fprintf(stderr, "%s\n", line);
 
+    report_sys_callers(samples);
+
     for (unsigned int i = 0; i < guest_used && i < 2; i++) {
         dump_page_once(top_guest[i].page, 100.0 * top_guest[i].count / samples);
     }
@@ -321,6 +425,8 @@ static void *sampler_thread(void *opaque)
         arm_thread_state64_t state;
         mach_msg_type_number_t count = ARM_THREAD_STATE64_COUNT;
         bool ok;
+        uintptr_t frames[MAX_FRAMES];
+        unsigned int nframes = 0;
 
         g_usleep(SAMPLE_US);
 
@@ -330,6 +436,31 @@ static void *sampler_thread(void *opaque)
             ok = thread_get_state(vcpu_port, ARM_THREAD_STATE64,
                                   (thread_state_t)&state,
                                   &count) == KERN_SUCCESS;
+            if (ok) {
+                /*
+                 * Return addresses: LR first (leaf functions), then the
+                 * frame-pointer chain, bounded by the vCPU thread's stack.
+                 * Plain loads only, while the thread cannot change them.
+                 */
+                /* System code is arm64e: strip pointer signatures. */
+                const uintptr_t va_mask = 0x7FFFFFFFFFULL;
+                uintptr_t fp = (uintptr_t)arm_thread_state64_get_fp(state) &
+                               va_mask;
+
+                frames[nframes++] =
+                    (uintptr_t)arm_thread_state64_get_lr(state) & va_mask;
+                while (nframes < MAX_FRAMES && fp >= stack_lo &&
+                       fp + 16 <= stack_hi && !(fp & 7)) {
+                    const uintptr_t *f = (const uintptr_t *)fp;
+                    uintptr_t next = f[0] & va_mask;
+
+                    frames[nframes++] = f[1] & va_mask;
+                    if (next <= fp) {
+                        break;
+                    }
+                    fp = next;
+                }
+            }
             thread_resume(vcpu_port);
         }
 
@@ -349,7 +480,13 @@ static void *sampler_thread(void *opaque)
 
                 add_host(name, name);
             } else if (dladdr((void *)pc, &info) && info.dli_sname) {
-                add_host(info.dli_sname, info.dli_sname);
+                const char *leaf = info.dli_sname;
+
+                if (!strcmp(leaf, "<redacted>")) {
+                    leaf = image_label(&info);
+                }
+                add_host(leaf, leaf);
+                add_sys_caller(leaf, frames, nframes);
             } else if (info.dli_fname) {
                 unknown++;
                 add_host(info.dli_fname, strrchr(info.dli_fname, '/') ?
@@ -384,6 +521,8 @@ void xemu_ios_tcg_profile_start(uintptr_t lo, uintptr_t hi,
     pthread_t thread;
 
     vcpu_port = mach_thread_self();
+    stack_hi = (uintptr_t)pthread_get_stackaddr_np(pthread_self());
+    stack_lo = stack_hi - pthread_get_stacksize_np(pthread_self());
     jit_lo = lo;
     jit_hi = hi;
     guest_pc_fn = guest_pc;
