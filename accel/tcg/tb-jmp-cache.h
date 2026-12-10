@@ -12,7 +12,12 @@
 #include "qemu/rcu.h"
 #include "exec/cpu-common.h"
 
+#ifdef CONFIG_IOS
+/* 16K entries: Halo 1 still missed ~300k lookups/s with 4K (log f7118a52) */
+#define TB_JMP_CACHE_BITS 14
+#else
 #define TB_JMP_CACHE_BITS 12
+#endif
 #define TB_JMP_CACHE_SIZE (1 << TB_JMP_CACHE_BITS)
 
 /*

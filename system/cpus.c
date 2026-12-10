@@ -503,9 +503,16 @@ void cpus_kick_thread(CPUState *cpu)
 #endif
 }
 
+#ifdef CONFIG_IOS
+void xemu_ios_spin_wake(void); /* target/i386/tcg/misc_helper.c */
+#endif
+
 void qemu_cpu_kick(CPUState *cpu)
 {
     qemu_cond_broadcast(cpu->halt_cond);
+#ifdef CONFIG_IOS
+    xemu_ios_spin_wake();
+#endif
     if (cpus_accel->kick_vcpu_thread) {
         cpus_accel->kick_vcpu_thread(cpu);
     } else { /* default */

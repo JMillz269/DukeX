@@ -90,6 +90,23 @@ G_NORETURN void helper_rdpmc(CPUX86State *env)
 
 #ifdef CONFIG_IOS
 #include <unistd.h>
+#include <pthread.h>
+
+static pthread_mutex_t ios_spin_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t ios_spin_cv = PTHREAD_COND_INITIALIZER;
+static int ios_spin_waiting;
+
+void xemu_ios_spin_wake(void);
+
+/* From qemu_cpu_kick(): end a spin-yield wait early. */
+void xemu_ios_spin_wake(void)
+{
+    if (qatomic_read(&ios_spin_waiting)) {
+        pthread_mutex_lock(&ios_spin_mu);
+        pthread_cond_signal(&ios_spin_cv);
+        pthread_mutex_unlock(&ios_spin_mu);
+    }
+}
 
 bool ios_spin_yield_enabled(void)
 {
@@ -103,7 +120,7 @@ bool ios_spin_yield_enabled(void)
 }
 
 /*
- * Called from translated code on every 1024th taken short backward branch
+ * Called from translated code on every 128th taken short backward branch
  * (loop bodies of 64 bytes or less).  If the whole register file and the
  * lazy flags are identical on several consecutive calls, the guest is only
  * waiting for something external (an interrupt handler updating a counter,
@@ -120,7 +137,7 @@ void helper_ios_spin_check(CPUX86State *env)
         uint32_t eflags;
     } prev;
     static int same;
-    static uint64_t checks, sleeps, slept_us;
+    static uint64_t checks, sleeps, slept_us, woken;
     static int64_t last_log_us;
     CPUState *cs = env_cpu(env);
 
@@ -142,10 +159,32 @@ void helper_ios_spin_check(CPUX86State *env)
 
     if (same >= 3 && !qatomic_read(&cs->exit_request) &&
         !qatomic_read(&cs->interrupt_request)) {
+        /*
+         * Wait 50 us, then 100 and 200 us while the loop stays unchanged.
+         * An interrupt (qemu_cpu_kick -> xemu_ios_spin_wake) ends the
+         * wait at once, so a loop waiting on a timer-driven counter sleeps
+         * until the tick instead of waking ~10,000 times a second.
+         */
+        int shift = MIN(same - 3, 2);
         int64_t t0 = g_get_monotonic_time();
-        usleep(50);
+        struct timespec ts = { 0, (50 << shift) * 1000 };
+
+        pthread_mutex_lock(&ios_spin_mu);
+        qatomic_set(&ios_spin_waiting, 1);
+        smp_mb();
+        if (!qatomic_read(&cs->exit_request) &&
+            !qatomic_read(&cs->interrupt_request)) {
+            pthread_cond_timedwait_relative_np(&ios_spin_cv, &ios_spin_mu,
+                                               &ts);
+        }
+        qatomic_set(&ios_spin_waiting, 0);
+        pthread_mutex_unlock(&ios_spin_mu);
         sleeps++;
         slept_us += g_get_monotonic_time() - t0;
+        if (qatomic_read(&cs->interrupt_request) ||
+            qatomic_read(&cs->exit_request)) {
+            woken++;
+        }
     }
 
     if (sleeps) {
@@ -154,11 +193,12 @@ void helper_ios_spin_check(CPUX86State *env)
             if (last_log_us) {
                 fprintf(stderr,
                         "xemu_ios: spin-yield: checks=%" PRIu64
-                        " sleeps=%" PRIu64 " slept_ms=%" PRIu64 "\n",
-                        checks, sleeps, slept_us / 1000);
+                        " sleeps=%" PRIu64 " slept_ms=%" PRIu64
+                        " woken_by_irq=%" PRIu64 "\n",
+                        checks, sleeps, slept_us / 1000, woken);
             }
             last_log_us = now;
-            checks = sleeps = slept_us = 0;
+            checks = sleeps = slept_us = woken = 0;
         }
     }
 }
