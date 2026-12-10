@@ -248,13 +248,14 @@ static void compute_abs_deadline(struct timespec *ts, int ms)
  * (the vCPU thread does this with the BQL thousands of times a second)
  * goes to sleep behind the waiter every time.  QEMU is written for Linux
  * mutexes, which let the running thread take the lock again.  First-fit
- * gives that behaviour.  XEMU_IOS_FIRSTFIT_MUTEX=0 keeps the default.
+ * gives that behaviour.  XEMU_IOS_FIRSTFIT_MUTEX=1 turns it on.
  */
 static bool qemu_ios_firstfit_mutex(void)
 {
     const char *v = getenv("XEMU_IOS_FIRSTFIT_MUTEX");
 
-    return !(v && v[0] == '0');
+    /* Off by default: no gain measured in Halo 1 (log 25ebe948). */
+    return v && v[0] == '1';
 }
 
 static void qemu_ios_mutexattr_policy(pthread_mutexattr_t *attr)

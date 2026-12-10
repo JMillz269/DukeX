@@ -753,7 +753,7 @@ final class EmulatorCoreRuntime: ObservableObject {
         let hardFPU =
             UserDefaults.standard.object(forKey: EmulatorFileStore.hardFPUEnabledKey) as? Bool ?? false
         let firstFitLocks =
-            UserDefaults.standard.object(forKey: EmulatorFileStore.firstFitLocksEnabledKey) as? Bool ?? true
+            UserDefaults.standard.object(forKey: EmulatorFileStore.firstFitLocksEnabledKey) as? Bool ?? false
         let fastX87 =
             UserDefaults.standard.object(forKey: EmulatorFileStore.fastX87EnabledKey) as? Bool ?? true
         let gpuMipTargets =
