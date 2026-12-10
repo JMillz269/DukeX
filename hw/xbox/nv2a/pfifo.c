@@ -47,7 +47,7 @@ uint64_t pfifo_read(void *opaque, hwaddr addr, unsigned int size)
 {
     NV2AState *d = (NV2AState *)opaque;
 
-    qemu_mutex_lock(&d->pfifo.lock);
+    NV2A_MMIO_LOCK(&d->pfifo.lock, IOS_LK_PFIFO_R);
 
     uint64_t r = 0;
     switch (addr) {
@@ -86,7 +86,7 @@ void pfifo_write(void *opaque, hwaddr addr, uint64_t val, unsigned int size)
     }
 #endif
 
-    qemu_mutex_lock(&d->pfifo.lock);
+    NV2A_MMIO_LOCK(&d->pfifo.lock, IOS_LK_PFIFO_W);
 
     switch (addr) {
     case NV_PFIFO_INTR_0:
@@ -240,6 +240,9 @@ static ssize_t pfifo_run_puller(NV2AState *d, uint32_t method_entry,
         // TODO: this is fucked
         qemu_mutex_unlock(&d->pfifo.lock);
         qemu_mutex_lock(&d->pgraph.lock);
+#ifdef CONFIG_IOS
+        int64_t ios_hold_t0 = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+#endif
 
         if (can_fifo_access(d)) {
             num_proc =
@@ -247,6 +250,9 @@ static ssize_t pfifo_run_puller(NV2AState *d, uint32_t method_entry,
                               num_words_available, max_lookahead_words, inc);
         }
 
+#ifdef CONFIG_IOS
+        ios_nv2a_hold_stat(qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - ios_hold_t0);
+#endif
         qemu_mutex_unlock(&d->pgraph.lock);
         qemu_mutex_lock(&d->pfifo.lock);
     } else {

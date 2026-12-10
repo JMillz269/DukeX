@@ -162,6 +162,20 @@ extern const NV2ABlockInfo blocktable[NV_NUM_BLOCKS];
 
 void nv2a_update_irq(NV2AState *d);
 
+#ifdef CONFIG_IOS
+/* Lock contention statistics for guest MMIO (xemu_ios: nv2a-lock log). */
+enum {
+    IOS_LK_PGRAPH_R, IOS_LK_PGRAPH_W_PFIFO, IOS_LK_PGRAPH_W_PGRAPH,
+    IOS_LK_PFIFO_R, IOS_LK_PFIFO_W, IOS_LK_USER_R, IOS_LK_USER_W,
+    IOS_LK_COUNT
+};
+void ios_nv2a_lock(QemuMutex *m, int site);
+void ios_nv2a_hold_stat(int64_t held_ns);
+#define NV2A_MMIO_LOCK(m, site) ios_nv2a_lock((m), (site))
+#else
+#define NV2A_MMIO_LOCK(m, site) qemu_mutex_lock(m)
+#endif
+
 static inline
 void nv2a_reg_log_read(int block, hwaddr addr, unsigned int size, uint64_t val)
 {

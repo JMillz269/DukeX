@@ -22,6 +22,107 @@
 #include "hw/xbox/nv2a/nv2a_int.h"
 #include "qemu/main-loop.h"
 
+#ifdef CONFIG_IOS
+static const char *const ios_lk_names[IOS_LK_COUNT] = {
+    "pgraph_r", "pgraph_w.pfifo", "pgraph_w.pgraph",
+    "pfifo_r", "pfifo_w", "user_r", "user_w",
+};
+static struct {
+    uint64_t acquires, contended, wait_ns, max_wait_ns;
+} ios_lk[IOS_LK_COUNT];
+static uint64_t ios_hold_calls, ios_hold_ns, ios_hold_max_ns, ios_hold_over_1ms;
+static int64_t ios_lk_last_log_us;
+
+static void ios_nv2a_lock_log(void)
+{
+    char buf[512];
+    size_t n = 0;
+
+    buf[0] = 0;
+    for (int i = 0; i < IOS_LK_COUNT; i++) {
+        uint64_t a = qatomic_xchg(&ios_lk[i].acquires, 0);
+        uint64_t c = qatomic_xchg(&ios_lk[i].contended, 0);
+        uint64_t w = qatomic_xchg(&ios_lk[i].wait_ns, 0);
+        uint64_t m = qatomic_xchg(&ios_lk[i].max_wait_ns, 0);
+        if (!a || n >= sizeof(buf) - 96) {
+            continue;
+        }
+        n += snprintf(buf + n, sizeof(buf) - n,
+                      " %s=%" PRIu64 "/%" PRIu64 "/%.1fms/max%.2fms",
+                      ios_lk_names[i], a, c, w / 1e6, m / 1e6);
+    }
+    uint64_t hc = qatomic_xchg(&ios_hold_calls, 0);
+    uint64_t hn = qatomic_xchg(&ios_hold_ns, 0);
+    uint64_t hm = qatomic_xchg(&ios_hold_max_ns, 0);
+    uint64_t ho = qatomic_xchg(&ios_hold_over_1ms, 0);
+    fprintf(stderr,
+            "xemu_ios: nv2a-lock: (acquires/contended/wait/max)%s | "
+            "pgraph_method holds=%" PRIu64 " total=%.1fms max=%.2fms"
+            " over_1ms=%" PRIu64 "\n",
+            buf, hc, hn / 1e6, hm / 1e6, ho);
+}
+
+static void ios_nv2a_lock_maybe_log(void)
+{
+    int64_t now = g_get_monotonic_time();
+    int64_t last = qatomic_read(&ios_lk_last_log_us);
+
+    if (last == 0) {
+        qatomic_cmpxchg(&ios_lk_last_log_us, 0, now);
+    } else if (now - last >= 5 * G_USEC_PER_SEC &&
+               qatomic_cmpxchg(&ios_lk_last_log_us, last, now) == last) {
+        ios_nv2a_lock_log();
+    }
+}
+
+static bool ios_nv2a_lock_stats_enabled(void)
+{
+    static int cached = -1;
+
+    if (cached < 0) {
+        const char *v = getenv("XEMU_IOS_TCG_PROFILE");
+        cached = v && v[0] == '1';
+    }
+    return cached;
+}
+
+void ios_nv2a_lock(QemuMutex *m, int site)
+{
+    if (!ios_nv2a_lock_stats_enabled()) {
+        qemu_mutex_lock(m);
+        return;
+    }
+    qatomic_inc(&ios_lk[site].acquires);
+    if (qemu_mutex_trylock(m) != 0) {
+        int64_t t0 = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+        qemu_mutex_lock(m);
+        uint64_t w = qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - t0;
+        qatomic_inc(&ios_lk[site].contended);
+        qatomic_add(&ios_lk[site].wait_ns, w);
+        if (w > qatomic_read(&ios_lk[site].max_wait_ns)) {
+            qatomic_set(&ios_lk[site].max_wait_ns, w);
+        }
+    }
+    ios_nv2a_lock_maybe_log();
+}
+
+void ios_nv2a_hold_stat(int64_t held_ns)
+{
+    if (!ios_nv2a_lock_stats_enabled()) {
+        return;
+    }
+    qatomic_inc(&ios_hold_calls);
+    qatomic_add(&ios_hold_ns, held_ns);
+    if ((uint64_t)held_ns > qatomic_read(&ios_hold_max_ns)) {
+        qatomic_set(&ios_hold_max_ns, held_ns);
+    }
+    if (held_ns > 1000000) {
+        qatomic_inc(&ios_hold_over_1ms);
+    }
+    ios_nv2a_lock_maybe_log();
+}
+#endif
+
 void nv2a_update_irq(NV2AState *d)
 {
     /* PFIFO */
