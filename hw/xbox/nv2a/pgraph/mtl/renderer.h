@@ -82,6 +82,13 @@ typedef struct MtlTextureSlot {
     TextureShape shape;
 
     MtlCachedTexture *entry; /* From video memory, or: */
+    /*
+     * Mip levels that are render targets: copied into entry's texture on the
+     * GPU instead of being written back to memory and read from there.
+     */
+#define MTL_COMPOSITE_LEVELS 16
+    MtlSurface *composite[MTL_COMPOSITE_LEVELS];
+    unsigned int composite_levels;
     MtlSurface *surface;     /* a render target */
     MtlDepthSurface *depth;  /* or a depth buffer */
     bool aliased;            /* A depth buffer shares the address */
@@ -108,6 +115,7 @@ typedef struct MtlStats {
     unsigned int queued_stores, store_waits, layout_changes;
     unsigned int swizzled_targets; /* Draws and clears into them */
     unsigned int texture_uploads, surface_textures, surface_copies;
+    unsigned int composite_textures, composite_copies;
     unsigned int depth_packs;
     unsigned int depth_textures, unsupported_textures, missing_textures;
     uint64_t texture_upload_bytes;
@@ -228,6 +236,11 @@ void pgraph_mtl_mark_drawn(NV2AState *d, MtlSurface *color, bool color_write,
                            bool depth_write);
 void pgraph_mtl_download_surfaces_in_range(NV2AState *d, hwaddr start,
                                            hwaddr len);
+/* The same, but leaves the given surfaces alone (their pixels go elsewhere) */
+void pgraph_mtl_download_surfaces_in_range_except(NV2AState *d, hwaddr start,
+                                                  hwaddr len,
+                                                  MtlSurface *const *keep,
+                                                  unsigned int num_keep);
 
 /* shaders.c */
 void pgraph_mtl_init_shaders(PGRAPHState *pg);

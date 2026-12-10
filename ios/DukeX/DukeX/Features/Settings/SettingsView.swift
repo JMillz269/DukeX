@@ -119,6 +119,14 @@ struct SettingsView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 
+                Toggle(isOn: $store.gpuMipTargetsEnabled) {
+                    Label("GPU: Mipmaps From Render Targets", systemImage: "square.stack.3d.down.right")
+                }
+
+                Text("On: when a game draws a texture's smaller sizes itself (Halo does this every frame), they are copied into the texture on the GPU instead of being read back to memory first, which avoids waiting for the GPU. Off: the old behavior. Changes apply on the next launch.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
                 Toggle(isOn: $store.presentOnChangeEnabled) {
                     Label("GPU: Present Only New Frames", systemImage: "rectangle.on.rectangle")
                 }

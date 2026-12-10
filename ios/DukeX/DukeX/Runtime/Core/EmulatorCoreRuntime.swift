@@ -750,6 +750,8 @@ final class EmulatorCoreRuntime: ObservableObject {
             UserDefaults.standard.object(forKey: EmulatorFileStore.audioFastRamEnabledKey) as? Bool ?? true
         let spinYield =
             UserDefaults.standard.object(forKey: EmulatorFileStore.spinYieldEnabledKey) as? Bool ?? true
+        let gpuMipTargets =
+            UserDefaults.standard.object(forKey: EmulatorFileStore.gpuMipTargetsEnabledKey) as? Bool ?? true
         let presentOnChange =
             UserDefaults.standard.object(forKey: EmulatorFileStore.presentOnChangeEnabledKey) as? Bool ?? true
         let presentUnlocked =
@@ -793,6 +795,7 @@ final class EmulatorCoreRuntime: ObservableObject {
             ("XEMU_IOS_SPIN_YIELD", spinYield ? "1" : "0"),
             ("XEMU_IOS_PRESENT_UNLOCKED", presentUnlocked ? "1" : "0"),
             ("XEMU_IOS_PRESENT_ON_CHANGE", presentOnChange ? "1" : "0"),
+            ("XEMU_IOS_GPU_MIP_TARGETS", gpuMipTargets ? "1" : "0"),
             ("XEMU_IOS_DISABLE_SHADER_DEPTH", "1"),
             ("XEMU_IOS_STRICT_SURFACE_TEXTURE_FORMATS", "0"),
             ("XEMU_IOS_FALLBACK_GENERATION_FILTER", "1"),

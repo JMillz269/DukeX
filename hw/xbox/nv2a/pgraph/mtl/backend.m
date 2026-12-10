@@ -1330,6 +1330,37 @@ void mtl_image_pack_depth(MtlBackend *backend, MtlImage *dst, MtlImage *depth)
     }
 }
 
+bool mtl_texture_copy_from_image(MtlBackend *backend, MtlTexture *dst,
+                                 unsigned int level, MtlImage *src)
+{
+    @autoreleasepool {
+        id<MTLTexture> to = dst->texture;
+        id<MTLTexture> from = src->texture;
+
+        if (!to || !from || to.textureType != MTLTextureType2D ||
+            level >= to.mipmapLevelCount ||
+            to.pixelFormat != from.pixelFormat ||
+            MAX(to.width >> level, 1) != src->width ||
+            MAX(to.height >> level, 1) != src->height) {
+            return false;
+        }
+        end_pass(backend);
+        id<MTLBlitCommandEncoder> blit =
+            [open_commands(backend) blitCommandEncoder];
+        [blit copyFromTexture:from
+                  sourceSlice:0
+                  sourceLevel:0
+                 sourceOrigin:MTLOriginMake(0, 0, 0)
+                   sourceSize:MTLSizeMake(src->width, src->height, 1)
+                    toTexture:to
+             destinationSlice:0
+             destinationLevel:level
+            destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [blit endEncoding];
+        return true;
+    }
+}
+
 void mtl_image_copy(MtlBackend *backend, MtlImage *dst, MtlImage *src)
 {
     @autoreleasepool {

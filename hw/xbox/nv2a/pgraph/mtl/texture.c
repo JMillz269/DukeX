@@ -106,6 +106,8 @@ typedef struct TextureKey {
 struct MtlCachedTexture {
     TextureKey key;
     MtlTexture *texture;
+    /* write_seq of the target copied into each level, 0 if none yet */
+    uint64_t composite_seq[MTL_COMPOSITE_LEVELS];
     uint64_t hash;
     size_t bytes; /* Approximate GPU memory */
     bool possibly_dirty;
@@ -587,6 +589,7 @@ static MtlCachedTexture *cached_texture(NV2AState *d, const TextureKey *key)
         g_hash_table_insert(r->textures, &entry->key, entry);
     }
     entry->texture = texture;
+    memset(entry->composite_seq, 0, sizeof(entry->composite_seq));
     entry->bytes = bytes;
     entry->hash = hash;
     entry->possibly_dirty = false;
@@ -631,6 +634,103 @@ static bool surface_matches(const MtlSurface *surface, const TextureShape *s,
     return match;
 }
 
+static bool mip_targets_enabled(void)
+{
+    static int cached = -1;
+
+    if (cached < 0) {
+        const char *v = getenv("XEMU_IOS_GPU_MIP_TARGETS");
+        cached = !(v && v[0] == '0');
+    }
+    return cached;
+}
+
+/*
+ * Games such as Halo render each level of a mipmapped texture as its own
+ * swizzled render target (128x128, 64x64, ...) and then sample the whole
+ * chain. Find the levels that are render targets, laid out where the texture
+ * expects them. Returns true if there is at least one.
+ */
+static bool find_level_targets(PGRAPHMtlState *r, const TextureShape *s,
+                               hwaddr addr, MtlTextureSlot *slot)
+{
+    const Format *format = &formats[s->color_format];
+    BasicColorFormatInfo basic = kelvin_color_format_info_map[s->color_format];
+
+    slot->composite_levels = 0;
+    if (!mip_targets_enabled() || s->cubemap || s->dimensionality != 2 ||
+        basic.linear || s->levels < 2 || s->border ||
+        format->conversion != CONVERT_NONE) {
+        return false;
+    }
+
+    /* As many levels as the texture gets (see decode_texture) */
+    unsigned int levels = MIN(s->levels, MTL_COMPOSITE_LEVELS);
+    unsigned int max_levels = 1;
+    while ((MAX(s->width, s->height) >> max_levels) && max_levels < levels) {
+        max_levels++;
+    }
+    levels = max_levels;
+
+    bool any = false;
+    hwaddr level_addr = addr;
+    unsigned int w = s->width, h = s->height;
+    for (unsigned int level = 0; level < levels; level++) {
+        w = MAX(w, 1);
+        h = MAX(h, 1);
+
+        TextureShape level_shape = *s;
+        level_shape.width = w;
+        level_shape.height = h;
+        level_shape.levels = 1;
+
+        MtlSurface *match = NULL, *surface;
+        uint8_t swizzle[4];
+        QTAILQ_FOREACH(surface, &r->surfaces, entry) {
+            if (surface->vram_addr == level_addr &&
+                surface_matches(surface, &level_shape, swizzle)) {
+                match = surface;
+                break;
+            }
+        }
+        slot->composite[level] = match;
+        any |= match != NULL;
+
+        level_addr += level_size(s, w, h, 1, false);
+        w /= 2;
+        h /= 2;
+    }
+    slot->composite_levels = any ? levels : 0;
+    return any;
+}
+
+/* The texture for a stage that reads video memory, with any mip levels that
+ * are render targets copied in on the GPU */
+static MtlTexture *entry_texture(NV2AState *d, MtlTextureSlot *slot)
+{
+    PGRAPHMtlState *r = d->pgraph.mtl_renderer_state;
+    MtlCachedTexture *entry = slot->entry;
+
+    for (unsigned int level = 0; level < slot->composite_levels; level++) {
+        MtlSurface *surface = slot->composite[level];
+
+        if (!surface) {
+            continue;
+        }
+        surface->frame_time = d->pgraph.frame_time;
+        if (entry->composite_seq[level] == surface->write_seq) {
+            continue;
+        }
+        pgraph_mtl_surface_upload_if_pending(d, surface);
+        if (mtl_texture_copy_from_image(r->backend, entry->texture, level,
+                                        surface->image)) {
+            entry->composite_seq[level] = surface->write_seq;
+            r->stats.composite_copies++;
+        }
+    }
+    return entry->texture;
+}
+
 /* Work out what a texture stage reads. Leaves the slot empty if unsupported. */
 /*
  * Whether a texture reads a depth buffer as 32-bit color, as games do for fog
@@ -661,6 +761,7 @@ static void look_up(NV2AState *d, int i, MtlTextureSlot *slot)
     slot->view = NULL;
     slot->entry = NULL;
     slot->surface = NULL;
+    slot->composite_levels = 0;
     slot->depth = NULL;
     slot->aliased = false;
     slot->length = 0;
@@ -739,8 +840,17 @@ static void look_up(NV2AState *d, int i, MtlTextureSlot *slot)
         }
     }
 
-    /* Write back any render target that this texture reads */
-    pgraph_mtl_download_surfaces_in_range(d, addr, length);
+    /*
+     * Write back any render target that this texture reads, except mip
+     * levels that are render targets themselves: those are copied on the GPU.
+     */
+    if (find_level_targets(r, &s, addr, slot)) {
+        r->stats.composite_textures++;
+        pgraph_mtl_download_surfaces_in_range_except(
+            d, addr, length, slot->composite, slot->composite_levels);
+    } else {
+        pgraph_mtl_download_surfaces_in_range(d, addr, length);
+    }
 
     TextureKey key;
     memset(&key, 0, sizeof(key));
@@ -978,7 +1088,7 @@ void pgraph_mtl_bind_textures(NV2AState *d, const MtlProgram *program,
         MtlTexture *texture =
             slot->depth ? depth_texture(d, slot) :
             slot->surface ? surface_texture(d, slot, target) :
-                            slot->entry->texture;
+                            entry_texture(d, slot);
         MtlSampler *sampler = sampler_for(pg, i, &slot->shape);
         if (texture && sampler) {
             draw->textures[i] = texture;

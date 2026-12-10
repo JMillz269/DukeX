@@ -339,6 +339,30 @@ void pgraph_mtl_download_surfaces_in_range(NV2AState *d, hwaddr start,
     }
 }
 
+void pgraph_mtl_download_surfaces_in_range_except(NV2AState *d, hwaddr start,
+                                                  hwaddr len,
+                                                  MtlSurface *const *keep,
+                                                  unsigned int num_keep)
+{
+    PGRAPHMtlState *r = d->pgraph.mtl_renderer_state;
+    MtlSurface *surface;
+
+    QTAILQ_FOREACH(surface, &r->surfaces, entry) {
+        bool kept = false;
+        for (unsigned int i = 0; i < num_keep && !kept; i++) {
+            kept = keep[i] == surface;
+        }
+        if (!kept && overlaps(surface, start, len)) {
+            r->stats.read_downloads += surface->draw_dirty;
+            pgraph_mtl_surface_download_if_dirty(d, surface);
+        }
+    }
+    if (overlaps_retired(r, start, len)) {
+        r->stats.store_waits++;
+        pgraph_mtl_wait(d);
+    }
+}
+
 static void remove_depth_surface(PGRAPHMtlState *r, MtlDepthSurface *surface)
 {
     QTAILQ_REMOVE(&r->depth_surfaces, surface, entry);

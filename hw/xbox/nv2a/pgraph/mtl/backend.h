@@ -151,6 +151,12 @@ void mtl_texture_write(MtlTexture *texture, unsigned int level,
 MtlTexture *mtl_texture_from_image(MtlBackend *backend, MtlImage *image,
                                    const uint8_t swizzle[4]);
 void mtl_texture_destroy(MtlTexture *texture);
+/*
+ * Copy a render target's pixels into one mip level of a texture, on the GPU.
+ * False if the formats or sizes do not allow it.
+ */
+bool mtl_texture_copy_from_image(MtlBackend *backend, MtlTexture *dst,
+                                 unsigned int level, MtlImage *src);
 /* Queued; both images have the same size and format. */
 /*
  * Queued. Writes a depth/stencil image into a BGRA8 image of the same size as
