@@ -43,6 +43,15 @@ static void pgraph_mtl_log_stats(PGRAPHMtlState *r)
             seconds, s->presents / seconds, s->flips / seconds, s->draws,
             s->clears, s->skipped_clears, s->blits, r->num_surfaces,
             s->failed_presents, r->frame_ahead);
+    unsigned int requests = qatomic_xchg(&r->present_requests, 0);
+    unsigned int coalesced = qatomic_xchg(&r->present_coalesced, 0);
+    uint64_t gpu_ns = mtl_backend_take_gpu_ns(r->backend);
+    fprintf(stderr,
+            "xemu_ios: metal: pacing: requests=%.1f/s coalesced=%.1f/s "
+            "acquire=%.0fms gpu_busy=%.1f%% gpu_per_flip=%.2fms\n",
+            requests / seconds, coalesced / seconds, s->acquire_us / 1000.0,
+            100.0 * gpu_ns / 1000.0 / elapsed,
+            s->flips ? gpu_ns / 1e6 / s->flips : 0.0);
     fprintf(stderr,
             "xemu_ios: metal: present_block=%.1f%% (avg %.2fms) "
             "uploads=%u/%.0fms downloads=%u/%.0fms flip_wait=%.0fms "
@@ -314,7 +323,9 @@ static void pgraph_mtl_present(NV2AState *d)
         NV2A_PG_RELEASE();
         qemu_mutex_unlock(&pg->lock);
     }
+    int64_t acquire_start = g_get_monotonic_time();
     void *drawable = mtl_backend_acquire_drawable(r->backend);
+    r->stats.acquire_us += g_get_monotonic_time() - acquire_start;
     if (unlock) {
         qemu_mutex_lock(&pg->lock);
         NV2A_PG_OWNER(3);
@@ -430,10 +441,17 @@ static void pgraph_mtl_process_pending(NV2AState *d)
  */
 static int pgraph_mtl_get_framebuffer_surface(NV2AState *d)
 {
+    PGRAPHMtlState *r = d->pgraph.mtl_renderer_state;
+
     qemu_mutex_lock(&d->pfifo.lock);
+    if (r) {
+        qatomic_inc(&r->present_requests);
+    }
     if (!d->exiting && !qatomic_read(&d->pgraph.sync_pending)) {
         qatomic_set(&d->pgraph.sync_pending, true);
         pfifo_kick(d);
+    } else if (r) {
+        qatomic_inc(&r->present_coalesced);
     }
     qemu_mutex_unlock(&d->pfifo.lock);
     return 0;

@@ -152,6 +152,9 @@ struct MtlBackend {
     int pass_query;
     uint32_t pass_segment;
 
+    /* GPU time of finished command buffers, added by completion handlers */
+    uint64_t gpu_ns;
+
     /* Most recently submitted work not yet waited for */
     id<MTLCommandBuffer> last_commands;
     unsigned int command_errors;
@@ -275,6 +278,15 @@ void mtl_backend_flush(MtlBackend *backend)
     @autoreleasepool {
         end_pass(backend);
         if (backend->commands) {
+            MtlBackend *owner = backend;
+            [backend->commands addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+                double busy = cb.GPUEndTime - cb.GPUStartTime;
+                if (busy > 0) {
+                    __atomic_fetch_add(&owner->gpu_ns,
+                                       (uint64_t)(busy * 1e9),
+                                       __ATOMIC_RELAXED);
+                }
+            }];
             [backend->commands commit];
             [backend->last_commands release];
             backend->last_commands = backend->commands;
@@ -297,6 +309,11 @@ void mtl_backend_wait(MtlBackend *backend)
         backend->frame_commands = nil;
         backend->ring_offset = 0;
     }
+}
+
+uint64_t mtl_backend_take_gpu_ns(MtlBackend *backend)
+{
+    return __atomic_exchange_n(&backend->gpu_ns, 0, __ATOMIC_RELAXED);
 }
 
 bool mtl_backend_enable_frame_ahead(MtlBackend *backend)

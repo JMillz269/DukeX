@@ -301,6 +301,12 @@ unsigned int mtl_query_read(MtlBackend *backend, uint32_t *segments,
 /* Hand queued work to the GPU without waiting for it. */
 void mtl_backend_flush(MtlBackend *backend);
 
+/*
+ * GPU time of the work that finished since the last call, in nanoseconds
+ * (sum of each command buffer's GPU start to end).
+ */
+uint64_t mtl_backend_take_gpu_ns(MtlBackend *backend);
+
 /* Show an image (or black, if NULL) at the given aspect ratio. */
 bool mtl_backend_present(MtlBackend *backend, MtlImage *image, float aspect);
 

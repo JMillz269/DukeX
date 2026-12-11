@@ -117,6 +117,7 @@ typedef struct MtlStats {
     unsigned int presents, failed_presents, vram_presents, blank_presents;
     unsigned int skipped_presents; /* the screen already showed this image */
     int64_t present_us;
+    int64_t acquire_us; /* Of present_us: waiting for a drawable */
     unsigned int flips;
     int64_t flip_wait_us;
     unsigned int draws, clears, skipped_clears, blits;
@@ -223,6 +224,8 @@ struct PGRAPHMtlState {
 
     uint64_t guest_flips;
     MtlStats stats;
+    /* From the UI thread: present requests, and those already pending */
+    unsigned int present_requests, present_coalesced;
 
     /*
      * Occlusion queries. Draws that count samples are grouped into segments;
