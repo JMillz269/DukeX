@@ -13,7 +13,7 @@
 #include "renderer.h"
 
 #define TRACE_FRAMES 4
-#define TRACE_MAX_LINES 700
+#define TRACE_MAX_LINES 900
 #define TRACE_INTERVAL_US (30 * G_USEC_PER_SEC)
 /* Frames with fewer draws are menus or loading screens */
 #define TRACE_MIN_DRAWS 600
@@ -117,7 +117,8 @@ void pgraph_mtl_trace_draw(NV2AState *d, const MtlProgram *program,
     }
     r->trace.pass_draws++;
 
-    bool interesting = vertices <= TRACE_SMALL_DRAW;
+    /* The first traced frame lists every draw, the rest the notable ones */
+    bool interesting = r->trace.frames == 1 || vertices <= TRACE_SMALL_DRAW;
     GString *textures = g_string_new(NULL);
 
     for (int i = 0; i < NV2A_MAX_TEXTURES; i++) {
@@ -127,7 +128,12 @@ void pgraph_mtl_trace_draw(NV2AState *d, const MtlProgram *program,
             !pgraph_is_texture_enabled(pg, i)) {
             continue;
         }
-        interesting |= slot->surface != NULL || slot->depth != NULL ||
+        uint32_t address = pgraph_reg_r(pg, NV_PGRAPH_TEXADDRESS0 + i * 4);
+        bool wrap = address & (NV_PGRAPH_TEXADDRESS0_WRAP_U |
+                               NV_PGRAPH_TEXADDRESS0_WRAP_V |
+                               NV_PGRAPH_TEXADDRESS0_WRAP_P |
+                               NV_PGRAPH_TEXADDRESS0_WRAP_Q);
+        interesting |= wrap || slot->surface != NULL || slot->depth != NULL ||
                        touches_target(r, slot->addr, slot->length);
         g_string_append_printf(
             textures, " t%d %08x %ux%u f%x %s", i, (unsigned)slot->addr,
@@ -135,12 +141,15 @@ void pgraph_mtl_trace_draw(NV2AState *d, const MtlProgram *program,
             slot->depth ? "depth" :
             slot->surface ? "target" :
             slot->kind != MTL_SAMPLER_NONE ? "memory" : "missing");
+        if (wrap) {
+            g_string_append_printf(textures, " address %08x", address);
+        }
     }
 
     if (interesting) {
         pgraph_mtl_trace(
-            r, "  draw v%u c0 %08x blend %08x at %u,%u %ux%u%s", vertices,
-            pgraph_reg_r(pg, NV_PGRAPH_CONTROL_0),
+            r, "  draw v%u p%u c0 %08x blend %08x at %u,%u %ux%u%s", vertices,
+            pg->primitive_mode, pgraph_reg_r(pg, NV_PGRAPH_CONTROL_0),
             pgraph_reg_r(pg, NV_PGRAPH_BLEND), draw->scissor_x,
             draw->scissor_y, draw->scissor_width, draw->scissor_height,
             textures->str);

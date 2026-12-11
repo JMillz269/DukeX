@@ -767,6 +767,20 @@ static DrawResult draw_current(NV2AState *d)
     }
     pgraph_mtl_bind_textures(d, program, color, &out);
 
+    /*
+     * Cylindrical texture wrapping (D3DRS_WRAPn) is not emulated: counted to
+     * see whether a game relies on it.
+     */
+    for (int i = 0; i < NV2A_MAX_TEXTURES; i++) {
+        if (pgraph_is_texture_enabled(pg, i) &&
+            (pgraph_reg_r(pg, NV_PGRAPH_TEXADDRESS0 + i * 4) &
+             (NV_PGRAPH_TEXADDRESS0_WRAP_U | NV_PGRAPH_TEXADDRESS0_WRAP_V |
+              NV_PGRAPH_TEXADDRESS0_WRAP_P | NV_PGRAPH_TEXADDRESS0_WRAP_Q))) {
+            r->stats.wrap_draws++;
+            break;
+        }
+    }
+
     r->trace.frame_draws++;
     if (r->trace.active) {
         unsigned int vertices =
