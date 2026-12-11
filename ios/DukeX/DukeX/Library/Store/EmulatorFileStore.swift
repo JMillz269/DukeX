@@ -154,6 +154,11 @@ final class EmulatorFileStore: ObservableObject {
             UserDefaults.standard.set(hardFPUEnabled, forKey: Self.hardFPUEnabledKey)
         }
     }
+    @Published var hardSSEEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(hardSSEEnabled, forKey: Self.hardSSEEnabledKey)
+        }
+    }
     @Published var firstFitLocksEnabled: Bool {
         didSet {
             UserDefaults.standard.set(firstFitLocksEnabled, forKey: Self.firstFitLocksEnabledKey)
@@ -322,6 +327,7 @@ final class EmulatorFileStore: ObservableObject {
     static let jumpCacheHashEnabledKey = "DukeXJumpCacheHashEnabled"
     static let inlineLookupEnabledKey = "DukeXInlineLookupEnabled"
     static let hardFPUEnabledKey = "DukeXHardFPUEnabled"
+    static let hardSSEEnabledKey = "DukeXHardSSEEnabled"
     static let metalQueriesEnabledKey = "DukeXMetalQueriesEnabled"
     static let asyncShadersEnabledKey = "DukeXAsyncShadersEnabled"
     static let depthWritebackEnabledKey = "DukeXDepthWritebackEnabled"
@@ -501,6 +507,7 @@ final class EmulatorFileStore: ObservableObject {
         jumpCacheHashEnabled = UserDefaults.standard.object(forKey: Self.jumpCacheHashEnabledKey) as? Bool ?? true
         inlineLookupEnabled = UserDefaults.standard.object(forKey: Self.inlineLookupEnabledKey) as? Bool ?? true
         hardFPUEnabled = UserDefaults.standard.object(forKey: Self.hardFPUEnabledKey) as? Bool ?? true
+        hardSSEEnabled = UserDefaults.standard.object(forKey: Self.hardSSEEnabledKey) as? Bool ?? true
         metalQueriesEnabled = UserDefaults.standard.object(forKey: Self.metalQueriesEnabledKey) as? Bool ?? true
         asyncShadersEnabled = UserDefaults.standard.object(forKey: Self.asyncShadersEnabledKey) as? Bool ?? true
         depthWritebackEnabled = UserDefaults.standard.object(forKey: Self.depthWritebackEnabledKey) as? Bool ?? true

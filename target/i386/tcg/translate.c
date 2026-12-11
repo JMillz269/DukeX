@@ -39,6 +39,8 @@
 #include "exec/log.h"
 
 static int g_use_hard_fpu;
+/* iOS: SSE float math as host ops in the JIT (gen_hard_sse in emit.c.inc) */
+static int g_ios_hard_sse;
 
 #if defined(XBOX) && defined(__x86_64__)
 #include "ui/xemu-settings.h"
@@ -254,7 +256,8 @@ typedef struct DisasContext {
     TCGOp *prev_insn_end;
 
     /* Floating point */
-    bool flcr_set;
+    bool flcr_set;     /* FPCR rounding follows the x87 control word */
+    bool sse_rc_set;   /* FPCR rounding follows MXCSR (hard SSE) */
     int fpstt_delta;
     TCGv_fp fpregs[8];
     TCGv_fp ft0;
@@ -1794,6 +1797,7 @@ static void gen_flcr(DisasContext *s)
     tcg_gen_ori_i32(v, v, 0x1f80);
     tcg_gen_flcr(v);
     s->flcr_set = true;
+    s->sse_rc_set = false;
 }
 
 static void gen_mov32f_i64(TCGv_i64 ret, TCGv_f32 arg)
@@ -4519,6 +4523,19 @@ void tcg_x86_init(void)
         g_use_hard_fpu = !(v && v[0] == '0');
         fprintf(stderr, "xemu_ios: x87: hard FPU (JIT) %s\n",
                 g_use_hard_fpu ? "on" : "off");
+
+        /*
+         * SSE add/sub/mul/div/sqrt ps and ss as host single-precision ops,
+         * rounding as MXCSR says. Not bit-exact in the corners: MXCSR
+         * exception flags are not updated (and unmasked SSE exceptions not
+         * raised), FTZ/DAZ are ignored, and invalid operations give the
+         * ARM default NaN (0x7fc00000, x86 has 0xffc00000).
+         * XEMU_IOS_HARD_SSE=0 uses the helpers (exact).
+         */
+        v = getenv("XEMU_IOS_HARD_SSE");
+        g_ios_hard_sse = !(v && v[0] == '0');
+        fprintf(stderr, "xemu_ios: sse: hard SSE (JIT) %s\n",
+                g_ios_hard_sse ? "on" : "off");
     }
 #endif
 }
@@ -4589,6 +4606,7 @@ static void i386_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cpu)
     dc->fpstt_delta = 0;
     dc->ft0 = NULL;
     dc->flcr_set = false;
+    dc->sse_rc_set = false;
 }
 
 static void i386_tr_tb_start(DisasContextBase *db, CPUState *cpu)

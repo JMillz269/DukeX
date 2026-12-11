@@ -380,7 +380,7 @@ static inline QEMU_ALWAYS_INLINE bool sse_f32_lanes(int op, float32 *out,
         bool exact;
         float f;
 
-        ok &= sse_f32_plain(a[i]) & sse_f32_plain(b[i]);
+        ok &= (int)sse_f32_plain(a[i]) & (int)sse_f32_plain(b[i]);
         switch (op) {
         case 0:
         case 1:

@@ -759,6 +759,8 @@ final class EmulatorCoreRuntime: ObservableObject {
             UserDefaults.standard.object(forKey: EmulatorFileStore.spinYieldEnabledKey) as? Bool ?? true
         let hardFPU =
             UserDefaults.standard.object(forKey: EmulatorFileStore.hardFPUEnabledKey) as? Bool ?? true
+        let hardSSE =
+            UserDefaults.standard.object(forKey: EmulatorFileStore.hardSSEEnabledKey) as? Bool ?? true
         let firstFitLocks =
             UserDefaults.standard.object(forKey: EmulatorFileStore.firstFitLocksEnabledKey) as? Bool ?? false
         let fastX87 =
@@ -828,6 +830,7 @@ final class EmulatorCoreRuntime: ObservableObject {
             ("XEMU_IOS_JC_HASH", jumpCacheHash ? "1" : "0"),
             ("XEMU_IOS_INLINE_LOOKUP", inlineLookup ? "1" : "0"),
             ("XEMU_IOS_HARD_FPU", hardFPU ? "1" : "0"),
+            ("XEMU_IOS_HARD_SSE", hardSSE ? "1" : "0"),
             ("XEMU_IOS_FIRSTFIT_MUTEX", firstFitLocks ? "1" : "0"),
             ("XEMU_IOS_DISABLE_SHADER_DEPTH", "1"),
             ("XEMU_IOS_STRICT_SURFACE_TEXTURE_FORMATS", "0"),

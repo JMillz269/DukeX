@@ -192,6 +192,14 @@ struct SettingsView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 
+                Toggle(isOn: $store.hardSSEEnabled) {
+                    Label("CPU: Hard SSE (JIT)", systemImage: "bolt.horizontal")
+                }
+
+                Text("On: SSE add, subtract, multiply, divide and square root (vector math used by many games for animation and physics) are compiled into the JIT as native instructions instead of helper calls. Less exact in rare cases: SSE exception flags are not tracked, flush-to-zero settings are ignored, and invalid results use a different NaN. Off: the exact path (with Fast SSE Math). Changes apply on the next launch.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
                 Toggle(isOn: $store.firstFitLocksEnabled) {
                     Label("CPU: Fast Locks", systemImage: "lock.open")
                 }

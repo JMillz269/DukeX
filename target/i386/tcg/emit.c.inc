@@ -529,6 +529,89 @@ static void gen_3dnow(DisasContext *s, X86DecodedInsn *decode)
 }
 
 /*
+ * iOS hard SSE: add/sub/mul/div/sqrt ps and ss (legacy encodings, which is
+ * all an Xbox's Pentium III has) as host single-precision ops instead of a
+ * helper call. FPCR rounding is set from MXCSR once per TB, and again after
+ * x87 code (hard FPU) or an MXCSR load changed it. See g_ios_hard_sse for
+ * what is not exact. Returns false when the helper must be used.
+ */
+enum { HARD_SSE_ADD, HARD_SSE_SUB, HARD_SSE_MUL, HARD_SSE_DIV, HARD_SSE_SQRT };
+
+#if defined(CONFIG_IOS) && defined(__aarch64__) && !HOST_BIG_ENDIAN
+static void gen_sse_rounding(DisasContext *s)
+{
+    if (!s->sse_rc_set) {
+        TCGv_i32 v = tcg_temp_new_i32();
+
+        /* RC is MXCSR bits 13-14, where flcr reads it */
+        tcg_gen_ld_i32(v, tcg_env, offsetof(CPUX86State, mxcsr));
+        tcg_gen_flcr(v);
+        s->sse_rc_set = true;
+        s->flcr_set = false;
+    }
+}
+#endif
+
+static bool gen_hard_sse(DisasContext *s, X86DecodedInsn *decode, int op)
+{
+#if defined(CONFIG_IOS) && defined(__aarch64__) && !HOST_BIG_ENDIAN
+    bool scalar = s->prefix & PREFIX_REPZ;
+    /*
+     * src is op[2]. The other input (and, for scalar forms, where lanes 1-3
+     * come from) is op[1], which legacy encodings make the destination;
+     * sqrtps has none.
+     */
+    X86DecodedOp *dst = &decode->op[0], *src = &decode->op[2];
+    X86DecodedOp *in = &decode->op[1];
+    bool needs_in = op != HARD_SSE_SQRT || scalar;
+
+    if (!g_ios_hard_sse ||
+        (s->prefix & (PREFIX_VEX | PREFIX_DATA | PREFIX_REPNZ)) ||
+        dst->unit != X86_OP_SSE || src->unit != X86_OP_SSE ||
+        (needs_in && (in->unit != X86_OP_SSE || in->offset != dst->offset))) {
+        return false;
+    }
+
+    TCGv_i32 t = tcg_temp_new_i32();
+    TCGv_f32 a = tcg_temp_new_f32(), b = tcg_temp_new_f32();
+
+    gen_sse_rounding(s);
+    for (int i = 0; i < (scalar ? 1 : 4); i++) {
+        if (op == HARD_SSE_SQRT) {
+            tcg_gen_ld_i32(t, tcg_env, vector_elem_offset(src, MO_32, i));
+            tcg_gen_mov32i_f32(a, t);
+            tcg_gen_sqrt_f32(a, a);
+        } else {
+            tcg_gen_ld_i32(t, tcg_env, vector_elem_offset(in, MO_32, i));
+            tcg_gen_mov32i_f32(a, t);
+            tcg_gen_ld_i32(t, tcg_env, vector_elem_offset(src, MO_32, i));
+            tcg_gen_mov32i_f32(b, t);
+            switch (op) {
+            case HARD_SSE_ADD:
+                tcg_gen_add_f32(a, a, b);
+                break;
+            case HARD_SSE_SUB:
+                tcg_gen_sub_f32(a, a, b);
+                break;
+            case HARD_SSE_MUL:
+                tcg_gen_mul_f32(a, a, b);
+                break;
+            default:
+                tcg_gen_div_f32(a, a, b);
+                break;
+            }
+        }
+        tcg_gen_mov32f_i32(t, a);
+        tcg_gen_st_i32(t, tcg_env, vector_elem_offset(dst, MO_32, i));
+    }
+    /* Scalar forms keep lanes 1-3 of the destination, which is the input */
+    return true;
+#else
+    return false;
+#endif
+}
+
+/*
  * 00 = v*ps Vps, Hps, Wpd
  * 66 = v*pd Vpd, Hpd, Wps
  * f3 = v*ss Vss, Hss, Wps
@@ -561,6 +644,9 @@ static inline void gen_unary_fp_sse(DisasContext *s, X86DecodedInsn *decode,
 #define UNARY_FP_SSE(uname, lname)                                                 \
 static void gen_##uname(DisasContext *s, X86DecodedInsn *decode)                   \
 {                                                                                  \
+    if (HARD_SSE_##uname >= 0 && gen_hard_sse(s, decode, HARD_SSE_##uname)) {    \
+        return;                                                                    \
+    }                                                                              \
     gen_unary_fp_sse(s, decode,                                                    \
                      gen_helper_##lname##pd_xmm,                                   \
                      gen_helper_##lname##ps_xmm,                                   \
@@ -569,6 +655,7 @@ static void gen_##uname(DisasContext *s, X86DecodedInsn *decode)                
                      gen_helper_##lname##sd,                                       \
                      gen_helper_##lname##ss);                                      \
 }
+#define HARD_SSE_VSQRT HARD_SSE_SQRT
 UNARY_FP_SSE(VSQRT, sqrt)
 
 /*
@@ -600,6 +687,9 @@ static inline void gen_fp_sse(DisasContext *s, X86DecodedInsn *decode,
 #define FP_SSE(uname, lname)                                                       \
 static void gen_##uname(DisasContext *s, X86DecodedInsn *decode)                   \
 {                                                                                  \
+    if (HARD_SSE_##uname >= 0 && gen_hard_sse(s, decode, HARD_SSE_##uname)) {    \
+        return;                                                                    \
+    }                                                                              \
     gen_fp_sse(s, decode,                                                          \
                gen_helper_##lname##pd_xmm,                                         \
                gen_helper_##lname##ps_xmm,                                         \
@@ -608,6 +698,12 @@ static void gen_##uname(DisasContext *s, X86DecodedInsn *decode)                
                gen_helper_##lname##sd,                                             \
                gen_helper_##lname##ss);                                            \
 }
+#define HARD_SSE_VADD HARD_SSE_ADD
+#define HARD_SSE_VMUL HARD_SSE_MUL
+#define HARD_SSE_VSUB HARD_SSE_SUB
+#define HARD_SSE_VDIV HARD_SSE_DIV
+#define HARD_SSE_VMIN (-1) /* x86 min/max NaN and zero rules: helpers */
+#define HARD_SSE_VMAX (-1)
 FP_SSE(VADD, add)
 FP_SSE(VMUL, mul)
 FP_SSE(VSUB, sub)
@@ -2037,6 +2133,8 @@ static void gen_FXRSTOR(DisasContext *s, X86DecodedInsn *decode)
         gen_NM_exception(s);
     } else {
         gen_helper_fxrstor(tcg_env, s->A0);
+        s->sse_rc_set = false;
+        s->flcr_set = false;
     }
 }
 
@@ -2382,6 +2480,7 @@ static void gen_LDMXCSR(DisasContext *s, X86DecodedInsn *decode)
 
     tcg_gen_trunc_tl_i32(tmp, s->T0);
     gen_helper_ldmxcsr(tcg_env, tmp);
+    s->sse_rc_set = false;
 }
 
 static void gen_lxx_seg(DisasContext *s, X86DecodedInsn *decode, int seg)
@@ -4812,6 +4911,8 @@ static void gen_XRSTOR(DisasContext *s, X86DecodedInsn *decode)
 
     tcg_gen_concat_tl_i64(features, cpu_regs[R_EAX], cpu_regs[R_EDX]);
     gen_helper_xrstor(tcg_env, s->A0, features);
+    s->sse_rc_set = false;
+    s->flcr_set = false;
     if (s->cpuid_7_0_ebx_features & CPUID_7_0_EBX_MPX) {
         /*
          * XRSTOR is how MPX is enabled, which changes how
