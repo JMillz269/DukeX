@@ -13,10 +13,12 @@
 #include "renderer.h"
 
 #define TRACE_FRAMES 4
-#define TRACE_MAX_LINES 1000
+#define TRACE_MAX_LINES 900
 #define TRACE_INTERVAL_US (30 * G_USEC_PER_SEC)
 /* Frames with fewer draws are menus or loading screens */
 #define TRACE_MIN_DRAWS 600
+/* Draws this small are likely full screen passes or quads */
+#define TRACE_SMALL_DRAW 8
 
 static void write_line(MtlTrace *trace)
 {
@@ -66,6 +68,28 @@ static void end_pass(PGRAPHMtlState *r)
     r->trace.pass[0] = '\0';
 }
 
+/* Whether a range of video memory touches any render target */
+static bool touches_target(PGRAPHMtlState *r, hwaddr addr, size_t length)
+{
+    MtlSurface *color;
+    QTAILQ_FOREACH(color, &r->surfaces, entry) {
+        if (color->vram_addr < addr + length &&
+            addr < color->vram_addr + color->size) {
+            return true;
+        }
+    }
+
+    MtlDepthSurface *depth;
+    QTAILQ_FOREACH(depth, &r->depth_surfaces, entry) {
+        size_t size = (size_t)depth->width * depth->height * 4;
+        if (depth->vram_addr < addr + length &&
+            addr < depth->vram_addr + size) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void pgraph_mtl_trace_draw(NV2AState *d, const MtlProgram *program,
                            const MtlSurface *color, bool depth,
                            const MtlDraw *draw, unsigned int vertices)
@@ -93,6 +117,8 @@ void pgraph_mtl_trace_draw(NV2AState *d, const MtlProgram *program,
     }
     r->trace.pass_draws++;
 
+    /* Every draw of the second traced frame, the notable ones otherwise */
+    bool listed = r->trace.frames == 2 || vertices <= TRACE_SMALL_DRAW;
     GString *textures = g_string_new(NULL);
 
     for (int i = 0; i < NV2A_MAX_TEXTURES; i++) {
@@ -107,6 +133,8 @@ void pgraph_mtl_trace_draw(NV2AState *d, const MtlProgram *program,
                                NV_PGRAPH_TEXADDRESS0_WRAP_V |
                                NV_PGRAPH_TEXADDRESS0_WRAP_P |
                                NV_PGRAPH_TEXADDRESS0_WRAP_Q);
+        listed |= wrap || slot->surface != NULL || slot->depth != NULL ||
+                  touches_target(r, slot->addr, slot->length);
         g_string_append_printf(
             textures, " t%d %08x %ux%u f%x %s", i, (unsigned)slot->addr,
             slot->shape.width, slot->shape.height, slot->shape.color_format,
@@ -116,6 +144,11 @@ void pgraph_mtl_trace_draw(NV2AState *d, const MtlProgram *program,
         g_string_append_printf(
             textures, " a%x%s f%08x", address & 0xffff, wrap ? " WRAP" : "",
             pgraph_reg_r(pg, NV_PGRAPH_TEXFILTER0 + i * 4));
+    }
+
+    if (!listed) {
+        g_string_free(textures, TRUE);
+        return;
     }
 
     /* Arrays as index:format/count/stride, then the constant ones */

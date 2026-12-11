@@ -504,13 +504,25 @@ static void plan_copies(const Draw *draw, CopyPlan *plan)
 
     qsort(blocks, count, sizeof(blocks[0]), compare_blocks);
 
+    /*
+     * Merge into an earlier block that reaches this one, if the shared copy
+     * keeps both 4-byte aligned. Not only the last block: with positions and
+     * normals of 6 bytes each (S32K/S1 triples, Morrowind's terrain), the
+     * normals start a block at offset 6 and the colors at offset 12 belong
+     * with the positions' block.
+     */
     for (unsigned int i = 0; i < count; i++) {
-        Block *last = plan->num_blocks ?
-                          &plan->blocks[plan->num_blocks - 1] : NULL;
-        /* Merge only if the shared copy keeps both 4-byte aligned */
-        if (last && blocks[i].start <= last->end &&
-            !((blocks[i].start - last->start) % 4)) {
-            last->end = MAX(last->end, blocks[i].end);
+        Block *target = NULL;
+        for (unsigned int b = plan->num_blocks; b-- > 0;) {
+            Block *block = &plan->blocks[b];
+            if (blocks[i].start <= block->end &&
+                !((blocks[i].start - block->start) % 4)) {
+                target = block;
+                break;
+            }
+        }
+        if (target) {
+            target->end = MAX(target->end, blocks[i].end);
         } else {
             plan->blocks[plan->num_blocks++] = blocks[i];
         }
@@ -552,9 +564,12 @@ static void copy_vertices(PGRAPHMtlState *r, const Draw *draw, CopyPlan *plan,
             continue;
         }
 
+        /* The block must hold the whole range, up to the last vertex */
+        const uint8_t *end =
+            source->data + source_length(source, draw->num_vertices);
         for (unsigned int b = 0; b < plan->num_blocks; b++) {
             const Block *block = &plan->blocks[b];
-            if (source->data >= block->start && source->data < block->end &&
+            if (source->data >= block->start && end <= block->end &&
                 !((source->data - block->start) % 4)) {
                 out->attribute_offsets[i] =
                     block->offset + (source->data - block->start);
