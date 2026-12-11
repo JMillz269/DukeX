@@ -77,14 +77,17 @@ struct GamesLibraryView: View {
                 updateControllerLandscapeMode(active: controllerLandscapeActive, displayedGames: displayedGames)
             }
             .onChange(of: runtimeState.canLaunch) { _ in
-                updateControllerInputHandlers(active: controllerLandscapeActive && !store.games.isEmpty)
+                updateControllerInputHandlers(active: libraryNavigationActive(controllerLandscapeActive))
+            }
+            .onChange(of: runtimeState.isRunning) { _ in
+                updateControllerInputHandlers(active: libraryNavigationActive(controllerLandscapeActive))
             }
             .onReceive(statusRefreshTimer) { date in
                 statusDate = date
                 updateDeviceBatteryStatus()
             }
             .onReceive(controllerInputPollTimer) { _ in
-                pollControllerLandscapeInput(active: controllerLandscapeActive && !store.games.isEmpty)
+                pollControllerLandscapeInput(active: libraryNavigationActive(controllerLandscapeActive))
             }
         }
         .background {
@@ -331,7 +334,7 @@ struct GamesLibraryView: View {
         }
 
         normalizeControllerLandscapeSelection(displayedGames: displayedGames)
-        updateControllerInputHandlers(active: !store.games.isEmpty)
+        updateControllerInputHandlers(active: !store.games.isEmpty && !runtimeState.isRunning)
     }
 
     private func normalizeControllerLandscapeSelection(displayedGames: [LibraryFile]) {
@@ -529,9 +532,21 @@ struct GamesLibraryView: View {
         controllerPolledInputs.removeAll()
     }
 
+    /*
+     * The library stays loaded behind a running game. It must not react to the
+     * controller then: every press paged or re-sorted the hidden library and
+     * kept the main thread busy re-rendering it, which dropped presented
+     * frames (and A could even ask to launch the selected game).
+     */
+    private func libraryNavigationActive(_ controllerLandscapeActive: Bool) -> Bool {
+        controllerLandscapeActive && !store.games.isEmpty && !runtimeState.isRunning
+    }
+
     private func pollControllerLandscapeInput(active: Bool) {
         guard active else {
-            controllerPolledInputs.removeAll()
+            if !controllerPolledInputs.isEmpty {
+                controllerPolledInputs.removeAll()
+            }
             return
         }
 
