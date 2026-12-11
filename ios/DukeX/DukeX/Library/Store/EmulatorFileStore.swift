@@ -96,6 +96,11 @@ final class EmulatorFileStore: ObservableObject {
             UserDefaults.standard.set(metalQueriesEnabled, forKey: Self.metalQueriesEnabledKey)
         }
     }
+    @Published var depthWritebackEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(depthWritebackEnabled, forKey: Self.depthWritebackEnabledKey)
+        }
+    }
     @Published var asyncShadersEnabled: Bool {
         didSet {
             UserDefaults.standard.set(asyncShadersEnabled, forKey: Self.asyncShadersEnabledKey)
@@ -301,6 +306,7 @@ final class EmulatorFileStore: ObservableObject {
     static let hardFPUEnabledKey = "DukeXHardFPUEnabled"
     static let metalQueriesEnabledKey = "DukeXMetalQueriesEnabled"
     static let asyncShadersEnabledKey = "DukeXAsyncShadersEnabled"
+    static let depthWritebackEnabledKey = "DukeXDepthWritebackEnabled"
     static let firstFitLocksEnabledKey = "DukeXFirstFitLocksEnabled"
     static let presentUnlockedEnabledKey = "DukeXPresentUnlockedEnabled"
     static let xboxCameraPeripheralAvailable = false
@@ -476,6 +482,7 @@ final class EmulatorFileStore: ObservableObject {
         hardFPUEnabled = UserDefaults.standard.object(forKey: Self.hardFPUEnabledKey) as? Bool ?? true
         metalQueriesEnabled = UserDefaults.standard.object(forKey: Self.metalQueriesEnabledKey) as? Bool ?? true
         asyncShadersEnabled = UserDefaults.standard.object(forKey: Self.asyncShadersEnabledKey) as? Bool ?? true
+        depthWritebackEnabled = UserDefaults.standard.object(forKey: Self.depthWritebackEnabledKey) as? Bool ?? true
         firstFitLocksEnabled = UserDefaults.standard.object(forKey: Self.firstFitLocksEnabledKey) as? Bool ?? false
         presentUnlockedEnabled = UserDefaults.standard.object(forKey: Self.presentUnlockedEnabledKey) as? Bool ?? true
         let effectiveXboxCameraPeripheralEnabled = Self.xboxCameraPeripheralAvailable

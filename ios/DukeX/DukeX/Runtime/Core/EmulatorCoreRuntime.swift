@@ -744,6 +744,8 @@ final class EmulatorCoreRuntime: ObservableObject {
             UserDefaults.standard.object(forKey: EmulatorFileStore.metalQueriesEnabledKey) as? Bool ?? true
         let asyncShaders =
             UserDefaults.standard.object(forKey: EmulatorFileStore.asyncShadersEnabledKey) as? Bool ?? true
+        let depthWriteback =
+            UserDefaults.standard.object(forKey: EmulatorFileStore.depthWritebackEnabledKey) as? Bool ?? true
         let audioAllCores =
             UserDefaults.standard.bool(forKey: EmulatorFileStore.audioAllCoresEnabledKey)
         let timerBusyWait =
@@ -807,6 +809,7 @@ final class EmulatorCoreRuntime: ObservableObject {
             ("XEMU_IOS_DEPTH_CLAMP", depthClampEnabled ? "1" : "0"),
             ("XEMU_IOS_METAL_FRAME_AHEAD", metalFrameAhead ? "1" : "0"),
             ("XEMU_IOS_METAL_QUERIES", metalQueries ? "1" : "0"),
+            ("XEMU_IOS_DEPTH_WRITEBACK", depthWriteback ? "1" : "0"),
             ("XEMU_IOS_ASYNC_SHADERS", asyncShaders ? "1" : "0"),
             ("XEMU_IOS_AUDIO_ALL_CORES", audioAllCores ? "1" : "0"),
             ("XEMU_IOS_TIMER_BUSY_WAIT", timerBusyWait ? "1" : "0"),

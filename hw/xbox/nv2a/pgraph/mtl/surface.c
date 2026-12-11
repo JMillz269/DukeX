@@ -2,8 +2,10 @@
  * Geforce NV2A PGRAPH Metal Renderer: color surfaces
  *
  * Follows the surface rules of the Vulkan renderer. Depth/stencil buffers are
- * kept only on the GPU, so the guest cannot yet read them. Swizzled surfaces
- * and resolution scaling are not handled yet.
+ * drawn on the GPU and written back to video memory, packed as Z24S8 or Z16
+ * words (fixed or float as drawn), when the CPU, a texture or a vertex buffer
+ * reads there. The CPU writing a depth buffer is not copied to the GPU, and
+ * resolution scaling is not handled yet.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -202,6 +204,116 @@ static void download_surface(NV2AState *d, MtlSurface *surface, bool wait)
     surface->draw_dirty = false;
 }
 
+static bool depth_overlaps(const MtlDepthSurface *depth, hwaddr start,
+                           hwaddr len)
+{
+    return !(depth->vram_addr >= start + len ||
+             start >= depth->vram_addr + depth->size);
+}
+
+/*
+ * Pack a depth buffer as the guest stores it and copy that to video memory.
+ * As with color, a linear one can be left to the GPU unless wait is set.
+ */
+static void download_depth(NV2AState *d, MtlDepthSurface *depth, bool wait)
+{
+    PGRAPHMtlState *r = d->pgraph.mtl_renderer_state;
+    int64_t start = g_get_monotonic_time();
+    unsigned int bpp = depth->z24s8 ? 4 : 2;
+    unsigned int width = MIN(depth->width, depth->pitch / bpp);
+    unsigned int height = depth->height;
+    MtlImageFormat format = depth->z24s8 ? MTL_IMAGE_R32_UINT : MTL_IMAGE_R16;
+
+    depth->download_pending = false;
+    depth->draw_dirty = false;
+    if (!width) {
+        return;
+    }
+
+    if (depth->writeback &&
+        (mtl_image_format(depth->writeback) != format ||
+         depth->writeback_width != width ||
+         depth->writeback_height != height)) {
+        mtl_image_destroy(depth->writeback);
+        depth->writeback = NULL;
+    }
+    if (!depth->writeback) {
+        depth->writeback = mtl_image_create(r->backend, format, width, height);
+        if (!depth->writeback) {
+            return;
+        }
+        depth->writeback_width = width;
+        depth->writeback_height = height;
+    }
+
+    pgraph_mtl_trace(r, "download depth %08x %ux%u%s",
+                     (unsigned)depth->vram_addr, width, height,
+                     depth->float_depth ? " float" : "");
+    mtl_image_pack_depth(r->backend, depth->writeback, depth->image,
+                         depth->float_depth);
+    if (depth->swizzled) {
+        uint8_t *linear = g_malloc0((size_t)width * height * bpp);
+        mtl_image_store_pixels(r->backend, depth->writeback, linear,
+                               width * bpp);
+        swizzle_rect(linear, width, height, d->vram_ptr + depth->vram_addr,
+                     depth->pitch, bpp);
+        g_free(linear);
+    } else {
+        mtl_image_store(r->backend, depth->writeback, depth->vram_addr,
+                        depth->pitch);
+        if (wait) {
+            pgraph_mtl_wait(d);
+        }
+    }
+
+    memory_region_set_client_dirty(d->vram, depth->vram_addr, depth->size,
+                                   DIRTY_MEMORY_VGA);
+    memory_region_set_client_dirty(d->vram, depth->vram_addr, depth->size,
+                                   DIRTY_MEMORY_NV2A_TEX);
+    r->stats.download_us += g_get_monotonic_time() - start;
+    r->stats.depth_downloads++;
+}
+
+void pgraph_mtl_depth_download_if_dirty(NV2AState *d, MtlDepthSurface *depth)
+{
+    if (depth->draw_dirty) {
+        download_depth(d, depth, true);
+    }
+}
+
+/*
+ * Write back the drawn depth buffers in a range whose last write came before
+ * the given one, so that where a color target and a depth buffer share memory
+ * the newer one lands last.
+ */
+static void download_depth_in_range(NV2AState *d, hwaddr start, hwaddr len,
+                                    uint64_t before, bool wait)
+{
+    PGRAPHMtlState *r = d->pgraph.mtl_renderer_state;
+    MtlDepthSurface *depth;
+
+    QTAILQ_FOREACH(depth, &r->depth_surfaces, entry) {
+        if (depth->draw_dirty && depth->write_seq < before &&
+            depth_overlaps(depth, start, len)) {
+            download_depth(d, depth, wait);
+        }
+    }
+}
+
+/* The newest write to a drawn color target in a range, 0 if none */
+static uint64_t newest_dirty_color(PGRAPHMtlState *r, hwaddr start, hwaddr len)
+{
+    MtlSurface *surface;
+    uint64_t newest = 0;
+
+    QTAILQ_FOREACH(surface, &r->surfaces, entry) {
+        if (surface->draw_dirty && overlaps(surface, start, len)) {
+            newest = MAX(newest, surface->write_seq);
+        }
+    }
+    return newest;
+}
+
 void pgraph_mtl_surface_download_if_dirty(NV2AState *d, MtlSurface *surface)
 {
     if (surface->draw_dirty) {
@@ -214,10 +326,25 @@ void pgraph_mtl_process_pending_downloads(NV2AState *d)
     PGRAPHMtlState *r = d->pgraph.mtl_renderer_state;
     MtlSurface *surface;
 
+    MtlDepthSurface *depth;
+    QTAILQ_FOREACH(depth, &r->depth_surfaces, entry) {
+        if (depth->download_pending &&
+            depth->write_seq < newest_dirty_color(r, depth->vram_addr,
+                                                  depth->size)) {
+            r->stats.cpu_downloads++;
+            download_depth(d, depth, true);
+        }
+    }
     QTAILQ_FOREACH(surface, &r->surfaces, entry) {
         if (surface->download_pending) {
             r->stats.cpu_downloads++;
             download_surface(d, surface, true);
+        }
+    }
+    QTAILQ_FOREACH(depth, &r->depth_surfaces, entry) {
+        if (depth->download_pending) {
+            r->stats.cpu_downloads++;
+            download_depth(d, depth, true);
         }
     }
     if (r->retired_wanted) {
@@ -234,9 +361,14 @@ void pgraph_mtl_download_dirty_surfaces(NV2AState *d)
     PGRAPHMtlState *r = d->pgraph.mtl_renderer_state;
     MtlSurface *surface;
 
+    hwaddr vram_size = memory_region_size(d->vram);
+
+    download_depth_in_range(d, 0, vram_size,
+                            newest_dirty_color(r, 0, vram_size), false);
     QTAILQ_FOREACH(surface, &r->surfaces, entry) {
         pgraph_mtl_surface_download_if_dirty(d, surface);
     }
+    download_depth_in_range(d, 0, vram_size, UINT64_MAX, false);
     pgraph_mtl_wait(d);
 
     qatomic_set(&r->download_dirty_surfaces_pending, false);
@@ -264,6 +396,21 @@ static void surface_access_callback(void *opaque, MemoryRegion *mr,
         }
         if (write) {
             surface->upload_pending = true;
+        }
+    }
+    MtlDepthSurface *depth;
+    QTAILQ_FOREACH(depth, &r->depth_surfaces, entry) {
+        if (!depth_overlaps(depth, addr, len)) {
+            continue;
+        }
+        if (depth->draw_dirty) {
+            depth->download_pending = true;
+            wait_for_download = true;
+        }
+        if (write && !depth->cpu_write_noted) {
+            depth->cpu_write_noted = true;
+            pgraph_mtl_note(r, "CPU writes depth buffer %08x: not copied to "
+                            "the GPU", (unsigned)depth->vram_addr);
         }
     }
     if (overlaps_retired(r, addr, len)) {
@@ -327,12 +474,15 @@ void pgraph_mtl_download_surfaces_in_range(NV2AState *d, hwaddr start,
     PGRAPHMtlState *r = d->pgraph.mtl_renderer_state;
     MtlSurface *surface;
 
+    download_depth_in_range(d, start, len, newest_dirty_color(r, start, len),
+                            true);
     QTAILQ_FOREACH(surface, &r->surfaces, entry) {
         if (overlaps(surface, start, len)) {
             r->stats.read_downloads += surface->draw_dirty;
             pgraph_mtl_surface_download_if_dirty(d, surface);
         }
     }
+    download_depth_in_range(d, start, len, UINT64_MAX, true);
     if (overlaps_retired(r, start, len)) {
         r->stats.store_waits++;
         pgraph_mtl_wait(d);
@@ -347,6 +497,8 @@ void pgraph_mtl_download_surfaces_in_range_except(NV2AState *d, hwaddr start,
     PGRAPHMtlState *r = d->pgraph.mtl_renderer_state;
     MtlSurface *surface;
 
+    download_depth_in_range(d, start, len, newest_dirty_color(r, start, len),
+                            true);
     QTAILQ_FOREACH(surface, &r->surfaces, entry) {
         bool kept = false;
         for (unsigned int i = 0; i < num_keep && !kept; i++) {
@@ -357,19 +509,46 @@ void pgraph_mtl_download_surfaces_in_range_except(NV2AState *d, hwaddr start,
             pgraph_mtl_surface_download_if_dirty(d, surface);
         }
     }
+    download_depth_in_range(d, start, len, UINT64_MAX, true);
     if (overlaps_retired(r, start, len)) {
         r->stats.store_waits++;
         pgraph_mtl_wait(d);
     }
 }
 
-static void remove_depth_surface(PGRAPHMtlState *r, MtlDepthSurface *surface)
+/*
+ * Drop a depth buffer, first writing it back if it was drawn. A queued write
+ * back leaves a retired record behind that keeps watching the memory, as an
+ * evicted color target does.
+ */
+static void remove_depth_surface(NV2AState *d, MtlDepthSurface *surface)
 {
+    PGRAPHMtlState *r = d->pgraph.mtl_renderer_state;
+    bool queued = false;
+
+    if (surface->draw_dirty) {
+        r->stats.evict_downloads++;
+        queued = !surface->swizzled;
+        download_depth(d, surface, false);
+    }
+
     QTAILQ_REMOVE(&r->depth_surfaces, surface, entry);
     r->surface_generation++;
     mtl_image_destroy(surface->image);
+    mtl_image_destroy(surface->writeback);
     for (int i = 0; i < MTL_DEPTH_PACKS; i++) {
         mtl_image_destroy(surface->packed[i]);
+    }
+
+    if (queued) {
+        MtlSurface *retired = g_new0(MtlSurface, 1);
+        retired->vram_addr = surface->vram_addr;
+        retired->size = surface->size;
+        retired->access_cb = surface->access_cb;
+        retired->retired_flip = r->guest_flips;
+        QTAILQ_INSERT_TAIL(&r->retired, retired, entry);
+    } else if (surface->access_cb && tcg_enabled()) {
+        mem_access_callback_remove_by_ref(qemu_get_cpu(0), surface->access_cb);
     }
     g_free(surface);
 }
@@ -390,7 +569,7 @@ void pgraph_mtl_expire_surfaces(NV2AState *d)
     QTAILQ_FOREACH_SAFE(depth, &r->depth_surfaces, entry, next_depth) {
         if ((int)(d->pgraph.frame_time - depth->frame_time) >=
             MAX_SURFACE_FRAME_AGE) {
-            remove_depth_surface(r, depth);
+            remove_depth_surface(d, depth);
         }
     }
 }
@@ -522,6 +701,9 @@ static MtlSurface *color_surface(NV2AState *d, bool discarding)
         }
     }
 
+    /* The new target starts from video memory: bring drawn depth there */
+    download_depth_in_range(d, addr, size, UINT64_MAX, true);
+
     surface = g_new0(MtlSurface, 1);
     surface->vram_addr = addr;
     surface->size = size;
@@ -575,6 +757,10 @@ static MtlDepthSurface *depth_surface(NV2AState *d, unsigned int width,
         return NULL;
     }
 
+    bool swizzled = pg->surface_type == NV097_SET_SURFACE_FORMAT_TYPE_SWIZZLE;
+    bool z24s8 = pg->surface_shape.zeta_format ==
+                 NV097_SET_SURFACE_FORMAT_ZETA_Z24S8;
+
     MtlDepthSurface *surface;
     QTAILQ_FOREACH(surface, &r->depth_surfaces, entry) {
         if (surface->vram_addr == addr) {
@@ -582,9 +768,12 @@ static MtlDepthSurface *depth_surface(NV2AState *d, unsigned int width,
         }
     }
 
+    /* A swizzled layout depends on the exact size */
     if (surface &&
-        (surface->width < width || surface->height < height)) {
-        remove_depth_surface(r, surface);
+        (surface->width < width || surface->height < height ||
+         (swizzled && (surface->width != width ||
+                       surface->height != height)))) {
+        remove_depth_surface(d, surface);
         surface = NULL;
     }
 
@@ -599,15 +788,55 @@ static MtlDepthSurface *depth_surface(NV2AState *d, unsigned int width,
         surface->width = width;
         surface->height = height;
         surface->image = image;
-        pgraph_mtl_note(r, "depth buffer %08x %ux%u", (unsigned)addr, width,
-                        height);
+        surface->z24s8 = z24s8;
+        surface->swizzled = swizzled;
+        surface->float_depth = pg->surface_shape.z_format;
         QTAILQ_INSERT_HEAD(&r->depth_surfaces, surface, entry);
         r->surface_generation++;
     }
 
+    /*
+     * The layout in video memory. The GPU copy is kept when it changes; what
+     * was drawn in the old layout is written back in it first.
+     */
+    unsigned int bpp = z24s8 ? 4 : 2;
+    unsigned int pitch = swizzled ? surface->width * bpp :
+                                    pg->surface_zeta.pitch;
+    size_t size = (size_t)pitch * surface->height;
+    if (size > memory_region_size(d->vram) - addr) {
+        size = memory_region_size(d->vram) - addr;
+        pitch = MIN(pitch, size / surface->height);
+    }
+    if (surface->pitch != pitch || surface->z24s8 != z24s8 ||
+        surface->swizzled != swizzled || !surface->size) {
+        if (surface->draw_dirty) {
+            download_depth(d, surface, true);
+        }
+        if (surface->size) {
+            r->stats.layout_changes++;
+        }
+        surface->pitch = pitch;
+        surface->size = size;
+        surface->z24s8 = z24s8;
+        surface->swizzled = swizzled;
+        if (tcg_enabled() && r->depth_writeback) {
+            if (surface->access_cb) {
+                mem_access_callback_remove_by_ref(qemu_get_cpu(0),
+                                                  surface->access_cb);
+                surface->access_cb = NULL;
+            }
+        }
+        if (tcg_enabled() && r->depth_writeback && size) {
+            surface->access_cb = mem_access_callback_insert(
+                qemu_get_cpu(0), d->vram, addr, size, &surface_access_callback,
+                d);
+        }
+        pgraph_mtl_note(r, "depth buffer %08x %ux%u pitch %u %s%s",
+                        (unsigned)addr, surface->width, surface->height, pitch,
+                        z24s8 ? "Z24S8" : "Z16", swizzled ? " swizzled" : "");
+    }
+
     surface->frame_time = pg->frame_time;
-    surface->z24s8 = pg->surface_shape.zeta_format ==
-                     NV097_SET_SURFACE_FORMAT_ZETA_Z24S8;
     return surface;
 }
 
@@ -669,7 +898,10 @@ void pgraph_mtl_mark_drawn(NV2AState *d, MtlSurface *color, bool color_write,
     PGRAPHMtlState *r = d->pgraph.mtl_renderer_state;
 
     if (depth_write && r->bound_depth) {
-        r->bound_depth->write_seq = ++r->write_seq;
+        MtlDepthSurface *depth = r->bound_depth;
+        depth->write_seq = ++r->write_seq;
+        depth->draw_dirty = r->depth_writeback;
+        depth->float_depth = d->pgraph.surface_shape.z_format;
     }
     if (color) {
         if (color_write) {
@@ -806,6 +1038,8 @@ static bool clear_zeta(NV2AState *d, uint32_t parameter,
                 NV097_SET_SURFACE_FORMAT_ZETA_Z24S8,
         stencil);
     surface->write_seq = ++r->write_seq;
+    surface->draw_dirty = r->depth_writeback;
+    surface->float_depth = pg->surface_shape.z_format;
     return true;
 }
 
@@ -859,7 +1093,7 @@ void pgraph_mtl_surface_flush(NV2AState *d)
 
     MtlDepthSurface *depth, *next_depth;
     QTAILQ_FOREACH_SAFE(depth, &r->depth_surfaces, entry, next_depth) {
-        remove_depth_surface(r, depth);
+        remove_depth_surface(d, depth);
     }
     pgraph_mtl_wait(d);
 }

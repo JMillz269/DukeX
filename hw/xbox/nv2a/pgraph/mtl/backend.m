@@ -44,12 +44,31 @@ static NSString *const shader_source =
      "fragment float4 fill_fs(constant float4 &color [[buffer(0)]]) {\n"
      "    return color;\n"
      "}\n"
+     /*
+      * Depth as the guest stores it. The buffer holds z / zmax; fixed formats
+      * are rounded to integers, float ones (z_format set) are re-encoded as
+      * the NV2A's 24-bit (float bits >> 7) or 16-bit ((bits - 2^-7 bias) >>
+      * 11) floats, the inverse of convert_f24_to_float / convert_f16_to_float.
+      */
+     "uint z24_of(float d, uint is_float) {\n"
+     "    d = saturate(d);\n"
+     "    if (is_float == 0) { return uint(rint(d * 16777215.0)); }\n"
+     "    uint b = as_type<uint>(d * 1.0e30f);\n"
+     "    return min((b + 0x40u) >> 7, 0xffffffu);\n"
+     "}\n"
+     "uint z16_of(float d, uint is_float) {\n"
+     "    d = saturate(d);\n"
+     "    if (is_float == 0) { return uint(rint(d * 65535.0)); }\n"
+     "    int v = int(as_type<uint>(d * 511.9375f)) - 0x3c000000;\n"
+     "    return uint(clamp((v + 0x400) >> 11, 0, 0xffff));\n"
+     "}\n"
      /* Depth and stencil as the bytes the guest would find in Z24S8 */
      "fragment float4 depth_pack_fs(VSOut in [[stage_in]],\n"
      "                              depth2d<float> depth [[texture(0)]],\n"
-     "                              texture2d<uint> stencil [[texture(1)]]) {\n"
+     "                              texture2d<uint> stencil [[texture(1)]],\n"
+     "                              constant uint &is_float [[buffer(0)]]) {\n"
      "    uint2 at = uint2(in.position.xy);\n"
-     "    uint z = uint(saturate(depth.read(at)) * 16777215.0);\n"
+     "    uint z = z24_of(depth.read(at), is_float);\n"
      "    uint s = stencil.read(at).r;\n"
      "    uint4 bytes = uint4((z >> 8) & 0xff, z & 0xff, s, (z >> 16) & 0xff);\n"
      "    return float4(bytes) / 255.0;\n"
@@ -57,15 +76,18 @@ static NSString *const shader_source =
      /* The Z24S8 words themselves */
      "fragment uint4 depth_pack_u32_fs(VSOut in [[stage_in]],\n"
      "                                 depth2d<float> depth [[texture(0)]],\n"
-     "                                 texture2d<uint> stencil [[texture(1)]]) {\n"
+     "                                 texture2d<uint> stencil [[texture(1)]],\n"
+     "                                 constant uint &is_float [[buffer(0)]]) {\n"
      "    uint2 at = uint2(in.position.xy);\n"
-     "    uint z = uint(saturate(depth.read(at)) * 16777215.0);\n"
+     "    uint z = z24_of(depth.read(at), is_float);\n"
      "    return uint4((z << 8) | (stencil.read(at).r & 0xff), 0, 0, 0);\n"
      "}\n"
-     /* Z16; the R16 unorm target rounds to 16 bits */
+     /* Z16 words; the R16 unorm target turns n / 65535 back into n */
      "fragment float4 depth_pack_r16_fs(VSOut in [[stage_in]],\n"
-     "                                  depth2d<float> depth [[texture(0)]]) {\n"
-     "    return float4(saturate(depth.read(uint2(in.position.xy))), 0, 0, 1);\n"
+     "                                  depth2d<float> depth [[texture(0)]],\n"
+     "                                  constant uint &is_float [[buffer(0)]]) {\n"
+     "    uint z = z16_of(depth.read(uint2(in.position.xy)), is_float);\n"
+     "    return float4(float(z) / 65535.0, 0, 0, 1);\n"
      "}\n"
      "fragment float4 display_fs(VSOut in [[stage_in]],\n"
      "                           texture2d<float> image [[texture(0)]]) {\n"
@@ -1464,7 +1486,8 @@ void mtl_texture_destroy(MtlTexture *texture)
     free(texture);
 }
 
-void mtl_image_pack_depth(MtlBackend *backend, MtlImage *dst, MtlImage *depth)
+void mtl_image_pack_depth(MtlBackend *backend, MtlImage *dst, MtlImage *depth,
+                          bool float_depth)
 {
     @autoreleasepool {
         id<MTLRenderPipelineState> *pipeline;
@@ -1504,6 +1527,8 @@ void mtl_image_pack_depth(MtlBackend *backend, MtlImage *dst, MtlImage *depth)
         [encoder setRenderPipelineState:*pipeline];
         [encoder setFragmentTexture:depth->texture atIndex:0];
         [encoder setFragmentTexture:depth->stencil atIndex:1];
+        uint32_t is_float = float_depth;
+        [encoder setFragmentBytes:&is_float length:sizeof(is_float) atIndex:0];
         [encoder drawPrimitives:MTLPrimitiveTypeTriangle
                     vertexStart:0
                     vertexCount:3];

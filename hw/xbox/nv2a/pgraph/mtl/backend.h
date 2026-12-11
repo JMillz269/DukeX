@@ -165,12 +165,14 @@ bool mtl_texture_copy_from_image(MtlBackend *backend, MtlTexture *dst,
                                  unsigned int level, MtlImage *src);
 /* Queued; both images have the same size and format. */
 /*
- * Queued. Writes a depth/stencil image into an image of the same size as the
- * guest would read it: into BGRA8 as the bytes of Z24S8 words, into R32_UINT
- * as the Z24S8 words themselves (depth << 8 | stencil), and into R16 as
- * 16-bit fixed point depth.
+ * Queued. Writes the top left of a depth/stencil image (dst may be smaller)
+ * as the guest would read it: into BGRA8 as the bytes of Z24S8 words, into
+ * R32_UINT as the Z24S8 words themselves (depth << 8 | stencil), and into R16
+ * as Z16 words. float_depth picks the NV2A float depth encodings (24-bit and
+ * 16-bit) over fixed point.
  */
-void mtl_image_pack_depth(MtlBackend *backend, MtlImage *dst, MtlImage *depth);
+void mtl_image_pack_depth(MtlBackend *backend, MtlImage *dst, MtlImage *depth,
+                          bool float_depth);
 
 void mtl_image_copy(MtlBackend *backend, MtlImage *dst, MtlImage *src);
 

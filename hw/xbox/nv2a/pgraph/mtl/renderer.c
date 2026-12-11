@@ -95,7 +95,7 @@ static void pgraph_mtl_log_stats(PGRAPHMtlState *r)
     fprintf(stderr,
             "xemu_ios: metal: textures: uploads=%u/%.1fMiB/%.0fms cached=%u/"
             "%.0fMiB from_surface=%u copies=%u from_depth=%u "
-            "depth_unsupported=%u "
+            "depth_via_memory=%u "
             "unsupported=%u stand_in=%u mip_targets=%u/%u\n",
             s->texture_uploads,
             s->texture_upload_bytes / (1024.0 * 1024.0),
@@ -108,10 +108,10 @@ static void pgraph_mtl_log_stats(PGRAPHMtlState *r)
     fprintf(stderr,
             "xemu_ios: metal: surface_io: downloads_evict=%u downloads_cpu=%u "
             "downloads_read=%u swizzled_target_draws=%u queued_stores=%u "
-            "store_waits=%u layout_changes=%u\n",
+            "store_waits=%u layout_changes=%u depth_writebacks=%u\n",
             s->evict_downloads, s->cpu_downloads, s->read_downloads,
             s->swizzled_targets, s->queued_stores, s->store_waits,
-            s->layout_changes);
+            s->layout_changes, s->depth_downloads);
 
     fprintf(stderr,
             "xemu_ios: metal: shader_cache: hits=%u misses=%u "
@@ -871,6 +871,8 @@ static void pgraph_mtl_init(NV2AState *d, Error **errp)
     r->next_query_segment = 1;
     const char *queries = getenv("XEMU_IOS_METAL_QUERIES");
     r->queries = !queries || strcmp(queries, "0");
+    const char *depth_writeback = getenv("XEMU_IOS_DEPTH_WRITEBACK");
+    r->depth_writeback = !depth_writeback || strcmp(depth_writeback, "0");
     pg->mtl_renderer_state = r;
     /* No resolution scaling yet; the shader generators need the factor */
     pg->surface_scale_factor = 1;

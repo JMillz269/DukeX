@@ -737,8 +737,10 @@ static MtlTexture *entry_texture(NV2AState *d, MtlTextureSlot *slot)
  * and similar full screen effects
  */
 /*
- * How a texture can read a depth buffer: as the bytes of its Z24S8 words, or
- * (shadow maps) as depth in the depth formats. -1 if it cannot.
+ * How a texture can read a depth buffer straight from the GPU: as the bytes of
+ * its Z24S8 words, or (shadow maps) as the words in the depth formats, packed
+ * in the buffer's own encoding (fixed or float) as video memory would hold
+ * them. -1 if it cannot; it is then read through video memory.
  */
 static int depth_pack_for(const MtlDepthSurface *depth, const TextureShape *s,
                           uint8_t swizzle[4])
@@ -761,6 +763,7 @@ static int depth_pack_for(const MtlDepthSurface *depth, const TextureShape *s,
                    MTL_DEPTH_PACK_WORDS : -1;
         break;
     case NV097_SET_TEXTURE_FORMAT_COLOR_LU_IMAGE_DEPTH_Y16_FIXED:
+    case NV097_SET_TEXTURE_FORMAT_COLOR_LU_IMAGE_DEPTH_Y16_FLOAT:
         pack = !depth->z24s8 && s->pitch == depth->width * 2 ?
                    MTL_DEPTH_PACK_FIXED16 : -1;
         break;
@@ -832,6 +835,7 @@ static void look_up(NV2AState *d, int i, MtlTextureSlot *slot)
         }
     }
     slot->aliased = depth != NULL;
+    bool depth_newer = false;
 
     /* Of a color and a depth buffer at one address, the newer one counts */
     if (depth && (!surface || depth->write_seq > surface->write_seq)) {
@@ -855,16 +859,26 @@ static void look_up(NV2AState *d, int i, MtlTextureSlot *slot)
             slot->kind = kind;
             return;
         }
-        if (!surface) {
-            /* Video memory does not hold what was drawn */
-            r->stats.depth_textures++;
-            pgraph_mtl_note(r, "texture %08x %ux%u format 0x%x pitch %u "
-                            "levels %u reads depth buffer %ux%u %s: "
-                            "not supported",
-                            (unsigned)addr, s.width, s.height,
-                            s.color_format, s.pitch, s.levels, depth->width,
-                            depth->height, depth->z24s8 ? "Z24S8" : "Z16");
-            return;
+        r->stats.depth_textures++;
+        pgraph_mtl_note(r, "texture %08x %ux%u format 0x%x pitch %u "
+                        "levels %u reads depth buffer %ux%u pitch %u %s%s%s",
+                        (unsigned)addr, s.width, s.height, s.color_format,
+                        s.pitch, s.levels, depth->width, depth->height,
+                        depth->pitch, depth->z24s8 ? "Z24S8" : "Z16",
+                        depth->float_depth ? " float" : "",
+                        r->depth_writeback ? " through memory" :
+                                             ": not supported");
+        if (!r->depth_writeback) {
+            if (!surface) {
+                return; /* Video memory does not hold what was drawn */
+            }
+        } else {
+            /*
+             * Read video memory, where the depth buffer lands after any older
+             * color target sharing it. The color target is older: not used.
+             */
+            surface = NULL;
+            depth_newer = true;
         }
     }
 
@@ -892,7 +906,7 @@ static void look_up(NV2AState *d, int i, MtlTextureSlot *slot)
      * Write back any render target that this texture reads, except mip
      * levels that are render targets themselves: those are copied on the GPU.
      */
-    if (find_level_targets(r, &s, addr, slot)) {
+    if (!depth_newer && find_level_targets(r, &s, addr, slot)) {
         r->stats.composite_textures++;
         pgraph_mtl_download_surfaces_in_range_except(
             d, addr, length, slot->composite, slot->composite_levels);
@@ -995,6 +1009,13 @@ static bool drawn_surface_overlaps(PGRAPHMtlState *r, hwaddr addr,
             return true;
         }
     }
+    MtlDepthSurface *depth;
+    QTAILQ_FOREACH(depth, &r->depth_surfaces, entry) {
+        if (depth->draw_dirty && depth->vram_addr < addr + length &&
+            addr < depth->vram_addr + depth->size) {
+            return true;
+        }
+    }
     return false;
 }
 
@@ -1070,7 +1091,8 @@ static MtlTexture *depth_texture(NV2AState *d, MtlTextureSlot *slot)
         depth->packed_seq[pack] = UINT64_MAX;
     }
     if (depth->packed_seq[pack] != depth->write_seq) {
-        mtl_image_pack_depth(r->backend, depth->packed[pack], depth->image);
+        mtl_image_pack_depth(r->backend, depth->packed[pack], depth->image,
+                             depth->float_depth);
         depth->packed_seq[pack] = depth->write_seq;
         r->stats.depth_packs++;
     }

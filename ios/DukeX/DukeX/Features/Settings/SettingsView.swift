@@ -96,6 +96,15 @@ struct SettingsView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 
+                Toggle(isOn: $store.depthWritebackEnabled) {
+                    Label("Metal: Depth Buffer Write-back", systemImage: "square.3.layers.3d.down.right")
+                }
+                .disabled(!store.metalRendererEnabled)
+
+                Text("On: depth buffers are copied to the console's memory when a game reads them there (some fog, shadow and post effects, and depth formats the GPU cannot read directly). Off: depth stays on the GPU only, as before. Changes apply on the next launch.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
                 Toggle(isOn: $store.asyncShadersEnabled) {
                     Label("Metal: Build New Shaders in Background", systemImage: "hammer")
                 }

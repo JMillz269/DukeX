@@ -32,8 +32,8 @@ typedef struct MtlSurface {
 
     bool swizzled; /* Layout in video memory; pitch is then width * bpp */
     uint64_t write_seq; /* When the guest last wrote it */
-    bool uniform;
-    uint64_t retired_flip; /* Frame whose commands hold the write back */ /* One clear color all over, so either layout reads the same */
+    bool uniform; /* One clear color all over, so either layout reads the same */
+    uint64_t retired_flip; /* Frame whose commands hold the write back */
     bool draw_dirty;       /* The GPU copy is newer than video memory */
     bool upload_pending;   /* Video memory is newer than the GPU copy */
     bool download_pending; /* The CPU is waiting for video memory */
@@ -51,16 +51,28 @@ typedef enum MtlDepthPack {
     MTL_DEPTH_PACKS,
 } MtlDepthPack;
 
-/* A depth/stencil buffer. It exists only on the GPU. */
+/*
+ * A depth/stencil buffer. It is drawn on the GPU and written back to video
+ * memory (packed as the guest stores it) when something else reads there.
+ */
 typedef struct MtlDepthSurface {
     QTAILQ_ENTRY(MtlDepthSurface) entry;
 
     hwaddr vram_addr;
-    unsigned int width, height;
+    size_t size; /* Of video memory: pitch * height */
+    unsigned int width, height, pitch;
     int frame_time;
     MtlImage *image;
     bool z24s8;
-    uint64_t write_seq;  /* When the guest last wrote it */
+    bool float_depth;      /* Drawn with the float encoding (z_format) */
+    bool swizzled;         /* Layout in video memory */
+    uint64_t write_seq;    /* When the guest last wrote it */
+    bool draw_dirty;       /* The GPU copy is newer than video memory */
+    bool download_pending; /* The CPU is waiting for video memory */
+    bool cpu_write_noted;
+    MemAccessCallback *access_cb;
+    MtlImage *writeback;   /* Packed for storing to video memory */
+    unsigned int writeback_width, writeback_height;
     /* For sampling it as a texture, by MtlDepthPack */
     MtlImage *packed[MTL_DEPTH_PACKS];
     uint64_t packed_seq[MTL_DEPTH_PACKS]; /* The contents each one holds */
@@ -142,6 +154,7 @@ typedef struct MtlStats {
     unsigned int texture_uploads, surface_textures, surface_copies;
     unsigned int composite_textures, composite_copies;
     unsigned int depth_packs;
+    unsigned int depth_downloads; /* Depth buffers written back */
     unsigned int depth_textures, unsupported_textures, missing_textures;
     uint64_t texture_upload_bytes;
     int64_t texture_us;
@@ -203,9 +216,10 @@ struct PGRAPHMtlState {
      */
     QTAILQ_HEAD(, MtlSurface) retired;
     bool retired_wanted;
-    bool frame_ahead; /* CPU may run one frame ahead of the GPU */ /* The guest CPU is waiting for one */
+    bool frame_ahead; /* CPU may run one frame ahead of the GPU */
+    bool depth_writeback; /* Depth buffers are written back to video memory */
 
-    bool downloads_pending;
+    bool downloads_pending; /* The guest CPU is waiting for one */
     QemuEvent downloads_complete;
     bool download_dirty_surfaces_pending;
     QemuEvent dirty_surfaces_download_complete;
@@ -290,6 +304,8 @@ MtlSurface *pgraph_mtl_surface_get(NV2AState *d, hwaddr addr);
 MtlSurface *pgraph_mtl_surface_get_within(NV2AState *d, hwaddr addr);
 void pgraph_mtl_surface_upload_if_pending(NV2AState *d, MtlSurface *surface);
 void pgraph_mtl_surface_download_if_dirty(NV2AState *d, MtlSurface *surface);
+/* Write a depth buffer back to video memory and wait, if it was drawn */
+void pgraph_mtl_depth_download_if_dirty(NV2AState *d, MtlDepthSurface *depth);
 void pgraph_mtl_process_pending_downloads(NV2AState *d);
 void pgraph_mtl_download_dirty_surfaces(NV2AState *d);
 void pgraph_mtl_expire_surfaces(NV2AState *d);
