@@ -156,6 +156,7 @@ typedef struct MtlStats {
     unsigned int async_shaders, async_pipelines, waiting_draws;
     unsigned int drawn, no_target, no_shader, bad_vertices;
     unsigned int counted_draws, reports, report_clears, report_waits;
+    unsigned int reports_immediate; /* written without a GPU wait */
     unsigned int offset_draws;
     unsigned int wrap_draws; /* Textures with cylindrical wrapping */
     uint64_t vertex_bytes;

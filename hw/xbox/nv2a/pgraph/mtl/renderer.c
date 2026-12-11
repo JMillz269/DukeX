@@ -68,12 +68,13 @@ static void pgraph_mtl_log_stats(PGRAPHMtlState *r)
     fprintf(stderr,
             "xemu_ios: metal: draw: drawn=%u no_target=%u no_shader=%u "
             "bad_vertices=%u cpu=%.1f%% vertex_data=%.1fMiB "
-            "counted=%u reports=%u report_clears=%u report_waits=%u "
+            "counted=%u reports=%u (immediate=%u) report_clears=%u report_waits=%u "
             "polygon_offset=%u cylindrical_wrap=%u\n",
             s->drawn, s->no_target, s->no_shader, s->bad_vertices,
             100.0 * s->draw_us / elapsed,
             s->vertex_bytes / (1024.0 * 1024.0), s->counted_draws,
-            s->reports, s->report_clears, s->report_waits, s->offset_draws,
+            s->reports, s->reports_immediate, s->report_clears,
+            s->report_waits, s->offset_draws,
             s->wrap_draws);
     fprintf(stderr,
             "xemu_ios: metal: shaders: new_states=%u vsh=%u psh=%u "
@@ -490,10 +491,16 @@ void pgraph_mtl_query_reserve(NV2AState *d)
     }
 }
 
+/* No counting draw is waiting for its result on the GPU */
+static bool queries_idle(PGRAPHMtlState *r)
+{
+    return mtl_query_free(r->backend) == MTL_MAX_QUERIES;
+}
+
 /*
  * Write every queued report, in order, as the hardware would: the samples
  * counted since the last clear by the draws before the report. Waits for the
- * GPU. Needs pgraph.lock.
+ * GPU, unless no counting draw is in flight. Needs pgraph.lock.
  */
 static void resolve_reports(NV2AState *d)
 {
@@ -502,9 +509,11 @@ static void resolve_reports(NV2AState *d)
     if (!r->reports->len) {
         return;
     }
-    pgraph_mtl_wait(d);
-    r->stats.report_waits++;
-    collect_query_results(r);
+    if (!queries_idle(r)) {
+        pgraph_mtl_wait(d);
+        r->stats.report_waits++;
+        collect_query_results(r);
+    }
 
     const MtlQueryResult *results =
         &g_array_index(r->query_results, MtlQueryResult, 0);
@@ -545,6 +554,10 @@ static void pgraph_mtl_clear_report_value(NV2AState *d)
     r->stats.report_clears++;
     if (r->queries) {
         queue_report(r, true, 0);
+        /* Nothing to count: done now (see pgraph_mtl_get_report) */
+        if (queries_idle(r)) {
+            resolve_reports(d);
+        }
     }
 }
 
@@ -588,6 +601,17 @@ static void pgraph_mtl_get_report(NV2AState *d, uint32_t parameter)
         return;
     }
     queue_report(r, false, parameter);
+    /*
+     * With no counting draw in flight the value is already known, so write
+     * it as the hardware would on reaching this method. Morrowind polls
+     * GetVisibilityTestResult in a loop after each report with no counted
+     * draws at all; waiting for the FIFO to drain and the GPU to finish cost
+     * it ~30% of the vCPU thread (log 15b9caac).
+     */
+    if (queries_idle(r)) {
+        r->stats.reports_immediate++;
+        resolve_reports(d);
+    }
 }
 
 static void pgraph_mtl_blit(NV2AState *d)
