@@ -334,22 +334,10 @@ static bool video_overlay(NV2AState *d, MtlImage *frame, MtlOverlay *out)
     return true;
 }
 
+/* The shape to show the frame at (xemu's aspect ratio and fit), 0 to stretch */
 static float display_aspect(unsigned int width, unsigned int height)
 {
-    const char *env = getenv("XEMU_IOS_PRESENTER_ASPECT");
-
-    if (env) {
-        if (!strcmp(env, "16:9")) {
-            return 16.0f / 9.0f;
-        }
-        if (!strcmp(env, "4:3")) {
-            return 4.0f / 3.0f;
-        }
-        if (!strcmp(env, "native") && width && height) {
-            return width / (float)height;
-        }
-    }
-    return xemu_get_widescreen() ? 16.0f / 9.0f : 4.0f / 3.0f;
+    return xemu_ios_display_aspect(width, height);
 }
 
 static bool present_unlocked(void)

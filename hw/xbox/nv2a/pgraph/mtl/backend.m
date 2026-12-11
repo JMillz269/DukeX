@@ -1661,7 +1661,7 @@ static float env_float(const char *name, float fallback, float min, float max)
     return value < min ? min : value > max ? max : value;
 }
 
-/* Same framing as the Vulkan presenter. */
+/* Same framing as the Vulkan presenter. An aspect of 0 stretches. */
 static MTLViewport fit_viewport(double target_width, double target_height,
                                 float aspect)
 {
@@ -1679,8 +1679,8 @@ static MTLViewport fit_viewport(double target_width, double target_height,
                               0.5f, 0.0f, 1.0f);
 
     double width = target_width * scale;
-    double height = width / aspect;
-    if (height > target_height * scale) {
+    double height = aspect > 0.0f ? width / aspect : target_height * scale;
+    if (aspect > 0.0f && height > target_height * scale) {
         height = target_height * scale;
         width = height * aspect;
     }

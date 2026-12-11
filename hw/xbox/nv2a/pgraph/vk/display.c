@@ -1157,24 +1157,11 @@ static bool ios_presenter_env_bool(const char *name, bool fallback)
     return strcmp(env, "0") != 0;
 }
 
+/* xemu's aspect ratio and fit settings; 0 stretches */
 static float ios_presenter_aspect_ratio(PGRAPHVkDisplayState *d)
 {
-    const char *env = getenv("XEMU_IOS_PRESENTER_ASPECT");
-
-    if (env && *env) {
-        if (!strcmp(env, "16:9") || !strcmp(env, "16x9")) {
-            return 16.0f / 9.0f;
-        }
-        if (!strcmp(env, "4:3") || !strcmp(env, "4x3")) {
-            return 4.0f / 3.0f;
-        }
-        if (!strcmp(env, "native")) {
-            return d->height ? (float)d->width / (float)d->height :
-                               4.0f / 3.0f;
-        }
-    }
-
-    return xemu_get_widescreen() ? 16.0f / 9.0f : 4.0f / 3.0f;
+    return xemu_ios_display_aspect(d->width > 0 ? d->width : 0,
+                                   d->height > 0 ? d->height : 0);
 }
 
 static VkRect2D ios_presenter_fit_rect(PGRAPHVkDisplayState *d)
@@ -1199,9 +1186,9 @@ static VkRect2D ios_presenter_fit_rect(PGRAPHVkDisplayState *d)
     const float max_width = (float)d->swapchain_extent.width * scale;
     const float max_height = (float)d->swapchain_extent.height * scale;
     float fit_width = max_width;
-    float fit_height = max_width / src_aspect;
+    float fit_height = src_aspect > 0.0f ? max_width / src_aspect : max_height;
 
-    if (fit_height > max_height) {
+    if (src_aspect > 0.0f && fit_height > max_height) {
         fit_height = max_height;
         fit_width = fit_height * src_aspect;
     }

@@ -383,6 +383,7 @@ final class EmulatorCoreRuntime: ObservableObject {
             XboxCameraFrameSource.shared.start()
             loadSetXboxCameraFrameProvider()?(dukexXboxCameraFrameProvider)
         }
+        XemuDisplayFramingBridge.shared.apply()
         plan.dvdPath.withCString { switchDisc($0) }
         state = .running(plan.gameName)
         NSLog("Switched game to %@", plan.gameName)
@@ -795,7 +796,8 @@ final class EmulatorCoreRuntime: ObservableObject {
             ("XEMU_IOS_PRESENTER_LANDSCAPE_SCALE", "1.0"),
             ("XEMU_IOS_PRESENTER_LANDSCAPE_ALIGN_X", "0.5"),
             ("XEMU_IOS_PRESENTER_LANDSCAPE_ALIGN_Y", "0.5"),
-            ("XEMU_IOS_PRESENTER_ASPECT", "auto"),
+            ("XEMU_IOS_PRESENTER_ASPECT", DisplayAspectMode.current.environmentValue),
+            ("XEMU_IOS_PRESENTER_FIT", DisplayFitMode.current.environmentValue),
             ("XEMU_IOS_PRESENTER_LINEAR_FILTER", "1"),
             ("XEMU_IOS_PRESENTER_FLIP_X", "0"),
             ("XEMU_IOS_PRESENTER_FLIP_Y", "1"),
@@ -1095,6 +1097,9 @@ extension EmulatorCoreRuntime {
     private static let volatileEnvironmentKeys: Set<String> = [
         "XEMU_IOS_CAMERA_LOG_PATH",
         "XEMU_IOS_PVIDEO_DUMP_PATH",
+        // Framing can change while the core runs (XemuDisplayFramingBridge)
+        "XEMU_IOS_PRESENTER_ASPECT",
+        "XEMU_IOS_PRESENTER_FIT",
         "XEMU_IOS_VK_PIPELINE_CACHE_PATH"
     ]
 

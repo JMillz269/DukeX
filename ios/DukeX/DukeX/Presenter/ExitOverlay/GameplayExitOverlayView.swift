@@ -10,6 +10,12 @@ final class GameplayExitOverlayView: UIView {
     private let restartButton = UIButton(type: .system)
     private let exitButton = UIButton(type: .system)
     private let cancelButton = UIButton(type: .system)
+    private let aspectButton = UIButton(type: .system)
+    private let fitButton = UIButton(type: .system)
+    // One tap can arrive by several paths (button action, window touch,
+    // bridged touch); each cycles the mode only once.
+    private var lastAspectCycle: CFTimeInterval = 0
+    private var lastFitCycle: CFTimeInterval = 0
     private var actionHasBeenRequested = false
     private var suppressShowUntil: CFTimeInterval = 0
     private var suppressRawTouchHandlingUntil: CFTimeInterval = 0
@@ -49,6 +55,7 @@ final class GameplayExitOverlayView: UIView {
             "EXIT_SHOW",
             "bounds=\(NativeMetalDiagnostics.rect(bounds)) safe=\(NativeMetalDiagnostics.insets(safeAreaInsets))"
         )
+        updateDisplayButtons()
         isHidden = false
         isUserInteractionEnabled = true
         accessibilityViewIsModal = true
@@ -148,12 +155,23 @@ final class GameplayExitOverlayView: UIView {
         let restartFrame = restartButton.convert(restartButton.bounds, to: self).insetBy(dx: -12, dy: -10)
         let exitFrame = exitButton.convert(exitButton.bounds, to: self).insetBy(dx: -12, dy: -10)
         let cancelFrame = cancelButton.convert(cancelButton.bounds, to: self).insetBy(dx: -12, dy: -10)
+        // Not widened: they sit next to each other
+        let aspectFrame = aspectButton.convert(aspectButton.bounds, to: self)
+        let fitFrame = fitButton.convert(fitButton.bounds, to: self)
         let panelFrame = panelView.convert(panelView.bounds, to: self)
         NativeMetalDiagnostics.log(
             "EXIT_HIT_TEST",
             "point=\(NativeMetalDiagnostics.point(point)) restart=\(NativeMetalDiagnostics.rect(restartFrame)) exit=\(NativeMetalDiagnostics.rect(exitFrame)) cancel=\(NativeMetalDiagnostics.rect(cancelFrame)) panel=\(NativeMetalDiagnostics.rect(panelFrame))"
         )
 
+        if aspectFrame.contains(point) {
+            cycleAspect()
+            return true
+        }
+        if fitFrame.contains(point) {
+            cycleFit()
+            return true
+        }
         if restartFrame.contains(point) {
             confirmRestart()
             return true
@@ -197,7 +215,13 @@ final class GameplayExitOverlayView: UIView {
         actionStack.distribution = .fillEqually
         actionStack.spacing = 8
 
-        let stack = UIStackView(arrangedSubviews: [titleLabel, messageLabel, actionStack, cancelButton])
+        let displayStack = UIStackView(arrangedSubviews: [aspectButton, fitButton])
+        displayStack.axis = .horizontal
+        displayStack.alignment = .fill
+        displayStack.distribution = .fillEqually
+        displayStack.spacing = 8
+
+        let stack = UIStackView(arrangedSubviews: [titleLabel, messageLabel, actionStack, displayStack, cancelButton])
         stack.axis = .vertical
         stack.alignment = .fill
         stack.spacing = 8
@@ -231,6 +255,10 @@ final class GameplayExitOverlayView: UIView {
         )
         exitButton.addTarget(self, action: #selector(confirmExit), for: .touchUpInside)
 
+        aspectButton.addTarget(self, action: #selector(cycleAspect), for: .touchUpInside)
+        fitButton.addTarget(self, action: #selector(cycleFit), for: .touchUpInside)
+        updateDisplayButtons()
+
         cancelButton.configuration = secondaryButtonConfiguration(title: "Cancel")
         cancelButton.addTarget(self, action: #selector(hide), for: .touchUpInside)
 
@@ -252,9 +280,56 @@ final class GameplayExitOverlayView: UIView {
             restartButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 38),
             exitButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 38),
             cancelButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 36),
+            aspectButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 36),
+            fitButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 36),
         ])
 
         accessibilityLabel = session.isDashboard ? "Exit Dashboard Menu" : "Exit Gameplay Menu"
+    }
+
+    // MARK: Display framing (as xemu's Display settings; applies at once)
+
+    private func updateDisplayButtons() {
+        aspectButton.configuration = secondaryButtonConfiguration(
+            title: "Aspect: \(DisplayAspectMode.current.title)"
+        )
+        aspectButton.accessibilityHint = "Switches between Auto, 4:3, 16:9 and Native"
+        fitButton.configuration = secondaryButtonConfiguration(
+            title: "Fit: \(DisplayFitMode.current.title)"
+        )
+        fitButton.accessibilityHint = "Switches between Scale and Stretch"
+    }
+
+    @objc private func cycleAspect() {
+        let now = CACurrentMediaTime()
+        guard now - lastAspectCycle > 0.3 else {
+            return
+        }
+        lastAspectCycle = now
+        let mode = DisplayAspectMode.current.next
+        UserDefaults.standard.set(mode.rawValue, forKey: DisplayAspectMode.defaultsKey)
+        displayFramingChanged()
+    }
+
+    @objc private func cycleFit() {
+        let now = CACurrentMediaTime()
+        guard now - lastFitCycle > 0.3 else {
+            return
+        }
+        lastFitCycle = now
+        let mode = DisplayFitMode.current.next
+        UserDefaults.standard.set(mode.rawValue, forKey: DisplayFitMode.defaultsKey)
+        displayFramingChanged()
+    }
+
+    private func displayFramingChanged() {
+        XemuDisplayFramingBridge.shared.apply()
+        updateDisplayButtons()
+        NotificationCenter.default.post(name: .dukeXDisplayFramingChanged, object: nil)
+        NativeMetalDiagnostics.log(
+            "DISPLAY_FRAMING",
+            "aspect=\(DisplayAspectMode.current.rawValue) fit=\(DisplayFitMode.current.rawValue)"
+        )
     }
 
     @objc private func confirmExit() {

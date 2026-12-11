@@ -33,6 +33,29 @@ extern "C" {
 void xemu_set_widescreen(bool widescreen);
 bool xemu_get_widescreen(void);
 
+/*
+ * iOS presenter framing, as in xemu's Display settings. The app sets these at
+ * launch (XEMU_IOS_PRESENTER_ASPECT / XEMU_IOS_PRESENTER_FIT) and may change
+ * them while a game runs through the setters.
+ */
+enum {
+    XEMU_IOS_ASPECT_AUTO,   /* 16:9 when the game asks for widescreen */
+    XEMU_IOS_ASPECT_4X3,
+    XEMU_IOS_ASPECT_16X9,
+    XEMU_IOS_ASPECT_NATIVE, /* The framebuffer's own shape */
+};
+enum {
+    XEMU_IOS_FIT_SCALE,   /* As large as fits, keeping the aspect ratio */
+    XEMU_IOS_FIT_STRETCH, /* Fill the whole area */
+};
+void xemu_ios_set_display_aspect(int mode);
+void xemu_ios_set_display_fit(int mode);
+/*
+ * The shape to show a width x height framebuffer at, or 0 to stretch it over
+ * the whole area.
+ */
+float xemu_ios_display_aspect(unsigned int width, unsigned int height);
+
 #ifdef __cplusplus
 }
 #endif

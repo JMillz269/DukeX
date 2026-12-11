@@ -40,3 +40,42 @@ final class XemuDisplayStatsBridge {
         copyDisplayStats = unsafeBitCast(symbol, to: CopyDisplayStats.self)
     }
 }
+
+/// Sends the Display aspect ratio and fit settings to a running core, so they
+/// change at once, as in xemu. At launch the core reads them from
+/// XEMU_IOS_PRESENTER_ASPECT / XEMU_IOS_PRESENTER_FIT instead.
+final class XemuDisplayFramingBridge {
+    static let shared = XemuDisplayFramingBridge()
+
+    private typealias SetMode = @convention(c) (CInt) -> Void
+    private var setAspect: SetMode?
+    private var setFit: SetMode?
+
+    func apply() {
+        if setAspect == nil || setFit == nil {
+            resolve()
+        }
+        guard let setAspect, let setFit else {
+            return
+        }
+        setAspect(DisplayAspectMode.current.coreValue)
+        setFit(DisplayFitMode.current.coreValue)
+    }
+
+    private func resolve() {
+        guard let frameworksURL = Bundle.main.privateFrameworksURL else {
+            return
+        }
+
+        // Only a core that is already loaded: never load it from here.
+        let coreURL = frameworksURL.appendingPathComponent("libxemu-ios-core.dylib")
+        guard let handle = dlopen(coreURL.path, RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD),
+              let aspectSymbol = dlsym(handle, "xemu_ios_set_display_aspect"),
+              let fitSymbol = dlsym(handle, "xemu_ios_set_display_fit") else {
+            return
+        }
+
+        setAspect = unsafeBitCast(aspectSymbol, to: SetMode.self)
+        setFit = unsafeBitCast(fitSymbol, to: SetMode.self)
+    }
+}

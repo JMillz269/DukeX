@@ -717,3 +717,134 @@ enum LaunchPlanError: LocalizedError {
         }
     }
 }
+
+/// xemu's Display > Aspect Ratio. Auto follows the game's widescreen signal.
+enum DisplayAspectMode: String, CaseIterable, Identifiable {
+    case auto
+    case standard
+    case widescreen
+    case native
+
+    var id: String { rawValue }
+
+    static let defaultsKey = "DukeXDisplayAspectMode"
+
+    static var current: DisplayAspectMode {
+        let rawValue = UserDefaults.standard.string(forKey: defaultsKey) ?? DisplayAspectMode.auto.rawValue
+        return DisplayAspectMode(rawValue: rawValue) ?? .auto
+    }
+
+    var title: String {
+        switch self {
+        case .auto:
+            return "Auto"
+        case .standard:
+            return "4:3"
+        case .widescreen:
+            return "16:9"
+        case .native:
+            return "Native"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .auto:
+            return "16:9 when the game outputs widescreen, otherwise 4:3."
+        case .standard:
+            return "Always 4:3 (standard)."
+        case .widescreen:
+            return "Always 16:9 (widescreen). The game must also be set to widescreen to look right."
+        case .native:
+            return "The shape of the game's framebuffer, for example 640x480."
+        }
+    }
+
+    /// XEMU_IOS_PRESENTER_ASPECT
+    var environmentValue: String {
+        switch self {
+        case .auto:
+            return "auto"
+        case .standard:
+            return "4:3"
+        case .widescreen:
+            return "16:9"
+        case .native:
+            return "native"
+        }
+    }
+
+    /// xemu_ios_set_display_aspect
+    var coreValue: CInt {
+        switch self {
+        case .auto:
+            return 0
+        case .standard:
+            return 1
+        case .widescreen:
+            return 2
+        case .native:
+            return 3
+        }
+    }
+
+    var next: DisplayAspectMode {
+        let all = Self.allCases
+        return all[(all.firstIndex(of: self)! + 1) % all.count]
+    }
+}
+
+/// xemu's Display > Fit: Scale keeps the aspect ratio, Stretch fills the screen.
+enum DisplayFitMode: String, CaseIterable, Identifiable {
+    case scale
+    case stretch
+
+    var id: String { rawValue }
+
+    static let defaultsKey = "DukeXDisplayFitMode"
+
+    static var current: DisplayFitMode {
+        let rawValue = UserDefaults.standard.string(forKey: defaultsKey) ?? DisplayFitMode.scale.rawValue
+        return DisplayFitMode(rawValue: rawValue) ?? .scale
+    }
+
+    var title: String {
+        switch self {
+        case .scale:
+            return "Scale"
+        case .stretch:
+            return "Stretch"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .scale:
+            return "As large as fits, keeping the aspect ratio (black bars where needed)."
+        case .stretch:
+            return "Fills the whole game area; the picture is distorted if its shape differs."
+        }
+    }
+
+    /// XEMU_IOS_PRESENTER_FIT
+    var environmentValue: String { rawValue }
+
+    /// xemu_ios_set_display_fit
+    var coreValue: CInt {
+        switch self {
+        case .scale:
+            return 0
+        case .stretch:
+            return 1
+        }
+    }
+
+    var next: DisplayFitMode {
+        self == .scale ? .stretch : .scale
+    }
+}
+
+extension Notification.Name {
+    /// Posted after DisplayAspectMode / DisplayFitMode change outside Settings
+    static let dukeXDisplayFramingChanged = Notification.Name("DukeXDisplayFramingChanged")
+}

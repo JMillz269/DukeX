@@ -60,6 +60,18 @@ final class EmulatorFileStore: ObservableObject {
             UserDefaults.standard.set(autoLaunchDashboardOnOpenEnabled, forKey: Self.autoLaunchDashboardOnOpenKey)
         }
     }
+    @Published var displayAspectMode: DisplayAspectMode {
+        didSet {
+            UserDefaults.standard.set(displayAspectMode.rawValue, forKey: DisplayAspectMode.defaultsKey)
+            XemuDisplayFramingBridge.shared.apply()
+        }
+    }
+    @Published var displayFitMode: DisplayFitMode {
+        didSet {
+            UserDefaults.standard.set(displayFitMode.rawValue, forKey: DisplayFitMode.defaultsKey)
+            XemuDisplayFramingBridge.shared.apply()
+        }
+    }
     @Published var presentPacingMode: PresentPacingMode {
         didSet {
             UserDefaults.standard.set(presentPacingMode.rawValue, forKey: PresentPacingMode.defaultsKey)
@@ -462,6 +474,8 @@ final class EmulatorFileStore: ObservableObject {
         autoJITBeforeLaunchEnabled = UserDefaults.standard.object(forKey: Self.autoJITBeforeLaunchKey) as? Bool ?? true
         autoLaunchDashboardOnOpenEnabled = UserDefaults.standard.object(forKey: Self.autoLaunchDashboardOnOpenKey) as? Bool ?? false
         presentPacingMode = PresentPacingMode.current
+        displayAspectMode = DisplayAspectMode.current
+        displayFitMode = DisplayFitMode.current
         metalHUDEnabled = UserDefaults.standard.object(forKey: Self.metalHUDEnabledKey) as? Bool ?? false
         forceThirtyFPSLockEnabled = UserDefaults.standard.object(forKey: Self.forceThirtyFPSLockEnabledKey) as? Bool ?? false
         depthClampEnabled = UserDefaults.standard.object(forKey: Self.depthClampEnabledKey) as? Bool ?? true
@@ -513,6 +527,25 @@ final class EmulatorFileStore: ObservableObject {
         selectedLandscapeSkinID = UserDefaults.standard.string(forKey: Self.selectedLandscapeSkinIDKey) ?? selectedSkinID
         setenv("XEMU_IOS_UNIVERSAL_JIT", UniversalJITSupport.environmentValue(for: universalJITEnabled), 1)
         setenv("XEMU_IOS_JIT_MODE", UniversalJITSupport.currentMode.environmentValue, 1)
+        // The in-game menu changes the display framing too
+        NotificationCenter.default.addObserver(
+            forName: .dukeXDisplayFramingChanged,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.reloadDisplayFraming()
+            }
+        }
+    }
+
+    private func reloadDisplayFraming() {
+        if displayAspectMode != DisplayAspectMode.current {
+            displayAspectMode = DisplayAspectMode.current
+        }
+        if displayFitMode != DisplayFitMode.current {
+            displayFitMode = DisplayFitMode.current
+        }
     }
 
     private static func currentThemeMode() -> DukeXThemeMode {

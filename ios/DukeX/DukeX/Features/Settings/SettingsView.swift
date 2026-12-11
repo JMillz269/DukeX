@@ -46,6 +46,32 @@ struct SettingsView: View {
             .dukeXThemedListRowBackground()
 
             Section("Display") {
+                Picker(selection: $store.displayAspectMode) {
+                    ForEach(DisplayAspectMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                } label: {
+                    Label("Aspect Ratio", systemImage: "aspectratio")
+                }
+                .pickerStyle(.segmented)
+
+                Text("Aspect Ratio: \(store.displayAspectMode.detail)")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
+                Picker(selection: $store.displayFitMode) {
+                    ForEach(DisplayFitMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                } label: {
+                    Label("Fit", systemImage: "arrow.up.left.and.arrow.down.right")
+                }
+                .pickerStyle(.segmented)
+
+                Text("Fit: \(store.displayFitMode.detail) Both apply right away, also from the in-game menu.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
                 Toggle(isOn: $store.metalHUDEnabled) {
                     Label("Metal HUD", systemImage: "gauge.with.dots.needle.67percent")
                 }
