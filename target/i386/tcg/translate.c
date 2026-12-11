@@ -32,6 +32,9 @@
 #include "exec/helper-gen.h"
 #include "helper-tcg.h"
 #include "decode-new.h"
+#ifdef CONFIG_IOS
+#include "accel/tcg/tb-jmp-cache.h"
+#endif
 
 #include "exec/log.h"
 
@@ -188,6 +191,9 @@ typedef struct DisasContext {
     DisasContextBase base;
 #ifdef CONFIG_IOS
     int ios_jump_kind;
+    /* Jump cache checked in translated code (gen_ios_inline_lookup) */
+    bool ios_inline_lookup;
+    uint32_t ios_cflags; /* cpu->tcg_cflags at translation */
 #endif
 
     target_ulong pc;       /* pc = eip + cs_base */
@@ -2896,6 +2902,78 @@ static void gen_bnd_jmp(DisasContext *s)
  * single step traps, resetting the RF flag, and handling the interrupt
  * shadow.
  */
+#ifdef CONFIG_IOS
+/*
+ * What helper_ios_lookup_tb_ptr does on a jump cache hit, in translated
+ * code: about 75% of Morrowind's ~12M lookups a second are returns, and
+ * the helper call around them cost ~9% of the vCPU thread (log 7ad6521f).
+ * Same checks as tb_lookup(): the entry's pc, and the block's cs_base,
+ * flags and cflags against the current state. Only for flat code segments
+ * (cs_base 0, which a near jump cannot change), and with no breakpoint or
+ * single-step, which the helper path handles. On any mismatch: @slow.
+ */
+static void gen_ios_inline_lookup(DisasContext *s, TCGLabel *slow)
+{
+    const int cpu_off = -(int)sizeof(CPUState);
+    TCGv_i32 pc = tcg_temp_new_i32();
+    TCGv_i32 t32 = tcg_temp_new_i32();
+    TCGv_i32 cur = tcg_temp_new_i32();
+    TCGv_i64 t64 = tcg_temp_new_i64();
+    TCGv_i64 pc64 = tcg_temp_new_i64();
+    TCGv_ptr p = tcg_temp_new_ptr();
+    TCGv_ptr e = tcg_temp_new_ptr();
+    TCGv_ptr tb = tcg_temp_new_ptr();
+    TCGv eflags = tcg_temp_new();
+
+    QEMU_BUILD_BUG_ON(sizeof(((CPUJumpCache *)0)->array[0]) != 16);
+    QEMU_BUILD_BUG_ON(sizeof_field(TranslationBlock, flags) != 4);
+    QEMU_BUILD_BUG_ON(sizeof_field(TranslationBlock, cflags) != 4);
+    QEMU_BUILD_BUG_ON(sizeof_field(TranslationBlock, cs_base) != 8);
+    QEMU_BUILD_BUG_ON(sizeof_field(CPUState, singlestep_enabled) != 4);
+
+    /* Debugging state the helper would honour */
+    tcg_gen_ld_i32(t32, tcg_env,
+                   cpu_off + offsetof(CPUState, singlestep_enabled));
+    tcg_gen_brcondi_i32(TCG_COND_NE, t32, 0, slow);
+    tcg_gen_ld_ptr(p, tcg_env,
+                   cpu_off + offsetof(CPUState, breakpoints.tqh_first));
+    tcg_gen_brcondi_ptr(TCG_COND_NE, p, 0, slow);
+
+    /* pc = eip (cs_base 0); entry = &jc->array[hash(pc)] */
+    tcg_gen_trunc_tl_i32(pc, cpu_eip);
+    tcg_gen_muli_i32(t32, pc, TB_JC_IOS_HASH_MUL);
+    tcg_gen_shri_i32(t32, t32, 32 - TB_JMP_CACHE_BITS);
+    tcg_gen_shli_i32(t32, t32, 4);
+    tcg_gen_ext_i32_ptr(p, t32);
+    tcg_gen_ld_ptr(e, tcg_env, cpu_off + offsetof(CPUState, tb_jmp_cache));
+    tcg_gen_add_ptr(e, e, p);
+
+    /* entry.pc == pc and entry.tb != NULL */
+    tcg_gen_ld_i64(t64, e, offsetof(CPUJumpCache, array[0].pc));
+    tcg_gen_extu_i32_i64(pc64, pc);
+    tcg_gen_brcond_i64(TCG_COND_NE, t64, pc64, slow);
+    tcg_gen_ld_ptr(tb, e, offsetof(CPUJumpCache, array[0].tb));
+    tcg_gen_brcondi_ptr(TCG_COND_EQ, tb, 0, slow);
+
+    /* tb->cs_base == 0, tb->cflags == curr_cflags(), tb->flags == state */
+    tcg_gen_ld_i64(t64, tb, offsetof(TranslationBlock, cs_base));
+    tcg_gen_brcondi_i64(TCG_COND_NE, t64, 0, slow);
+    tcg_gen_ld_i32(t32, tb, offsetof(TranslationBlock, cflags));
+    tcg_gen_brcondi_i32(TCG_COND_NE, t32, s->ios_cflags, slow);
+    tcg_gen_ld_i32(cur, tcg_env, offsetof(CPUX86State, hflags));
+    tcg_gen_ld_tl(eflags, tcg_env, offsetof(CPUX86State, eflags));
+    tcg_gen_trunc_tl_i32(t32, eflags);
+    tcg_gen_andi_i32(t32, t32,
+                     IOPL_MASK | TF_MASK | RF_MASK | VM_MASK | AC_MASK);
+    tcg_gen_or_i32(cur, cur, t32);
+    tcg_gen_ld_i32(t32, tb, offsetof(TranslationBlock, flags));
+    tcg_gen_brcond_i32(TCG_COND_NE, t32, cur, slow);
+
+    tcg_gen_ld_ptr(p, tb, offsetof(TranslationBlock, tc.ptr));
+    tcg_gen_goto_ptr_ios(p);
+}
+#endif
+
 static void
 gen_eob(DisasContext *s, int mode)
 {
@@ -2929,6 +3007,14 @@ gen_eob(DisasContext *s, int mode)
             tcg_gen_exit_tb(NULL, 0);
         } else {
             TCGv_ptr ptr = tcg_temp_new_ptr();
+
+            if (s->ios_inline_lookup && s->ios_jump_kind != IOS_JUMP_FAR &&
+                s->ios_jump_kind != IOS_JUMP_OTHER) {
+                TCGLabel *slow = gen_new_label();
+
+                gen_ios_inline_lookup(s, slow);
+                gen_set_label(slow);
+            }
 
             gen_helper_ios_lookup_tb_ptr(ptr, tcg_env,
                                          tcg_constant_i32(s->ios_jump_kind));
@@ -4451,6 +4537,10 @@ static void i386_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cpu)
     dc->flags = flags;
 #ifdef CONFIG_IOS
     dc->ios_jump_kind = IOS_JUMP_OTHER;
+    dc->ios_cflags = cpu->tcg_cflags;
+    dc->ios_inline_lookup = tb_ios_inline_lookup_allowed(cpu) &&
+                            !(flags & HF_CS64_MASK) &&
+                            dc->base.tb->cs_base == 0;
 #endif
 #ifndef CONFIG_USER_ONLY
     dc->cpl = cpl;

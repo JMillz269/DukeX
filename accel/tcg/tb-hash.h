@@ -54,6 +54,7 @@ static inline unsigned int tb_jmp_cache_hash_page(vaddr pc)
  * startup: XEMU_IOS_JC_HASH=0 keeps the upstream layout.
  */
 extern bool tb_jmp_cache_ios_mixed;
+extern bool tb_ios_inline_lookup;
 
 /*
  * Pages (4K, 32-bit space) that may have jump cache entries, so a flush of
@@ -85,7 +86,7 @@ static inline unsigned int tb_jmp_cache_hash_func(vaddr pc)
 #ifdef CONFIG_IOS
     if (likely(tb_jmp_cache_ios_mixed)) {
         uint32_t x = (uint32_t)pc ^ (uint32_t)((uint64_t)pc >> 32);
-        return (x * 0x9e3779b1u) >> (32 - TB_JMP_CACHE_BITS);
+        return (x * TB_JC_IOS_HASH_MUL) >> (32 - TB_JMP_CACHE_BITS);
     }
 #endif
     tmp = pc ^ (pc >> (TARGET_PAGE_BITS - TB_JMP_PAGE_BITS));

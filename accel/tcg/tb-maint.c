@@ -777,6 +777,10 @@ static void tb_remove(TranslationBlock *tb)
  * Must be called from a context in which no cpus are running,
  * e.g. start_exclusive() or vm_stop().
  */
+#ifdef CONFIG_IOS
+static void xpage_reset(void);
+#endif
+
 void tb_flush__exclusive_or_serial(void)
 {
     CPUState *cpu;
@@ -790,6 +794,9 @@ void tb_flush__exclusive_or_serial(void)
     CPU_FOREACH(cpu) {
         tcg_flush_jmp_cache(cpu);
     }
+#ifdef CONFIG_IOS
+    xpage_reset();
+#endif
 
     qht_reset_size(&tb_ctx.htable, CODE_GEN_HTABLE_SIZE);
     qht_reset_size(&tb_ctx.inv_htable, CODE_GEN_HTABLE_SIZE);
@@ -886,6 +893,7 @@ void tb_reset_jump(TranslationBlock *tb, int n)
 
 #ifdef CONFIG_IOS
 bool tb_jmp_cache_ios_mixed = true;
+bool tb_ios_inline_lookup = true;
 unsigned long tb_jc_ios_pages[TB_JC_IOS_PAGES / BITS_PER_LONG];
 bool tb_ios_xpage_enabled = true;
 
@@ -900,9 +908,12 @@ void tb_ios_options_init(void)
 {
     tb_jmp_cache_ios_mixed = ios_env_on("XEMU_IOS_JC_HASH");
     tb_ios_xpage_enabled = ios_env_on("XEMU_IOS_XPAGE_CHAIN");
-    fprintf(stderr, "xemu_ios: tb: jump cache hash %s, cross-page chaining %s\n",
+    tb_ios_inline_lookup = ios_env_on("XEMU_IOS_INLINE_LOOKUP");
+    fprintf(stderr, "xemu_ios: tb: jump cache hash %s, cross-page chaining %s, "
+            "inline lookup %s\n",
             tb_jmp_cache_ios_mixed ? "mixed" : "by page",
-            tb_ios_xpage_enabled ? "on" : "off");
+            tb_ios_xpage_enabled ? "on" : "off",
+            tb_ios_inline_lookup && tb_jmp_cache_ios_mixed ? "on" : "off");
 }
 
 /*
@@ -966,16 +977,33 @@ static void xpage_unlink(TranslationBlock *orig, int n_orig)
     XEMU_IOS_EXEC_STAT(xpage_unlinked);
 }
 
-static gboolean xpage_unlink_tb(gpointer key, gpointer value, gpointer data)
-{
-    TranslationBlock *tb = value;
+/*
+ * Jump slots that were linked across pages, each listed once (the TB's
+ * ios_xpage_listed bit). Walking the whole TB tree on every flush cost 3-5%
+ * of the vCPU thread in Morrowind (log 7ad6521f, ~4 flushes/s); this list
+ * holds only a few thousand slots. Entries stay valid until tb_flush, which
+ * empties the list: invalidated TBs are skipped by xpage_unlink (their
+ * jmp_dest has the LSB set), recycled ones keep their code and bits.
+ */
+typedef struct XpageSlot {
+    TranslationBlock *tb;
+    int n;
+} XpageSlot;
 
-    for (int n = 0; n < 2; n++) {
-        if (tb->ios_xpage_jmp & (1 << n)) {
-            xpage_unlink(tb, n);
-        }
+static XpageSlot *xpage_slots;
+static size_t xpage_nslots, xpage_cap;
+
+void tb_ios_xpage_record(TranslationBlock *tb, int n)
+{
+    if (tb->ios_xpage_listed & (1 << n)) {
+        return;
     }
-    return false;
+    if (xpage_nslots == xpage_cap) {
+        xpage_cap = xpage_cap ? xpage_cap * 2 : 1024;
+        xpage_slots = g_renew(XpageSlot, xpage_slots, xpage_cap);
+    }
+    xpage_slots[xpage_nslots++] = (XpageSlot){ tb, n };
+    tb->ios_xpage_listed |= 1 << n;
 }
 
 static void xpage_unlink_all(void)
@@ -985,8 +1013,22 @@ static void xpage_unlink_all(void)
     bitmap_zero(xpage_targets, XPAGE_PAGES);
     /* As tb_phys_invalidate__locked: may run inside a helper */
     qemu_thread_jit_write();
-    tcg_tb_foreach(xpage_unlink_tb, NULL);
+    for (size_t i = 0; i < xpage_nslots; i++) {
+        TranslationBlock *tb = xpage_slots[i].tb;
+
+        xpage_unlink(tb, xpage_slots[i].n);
+        tb->ios_xpage_listed &= ~(1 << xpage_slots[i].n);
+    }
     qemu_thread_jit_execute();
+    xpage_nslots = 0;
+}
+
+/* Every TB is about to be discarded: forget their slots */
+static void xpage_reset(void)
+{
+    xpage_nslots = 0;
+    xpage_any = false;
+    bitmap_zero(xpage_targets, XPAGE_PAGES);
 }
 
 void tb_ios_xpage_flush(vaddr addr, vaddr npages)

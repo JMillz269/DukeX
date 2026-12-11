@@ -185,6 +185,15 @@ struct SettingsView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 
+                Toggle(isOn: $store.inlineLookupEnabled) {
+                    Label("CPU: Inline Jump Lookups", systemImage: "arrow.uturn.backward")
+                }
+                .disabled(!store.jumpCacheHashEnabled)
+
+                Text("On: after a return or indirect jump, translated code checks that cache itself and only calls out to the emulator on a miss. Needs Spread Jump Cache. Off: every such jump calls out. Changes apply on the next launch.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
                 Toggle(isOn: $store.gpuMipTargetsEnabled) {
                     Label("GPU: Mipmaps From Render Targets", systemImage: "square.stack.3d.down.right")
                 }

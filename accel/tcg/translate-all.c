@@ -353,6 +353,7 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
     trace_translate_block(tb, s.pc, tb->tc.ptr);
 #ifdef CONFIG_IOS
     tb->ios_xpage_jmp = 0;
+    tb->ios_xpage_listed = 0;
 #endif
 
     gen_code_size = setjmp_gen_code(env, tb, s.pc, host_pc, &max_insns, &ti);

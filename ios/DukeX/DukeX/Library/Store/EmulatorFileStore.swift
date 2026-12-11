@@ -156,6 +156,11 @@ final class EmulatorFileStore: ObservableObject {
             UserDefaults.standard.set(jumpCacheHashEnabled, forKey: Self.jumpCacheHashEnabledKey)
         }
     }
+    @Published var inlineLookupEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(inlineLookupEnabled, forKey: Self.inlineLookupEnabledKey)
+        }
+    }
     @Published var gpuMipTargetsEnabled: Bool {
         didSet {
             UserDefaults.standard.set(gpuMipTargetsEnabled, forKey: Self.gpuMipTargetsEnabledKey)
@@ -292,6 +297,7 @@ final class EmulatorFileStore: ObservableObject {
     static let fastSSEEnabledKey = "DukeXFastSSEEnabled"
     static let crossPageChainEnabledKey = "DukeXCrossPageChainEnabled"
     static let jumpCacheHashEnabledKey = "DukeXJumpCacheHashEnabled"
+    static let inlineLookupEnabledKey = "DukeXInlineLookupEnabled"
     static let hardFPUEnabledKey = "DukeXHardFPUEnabled"
     static let metalQueriesEnabledKey = "DukeXMetalQueriesEnabled"
     static let asyncShadersEnabledKey = "DukeXAsyncShadersEnabled"
@@ -466,6 +472,7 @@ final class EmulatorFileStore: ObservableObject {
         fastSSEEnabled = UserDefaults.standard.object(forKey: Self.fastSSEEnabledKey) as? Bool ?? true
         crossPageChainEnabled = UserDefaults.standard.object(forKey: Self.crossPageChainEnabledKey) as? Bool ?? true
         jumpCacheHashEnabled = UserDefaults.standard.object(forKey: Self.jumpCacheHashEnabledKey) as? Bool ?? true
+        inlineLookupEnabled = UserDefaults.standard.object(forKey: Self.inlineLookupEnabledKey) as? Bool ?? true
         hardFPUEnabled = UserDefaults.standard.object(forKey: Self.hardFPUEnabledKey) as? Bool ?? true
         metalQueriesEnabled = UserDefaults.standard.object(forKey: Self.metalQueriesEnabledKey) as? Bool ?? true
         asyncShadersEnabled = UserDefaults.standard.object(forKey: Self.asyncShadersEnabledKey) as? Bool ?? true

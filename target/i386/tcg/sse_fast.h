@@ -35,7 +35,9 @@
 #include <fenv.h>
 #endif
 
+#ifdef __clang__
 #pragma STDC FP_CONTRACT OFF
+#endif
 
 /* -1 until read; bit 0: fast path on; bit 1: statistics (profiler on) */
 static int sse_fast_mode = -1;

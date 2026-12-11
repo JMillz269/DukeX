@@ -629,6 +629,14 @@ const void *HELPER(lookup_tb_ptr)(CPUArchState *env)
 }
 
 #ifdef CONFIG_IOS
+bool tb_ios_inline_lookup_allowed(CPUState *cpu)
+{
+    return tb_ios_inline_lookup && tb_jmp_cache_ios_mixed &&
+           !qatomic_read(&one_insn_per_tb) &&
+           !qemu_loglevel_mask(CPU_LOG_TB_NOCHAIN | CPU_LOG_TB_CPU |
+                               CPU_LOG_EXEC);
+}
+
 const void *tb_ios_lookup_ptr(CPUState *cpu, vaddr pc, uint64_t cs_base,
                               uint32_t flags, unsigned kind)
 {
@@ -1289,7 +1297,12 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
 #ifdef CONFIG_IOS
                 if (unlikely(last_tb->ios_xpage_jmp & (1 << tb_exit))) {
                     tb_ios_xpage_mark(s.pc);
-                }
+                    tb_add_jump(last_tb, tb_exit, tb);
+                    if (qatomic_read(&last_tb->jmp_dest[tb_exit]) ==
+                        (uintptr_t)tb) {
+                        tb_ios_xpage_record(last_tb, tb_exit);
+                    }
+                } else
 #endif
                 tb_add_jump(last_tb, tb_exit, tb);
             }

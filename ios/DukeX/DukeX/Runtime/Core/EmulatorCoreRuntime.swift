@@ -766,6 +766,8 @@ final class EmulatorCoreRuntime: ObservableObject {
             UserDefaults.standard.object(forKey: EmulatorFileStore.crossPageChainEnabledKey) as? Bool ?? true
         let jumpCacheHash =
             UserDefaults.standard.object(forKey: EmulatorFileStore.jumpCacheHashEnabledKey) as? Bool ?? true
+        let inlineLookup =
+            UserDefaults.standard.object(forKey: EmulatorFileStore.inlineLookupEnabledKey) as? Bool ?? true
         let gpuMipTargets =
             UserDefaults.standard.object(forKey: EmulatorFileStore.gpuMipTargetsEnabledKey) as? Bool ?? true
         let presentOnChange =
@@ -818,6 +820,7 @@ final class EmulatorCoreRuntime: ObservableObject {
             ("XEMU_IOS_FAST_SSE", fastSSE ? "1" : "0"),
             ("XEMU_IOS_XPAGE_CHAIN", crossPageChain ? "1" : "0"),
             ("XEMU_IOS_JC_HASH", jumpCacheHash ? "1" : "0"),
+            ("XEMU_IOS_INLINE_LOOKUP", inlineLookup ? "1" : "0"),
             ("XEMU_IOS_HARD_FPU", hardFPU ? "1" : "0"),
             ("XEMU_IOS_FIRSTFIT_MUTEX", firstFitLocks ? "1" : "0"),
             ("XEMU_IOS_DISABLE_SHADER_DEPTH", "1"),

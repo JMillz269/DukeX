@@ -152,6 +152,8 @@ struct TranslationBlock {
      * links are removed when that page's mapping is flushed.
      */
     uint8_t ios_xpage_jmp;
+    /* ... of those, the ones already in the cross-page link list */
+    uint8_t ios_xpage_listed;
 #endif
 };
 
@@ -165,6 +167,17 @@ extern bool tb_ios_xpage_enabled;
  */
 const void *tb_ios_lookup_ptr(CPUState *cpu, vaddr pc, uint64_t cs_base,
                               uint32_t flags, unsigned kind);
+
+/*
+ * Whether a target may check the jump cache in translated code: the mixed
+ * hash is in use (tb_jmp_cache_hash_func), the option is on
+ * (XEMU_IOS_INLINE_LOOKUP), and nothing that makes curr_cflags() differ
+ * from cpu->tcg_cflags is active. Breakpoints and single-step can appear
+ * later, so translated code still checks those two itself.
+ */
+bool tb_ios_inline_lookup_allowed(CPUState *cpu);
+/* The multiplier of the mixed jump cache hash */
+#define TB_JC_IOS_HASH_MUL 0x9e3779b1u
 #endif
 
 /* The alignment given to TranslationBlock during allocation. */
