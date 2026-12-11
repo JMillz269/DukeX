@@ -13,12 +13,10 @@
 #include "renderer.h"
 
 #define TRACE_FRAMES 4
-#define TRACE_MAX_LINES 900
+#define TRACE_MAX_LINES 1000
 #define TRACE_INTERVAL_US (30 * G_USEC_PER_SEC)
 /* Frames with fewer draws are menus or loading screens */
 #define TRACE_MIN_DRAWS 600
-/* Draws this small are likely full screen passes */
-#define TRACE_SMALL_DRAW 8
 
 static void write_line(MtlTrace *trace)
 {
@@ -68,28 +66,6 @@ static void end_pass(PGRAPHMtlState *r)
     r->trace.pass[0] = '\0';
 }
 
-/* Whether a range of video memory touches any render target */
-static bool touches_target(PGRAPHMtlState *r, hwaddr addr, size_t length)
-{
-    MtlSurface *color;
-    QTAILQ_FOREACH(color, &r->surfaces, entry) {
-        if (color->vram_addr < addr + length &&
-            addr < color->vram_addr + color->size) {
-            return true;
-        }
-    }
-
-    MtlDepthSurface *depth;
-    QTAILQ_FOREACH(depth, &r->depth_surfaces, entry) {
-        size_t size = (size_t)depth->width * depth->height * 4;
-        if (depth->vram_addr < addr + length &&
-            addr < depth->vram_addr + size) {
-            return true;
-        }
-    }
-    return false;
-}
-
 void pgraph_mtl_trace_draw(NV2AState *d, const MtlProgram *program,
                            const MtlSurface *color, bool depth,
                            const MtlDraw *draw, unsigned int vertices)
@@ -117,8 +93,6 @@ void pgraph_mtl_trace_draw(NV2AState *d, const MtlProgram *program,
     }
     r->trace.pass_draws++;
 
-    /* The first traced frame lists every draw, the rest the notable ones */
-    bool interesting = r->trace.frames == 1 || vertices <= TRACE_SMALL_DRAW;
     GString *textures = g_string_new(NULL);
 
     for (int i = 0; i < NV2A_MAX_TEXTURES; i++) {
@@ -133,28 +107,37 @@ void pgraph_mtl_trace_draw(NV2AState *d, const MtlProgram *program,
                                NV_PGRAPH_TEXADDRESS0_WRAP_V |
                                NV_PGRAPH_TEXADDRESS0_WRAP_P |
                                NV_PGRAPH_TEXADDRESS0_WRAP_Q);
-        interesting |= wrap || slot->surface != NULL || slot->depth != NULL ||
-                       touches_target(r, slot->addr, slot->length);
         g_string_append_printf(
             textures, " t%d %08x %ux%u f%x %s", i, (unsigned)slot->addr,
             slot->shape.width, slot->shape.height, slot->shape.color_format,
             slot->depth ? "depth" :
             slot->surface ? "target" :
             slot->kind != MTL_SAMPLER_NONE ? "memory" : "missing");
-        if (wrap) {
-            g_string_append_printf(textures, " address %08x", address);
+        g_string_append_printf(
+            textures, " a%x%s f%08x", address & 0xffff, wrap ? " WRAP" : "",
+            pgraph_reg_r(pg, NV_PGRAPH_TEXFILTER0 + i * 4));
+    }
+
+    /* Arrays as index:format/count/stride, then the constant ones */
+    GString *attrs = g_string_new(NULL);
+    for (int i = 0; i < NV2A_VERTEXSHADER_ATTRIBUTES; i++) {
+        const VertexAttribute *attr = &pg->vertex_attributes[i];
+        if (attr->count && !(pg->uniform_attrs & (1 << i))) {
+            g_string_append_printf(attrs, " %d:%x/%u/%u", i, attr->format,
+                                   attr->count, attr->stride);
         }
     }
 
-    if (interesting) {
-        pgraph_mtl_trace(
-            r, "  draw v%u p%u c0 %08x blend %08x at %u,%u %ux%u%s", vertices,
-            pg->primitive_mode, pgraph_reg_r(pg, NV_PGRAPH_CONTROL_0),
-            pgraph_reg_r(pg, NV_PGRAPH_BLEND), draw->scissor_x,
-            draw->scissor_y, draw->scissor_width, draw->scissor_height,
-            textures->str);
-    }
+    pgraph_mtl_trace(
+        r, "  draw v%u p%u c0 %08x c3 %08x blend %08x at %u,%u %ux%u%s |%s "
+        "const %04x", vertices, pg->primitive_mode,
+        pgraph_reg_r(pg, NV_PGRAPH_CONTROL_0),
+        pgraph_reg_r(pg, NV_PGRAPH_CONTROL_3),
+        pgraph_reg_r(pg, NV_PGRAPH_BLEND), draw->scissor_x, draw->scissor_y,
+        draw->scissor_width, draw->scissor_height, textures->str, attrs->str,
+        pg->uniform_attrs);
     g_string_free(textures, TRUE);
+    g_string_free(attrs, TRUE);
 }
 
 void pgraph_mtl_trace_flip(NV2AState *d)
