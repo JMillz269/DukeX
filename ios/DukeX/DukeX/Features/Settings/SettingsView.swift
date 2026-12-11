@@ -72,6 +72,18 @@ struct SettingsView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 
+                Picker(selection: $store.consoleVideoMode) {
+                    ForEach(ConsoleVideoMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                } label: {
+                    Label("Xbox TV Mode", systemImage: "tv")
+                }
+
+                Text("\(store.consoleVideoMode.detail) Games read this when they start, so a change shows after Restart Game or the next game you launch. Only games with widescreen support change.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
                 Toggle(isOn: $store.metalHUDEnabled) {
                     Label("Metal HUD", systemImage: "gauge.with.dots.needle.67percent")
                 }

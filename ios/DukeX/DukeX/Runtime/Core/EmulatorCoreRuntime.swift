@@ -798,6 +798,7 @@ final class EmulatorCoreRuntime: ObservableObject {
             ("XEMU_IOS_PRESENTER_LANDSCAPE_ALIGN_Y", "0.5"),
             ("XEMU_IOS_PRESENTER_ASPECT", DisplayAspectMode.current.environmentValue),
             ("XEMU_IOS_PRESENTER_FIT", DisplayFitMode.current.environmentValue),
+            ("XEMU_IOS_CONSOLE_VIDEO_MODE", ConsoleVideoMode.current.environmentValue),
             ("XEMU_IOS_PRESENTER_LINEAR_FILTER", "1"),
             ("XEMU_IOS_PRESENTER_FLIP_X", "0"),
             ("XEMU_IOS_PRESENTER_FLIP_Y", "1"),
@@ -1100,6 +1101,8 @@ extension EmulatorCoreRuntime {
         // Framing can change while the core runs (XemuDisplayFramingBridge)
         "XEMU_IOS_PRESENTER_ASPECT",
         "XEMU_IOS_PRESENTER_FIT",
+        // Applied at each machine reset, which a game switch does
+        "XEMU_IOS_CONSOLE_VIDEO_MODE",
         "XEMU_IOS_VK_PIPELINE_CACHE_PATH"
     ]
 

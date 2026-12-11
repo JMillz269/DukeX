@@ -72,6 +72,12 @@ final class EmulatorFileStore: ObservableObject {
             XemuDisplayFramingBridge.shared.apply()
         }
     }
+    @Published var consoleVideoMode: ConsoleVideoMode {
+        didSet {
+            UserDefaults.standard.set(consoleVideoMode.rawValue, forKey: ConsoleVideoMode.defaultsKey)
+            XemuDisplayFramingBridge.shared.apply()
+        }
+    }
     @Published var presentPacingMode: PresentPacingMode {
         didSet {
             UserDefaults.standard.set(presentPacingMode.rawValue, forKey: PresentPacingMode.defaultsKey)
@@ -476,6 +482,7 @@ final class EmulatorFileStore: ObservableObject {
         presentPacingMode = PresentPacingMode.current
         displayAspectMode = DisplayAspectMode.current
         displayFitMode = DisplayFitMode.current
+        consoleVideoMode = ConsoleVideoMode.current
         metalHUDEnabled = UserDefaults.standard.object(forKey: Self.metalHUDEnabledKey) as? Bool ?? false
         forceThirtyFPSLockEnabled = UserDefaults.standard.object(forKey: Self.forceThirtyFPSLockEnabledKey) as? Bool ?? false
         depthClampEnabled = UserDefaults.standard.object(forKey: Self.depthClampEnabledKey) as? Bool ?? true

@@ -50,6 +50,7 @@ final class XemuDisplayFramingBridge {
     private typealias SetMode = @convention(c) (CInt) -> Void
     private var setAspect: SetMode?
     private var setFit: SetMode?
+    private var setConsoleVideoMode: SetMode?
 
     func apply() {
         if setAspect == nil || setFit == nil {
@@ -60,6 +61,8 @@ final class XemuDisplayFramingBridge {
         }
         setAspect(DisplayAspectMode.current.coreValue)
         setFit(DisplayFitMode.current.coreValue)
+        // Takes effect at the next machine reset (restart or game switch)
+        setConsoleVideoMode?(ConsoleVideoMode.current.coreValue)
     }
 
     private func resolve() {
@@ -77,5 +80,8 @@ final class XemuDisplayFramingBridge {
 
         setAspect = unsafeBitCast(aspectSymbol, to: SetMode.self)
         setFit = unsafeBitCast(fitSymbol, to: SetMode.self)
+        if let videoModeSymbol = dlsym(handle, "xemu_ios_set_console_video_mode") {
+            setConsoleVideoMode = unsafeBitCast(videoModeSymbol, to: SetMode.self)
+        }
     }
 }

@@ -31,6 +31,7 @@
 #include "qapi/error.h"
 #include "hw/loader.h"
 #include "migration/vmstate.h"
+#include "system/reset.h"
 
 #define TYPE_SMBUS_STORAGE "smbus-storage"
 #define SMBUS_STORAGE(obj) OBJECT_CHECK(SMBusStorageDevice, (obj), \
@@ -52,6 +53,105 @@ typedef struct SMBusStorageDevice {
     uint32_t offset;
     bool persist;
 } SMBusStorageDevice;
+
+/*
+ * Console video mode (the dashboard's Widescreen / Letterbox / Normal), set by
+ * the iOS app over what the EEPROM file holds. It patches the EEPROM's user
+ * section in memory only; the kernel reads it when the machine starts, so a
+ * change shows from the next boot or reset.
+ */
+#define EEPROM_ADDR 0x54
+#define EEPROM_SIZE 256
+#define EEPROM_USER_CHECKSUM 0x60
+#define EEPROM_USER_START 0x64
+#define EEPROM_USER_LENGTH 0x5C
+#define EEPROM_VIDEO_FLAGS 0x94
+#define VIDEO_FLAG_WIDESCREEN 0x00010000
+#define VIDEO_FLAG_LETTERBOX 0x00100000
+
+enum {
+    CONSOLE_VIDEO_AS_SAVED,
+    CONSOLE_VIDEO_NORMAL,
+    CONSOLE_VIDEO_LETTERBOX,
+    CONSOLE_VIDEO_WIDESCREEN,
+};
+
+static int console_video_mode = -1; /* -1 until read from the environment */
+
+void xemu_ios_set_console_video_mode(int mode);
+void xemu_ios_set_console_video_mode(int mode)
+{
+    if (mode >= CONSOLE_VIDEO_AS_SAVED && mode <= CONSOLE_VIDEO_WIDESCREEN) {
+        qatomic_set(&console_video_mode, mode);
+    }
+}
+
+/* The same sum as eeprom_generation.c */
+static uint32_t eeprom_crc(const uint8_t *data, size_t len)
+{
+    uint32_t high = 0, low = 0;
+
+    for (size_t i = 0; i < len / 4; i++) {
+        uint32_t val = ldl_le_p(data + i * 4);
+        uint64_t sum = ((uint64_t)high << 32) | low;
+        high = (sum + val) >> 32;
+        low += val;
+    }
+    return ~(high + low);
+}
+
+static void apply_console_video_mode(SMBusStorageDevice *s)
+{
+    if (s->addr != EEPROM_ADDR || s->size != EEPROM_SIZE) {
+        return;
+    }
+
+    int mode = qatomic_read(&console_video_mode);
+    if (mode < 0) {
+        const char *env = getenv("XEMU_IOS_CONSOLE_VIDEO_MODE");
+        mode = !env ? CONSOLE_VIDEO_AS_SAVED :
+               !strcmp(env, "normal") ? CONSOLE_VIDEO_NORMAL :
+               !strcmp(env, "letterbox") ? CONSOLE_VIDEO_LETTERBOX :
+               !strcmp(env, "widescreen") ? CONSOLE_VIDEO_WIDESCREEN :
+                                             CONSOLE_VIDEO_AS_SAVED;
+        int unset = -1;
+        qatomic_cmpxchg(&console_video_mode, unset, mode);
+        mode = qatomic_read(&console_video_mode);
+    }
+    if (mode == CONSOLE_VIDEO_AS_SAVED) {
+        return;
+    }
+
+    uint8_t *user = s->data + EEPROM_USER_START;
+    if (ldl_le_p(s->data + EEPROM_USER_CHECKSUM) !=
+        eeprom_crc(user, EEPROM_USER_LENGTH)) {
+        fprintf(stderr, "xemu_ios: eeprom: user settings checksum does not "
+                "match; video mode left as saved\n");
+        return;
+    }
+
+    uint32_t old_flags = ldl_le_p(s->data + EEPROM_VIDEO_FLAGS);
+    uint32_t flags = old_flags & ~(VIDEO_FLAG_WIDESCREEN | VIDEO_FLAG_LETTERBOX);
+    if (mode == CONSOLE_VIDEO_WIDESCREEN) {
+        flags |= VIDEO_FLAG_WIDESCREEN;
+    } else if (mode == CONSOLE_VIDEO_LETTERBOX) {
+        flags |= VIDEO_FLAG_LETTERBOX;
+    }
+    if (flags != old_flags) {
+        stl_le_p(s->data + EEPROM_VIDEO_FLAGS, flags);
+        stl_le_p(s->data + EEPROM_USER_CHECKSUM,
+                 eeprom_crc(user, EEPROM_USER_LENGTH));
+    }
+    fprintf(stderr, "xemu_ios: eeprom: video flags %08x -> %08x (%s)\n",
+            old_flags, flags,
+            mode == CONSOLE_VIDEO_WIDESCREEN ? "widescreen" :
+            mode == CONSOLE_VIDEO_LETTERBOX ? "letterbox" : "normal");
+}
+
+static void smbus_storage_system_reset(void *opaque)
+{
+    apply_console_video_mode(opaque);
+}
 
 static void smbus_storage_realize(DeviceState *dev, Error **errp)
 {
@@ -82,6 +182,8 @@ static void smbus_storage_realize(DeviceState *dev, Error **errp)
             return;
         }
         close(fd);
+        apply_console_video_mode(s);
+        qemu_register_reset(smbus_storage_system_reset, s);
     } else {
         error_setg(errp, "%s: file unspecified\n", __func__);
     }

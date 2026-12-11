@@ -848,3 +848,76 @@ extension Notification.Name {
     /// Posted after DisplayAspectMode / DisplayFitMode change outside Settings
     static let dukeXDisplayFramingChanged = Notification.Name("DukeXDisplayFramingChanged")
 }
+
+/// The Xbox's own TV setting (dashboard: Normal / Letterbox / Widescreen),
+/// stored in the EEPROM. Games read it when they start; widescreen games then
+/// render 16:9. As Saved leaves the EEPROM as it is.
+enum ConsoleVideoMode: String, CaseIterable, Identifiable {
+    case asSaved
+    case normal
+    case letterbox
+    case widescreen
+
+    var id: String { rawValue }
+
+    static let defaultsKey = "DukeXConsoleVideoMode"
+
+    static var current: ConsoleVideoMode {
+        let rawValue = UserDefaults.standard.string(forKey: defaultsKey) ?? ConsoleVideoMode.asSaved.rawValue
+        return ConsoleVideoMode(rawValue: rawValue) ?? .asSaved
+    }
+
+    var title: String {
+        switch self {
+        case .asSaved:
+            return "As Saved"
+        case .normal:
+            return "Normal"
+        case .letterbox:
+            return "Letterbox"
+        case .widescreen:
+            return "Widescreen"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .asSaved:
+            return "Uses the setting saved on the emulated Xbox (changeable in the Xbox dashboard)."
+        case .normal:
+            return "Games render for a 4:3 TV."
+        case .letterbox:
+            return "Games that support it show 16:9 content with black bars on a 4:3 picture."
+        case .widescreen:
+            return "Games that support it render 16:9. Pair it with Aspect Ratio Auto or 16:9."
+        }
+    }
+
+    /// XEMU_IOS_CONSOLE_VIDEO_MODE
+    var environmentValue: String {
+        switch self {
+        case .asSaved:
+            return "saved"
+        case .normal:
+            return "normal"
+        case .letterbox:
+            return "letterbox"
+        case .widescreen:
+            return "widescreen"
+        }
+    }
+
+    /// xemu_ios_set_console_video_mode
+    var coreValue: CInt {
+        switch self {
+        case .asSaved:
+            return 0
+        case .normal:
+            return 1
+        case .letterbox:
+            return 2
+        case .widescreen:
+            return 3
+        }
+    }
+}
