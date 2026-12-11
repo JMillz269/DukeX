@@ -999,7 +999,11 @@ DEF_METHOD(NV097, SET_CONTEXT_DMA_SEMAPHORE)
 
 DEF_METHOD(NV097, SET_CONTEXT_DMA_REPORT)
 {
-    d->pgraph.renderer->ops.process_pending_reports(d);
+    if (d->pgraph.renderer->ops.flush_reports) {
+        d->pgraph.renderer->ops.flush_reports(d);
+    } else {
+        d->pgraph.renderer->ops.process_pending_reports(d);
+    }
 
     pg->dma_report = parameter;
 }

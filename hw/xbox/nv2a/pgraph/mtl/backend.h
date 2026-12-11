@@ -30,6 +30,9 @@ typedef enum MtlImageFormat {
     MTL_IMAGE_BGR5A1,
     MTL_IMAGE_FORMAT_COUNT,
     MTL_IMAGE_DEPTH_STENCIL = MTL_IMAGE_FORMAT_COUNT, /* Never loaded/stored */
+    /* Depth buffers packed for sampling; never loaded/stored or cleared */
+    MTL_IMAGE_R32_UINT,
+    MTL_IMAGE_R16,
 } MtlImageFormat;
 
 /* Channel bits for mtl_image_clear */
@@ -159,8 +162,10 @@ bool mtl_texture_copy_from_image(MtlBackend *backend, MtlTexture *dst,
                                  unsigned int level, MtlImage *src);
 /* Queued; both images have the same size and format. */
 /*
- * Queued. Writes a depth/stencil image into a BGRA8 image of the same size as
- * the 32-bit words the guest would read there in Z24S8 layout.
+ * Queued. Writes a depth/stencil image into an image of the same size as the
+ * guest would read it: into BGRA8 as the bytes of Z24S8 words, into R32_UINT
+ * as the Z24S8 words themselves (depth << 8 | stencil), and into R16 as
+ * 16-bit fixed point depth.
  */
 void mtl_image_pack_depth(MtlBackend *backend, MtlImage *dst, MtlImage *depth);
 
@@ -264,6 +269,12 @@ typedef struct MtlDraw {
     MtlTexture *textures[MTL_NUM_TEXTURE_SLOTS];
     MtlSampler *texture_samplers[MTL_NUM_TEXTURE_SLOTS];
 
+    /*
+     * Nonzero: add the samples that pass the depth and stencil tests to this
+     * occlusion query segment (see mtl_query_*)
+     */
+    uint32_t query;
+
     MtlPrimitive primitive;
     unsigned int index_count; /* Zero to draw consecutive vertices */
     size_t index_offset;      /* 32-bit indices */
@@ -272,6 +283,19 @@ typedef struct MtlDraw {
 
 /* Queued. Draws to the same targets share a render pass. */
 void mtl_draw(MtlBackend *backend, const MtlDraw *draw);
+
+/*
+ * Occlusion queries. A draw with a nonzero query segment counts its passing
+ * samples into a slot of a GPU buffer; each segment uses a slot per render
+ * pass. mtl_query_free() is how many slots are left: with none, the caller
+ * must mtl_backend_wait() and mtl_query_read() before the next counting draw.
+ * mtl_query_read(), only after mtl_backend_wait(), returns the slots in the
+ * order they were taken (so segments never decrease) and frees them all.
+ */
+#define MTL_MAX_QUERIES 4096
+unsigned int mtl_query_free(MtlBackend *backend);
+unsigned int mtl_query_read(MtlBackend *backend, uint32_t *segments,
+                            uint64_t *counts);
 
 /* Hand queued work to the GPU without waiting for it. */
 void mtl_backend_flush(MtlBackend *backend);

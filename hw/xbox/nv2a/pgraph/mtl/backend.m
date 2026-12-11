@@ -54,6 +54,19 @@ static NSString *const shader_source =
      "    uint4 bytes = uint4((z >> 8) & 0xff, z & 0xff, s, (z >> 16) & 0xff);\n"
      "    return float4(bytes) / 255.0;\n"
      "}\n"
+     /* The Z24S8 words themselves */
+     "fragment uint4 depth_pack_u32_fs(VSOut in [[stage_in]],\n"
+     "                                 depth2d<float> depth [[texture(0)]],\n"
+     "                                 texture2d<uint> stencil [[texture(1)]]) {\n"
+     "    uint2 at = uint2(in.position.xy);\n"
+     "    uint z = uint(saturate(depth.read(at)) * 16777215.0);\n"
+     "    return uint4((z << 8) | (stencil.read(at).r & 0xff), 0, 0, 0);\n"
+     "}\n"
+     /* Z16; the R16 unorm target rounds to 16 bits */
+     "fragment float4 depth_pack_r16_fs(VSOut in [[stage_in]],\n"
+     "                                  depth2d<float> depth [[texture(0)]]) {\n"
+     "    return float4(saturate(depth.read(uint2(in.position.xy))), 0, 0, 1);\n"
+     "}\n"
      "fragment float4 display_fs(VSOut in [[stage_in]],\n"
      "                           texture2d<float> image [[texture(0)]]) {\n"
      "    constexpr sampler s(filter::linear, address::clamp_to_edge);\n"
@@ -99,6 +112,8 @@ struct MtlBackend {
                                              [CHANNEL_MASKS];
     id<MTLRenderPipelineState> depth_fill_pipeline;
     id<MTLRenderPipelineState> depth_pack_pipeline;
+    id<MTLRenderPipelineState> depth_pack_u32_pipeline;
+    id<MTLRenderPipelineState> depth_pack_r16_pipeline;
     id<MTLDepthStencilState> depth_fill_states[4];
 
     bool supports_bc;
@@ -126,6 +141,16 @@ struct MtlBackend {
     id<MTLTexture> pass_color, pass_depth;
     id<MTLRenderPipelineState> pass_pipeline;
 
+    /*
+     * Occlusion query slots. The open pass counts into slot pass_query (-1:
+     * not counting) for segment pass_segment.
+     */
+    id<MTLBuffer> visibility;
+    unsigned int queries_used;
+    uint32_t query_segments[MTL_MAX_QUERIES];
+    int pass_query;
+    uint32_t pass_segment;
+
     /* Most recently submitted work not yet waited for */
     id<MTLCommandBuffer> last_commands;
     unsigned int command_errors;
@@ -140,6 +165,10 @@ static MTLPixelFormat pixel_format(MtlImageFormat format)
         return MTLPixelFormatBGR5A1Unorm;
     case MTL_IMAGE_DEPTH_STENCIL:
         return MTLPixelFormatDepth32Float_Stencil8;
+    case MTL_IMAGE_R32_UINT:
+        return MTLPixelFormatR32Uint;
+    case MTL_IMAGE_R16:
+        return MTLPixelFormatR16Unorm;
     default:
         return MTLPixelFormatBGRA8Unorm;
     }
@@ -228,6 +257,7 @@ static void end_pass(MtlBackend *backend)
     backend->pass_color = nil;
     backend->pass_depth = nil;
     backend->pass_pipeline = nil;
+    backend->pass_query = -1;
 }
 
 /* The command buffer being filled, created on demand. */
@@ -447,7 +477,12 @@ MtlBackend *mtl_backend_create(void *metal_layer, void *vram, size_t vram_size,
         backend->ring = [backend->device
             newBufferWithLength:RING_SIZE
                         options:MTLResourceStorageModeShared];
-        if (!backend->ring || !create_dummy_textures(backend) ||
+        backend->visibility = [backend->device
+            newBufferWithLength:MTL_MAX_QUERIES * sizeof(uint64_t)
+                        options:MTLResourceStorageModeShared];
+        backend->pass_query = -1;
+        if (!backend->ring || !backend->visibility ||
+            !create_dummy_textures(backend) ||
             !create_depth_fill(backend)) {
             *error = "Metal renderer: could not set up drawing resources";
             mtl_backend_destroy(backend);
@@ -487,6 +522,9 @@ void mtl_backend_destroy(MtlBackend *backend)
     [backend->display_pipeline release];
     [backend->depth_fill_pipeline release];
     [backend->depth_pack_pipeline release];
+    [backend->depth_pack_u32_pipeline release];
+    [backend->depth_pack_r16_pipeline release];
+    [backend->visibility release];
     for (int i = 0; i < 4; i++) {
         [backend->depth_fill_states[i] release];
     }
@@ -1044,6 +1082,14 @@ static bool begin_pass(MtlBackend *backend, const MtlDraw *draw)
 
     MTLRenderPassDescriptor *desc =
         [MTLRenderPassDescriptor renderPassDescriptor];
+    /*
+     * Every draw pass can count samples. Each segment gets a fresh, zeroed
+     * slot per pass, so the slots must keep their values between passes.
+     */
+    desc.visibilityResultBuffer = backend->visibility;
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+        desc.visibilityResultType = MTLVisibilityResultTypeAccumulate;
+    }
     if (color) {
         desc.colorAttachments[0].texture = color;
         desc.colorAttachments[0].loadAction = MTLLoadActionLoad;
@@ -1086,6 +1132,23 @@ void mtl_draw(MtlBackend *backend, const MtlDraw *draw)
         if (draw->depth) {
             [pass setDepthStencilState:draw->depth_state->state];
             [pass setStencilReferenceValue:draw->stencil_ref];
+        }
+        bool counting = backend->pass_query >= 0 &&
+                        backend->pass_segment == draw->query;
+        if (draw->query && !counting &&
+            backend->queries_used < MTL_MAX_QUERIES) {
+            unsigned int slot = backend->queries_used++;
+            ((uint64_t *)backend->visibility.contents)[slot] = 0;
+            backend->query_segments[slot] = draw->query;
+            backend->pass_query = slot;
+            backend->pass_segment = draw->query;
+            [pass setVisibilityResultMode:MTLVisibilityResultModeCounting
+                                   offset:slot * sizeof(uint64_t)];
+        } else if (!counting && backend->pass_query >= 0) {
+            /* Not counting, or out of slots (the caller prevents that) */
+            backend->pass_query = -1;
+            [pass setVisibilityResultMode:MTLVisibilityResultModeDisabled
+                                   offset:0];
         }
 
         MTLViewport viewport = { 0, 0, draw->viewport_width,
@@ -1154,6 +1217,25 @@ void mtl_draw(MtlBackend *backend, const MtlDraw *draw)
                      vertexCount:draw->vertex_count];
         }
     }
+}
+
+unsigned int mtl_query_free(MtlBackend *backend)
+{
+    return MTL_MAX_QUERIES - backend->queries_used;
+}
+
+unsigned int mtl_query_read(MtlBackend *backend, uint32_t *segments,
+                            uint64_t *counts)
+{
+    unsigned int n = backend->queries_used;
+    const uint64_t *results = backend->visibility.contents;
+
+    for (unsigned int i = 0; i < n; i++) {
+        segments[i] = backend->query_segments[i];
+        counts[i] = results[i];
+    }
+    backend->queries_used = 0;
+    return n;
 }
 
 bool mtl_backend_supports_bc(MtlBackend *backend)
@@ -1302,12 +1384,28 @@ void mtl_texture_destroy(MtlTexture *texture)
 void mtl_image_pack_depth(MtlBackend *backend, MtlImage *dst, MtlImage *depth)
 {
     @autoreleasepool {
-        if (!backend->depth_pack_pipeline) {
-            backend->depth_pack_pipeline = new_pipeline(
-                backend, @"depth_pack_fs", MTLPixelFormatBGRA8Unorm,
-                MTLColorWriteMaskAll);
+        id<MTLRenderPipelineState> *pipeline;
+        NSString *function;
+        switch (dst->format) {
+        case MTL_IMAGE_R32_UINT:
+            pipeline = &backend->depth_pack_u32_pipeline;
+            function = @"depth_pack_u32_fs";
+            break;
+        case MTL_IMAGE_R16:
+            pipeline = &backend->depth_pack_r16_pipeline;
+            function = @"depth_pack_r16_fs";
+            break;
+        default:
+            pipeline = &backend->depth_pack_pipeline;
+            function = @"depth_pack_fs";
+            break;
         }
-        if (!backend->depth_pack_pipeline || !depth->stencil) {
+        if (!*pipeline) {
+            *pipeline = new_pipeline(backend, function,
+                                     pixel_format(dst->format),
+                                     MTLColorWriteMaskAll);
+        }
+        if (!*pipeline || !depth->stencil) {
             return;
         }
 
@@ -1320,7 +1418,7 @@ void mtl_image_pack_depth(MtlBackend *backend, MtlImage *dst, MtlImage *depth)
 
         id<MTLRenderCommandEncoder> encoder =
             [open_commands(backend) renderCommandEncoderWithDescriptor:pass];
-        [encoder setRenderPipelineState:backend->depth_pack_pipeline];
+        [encoder setRenderPipelineState:*pipeline];
         [encoder setFragmentTexture:depth->texture atIndex:0];
         [encoder setFragmentTexture:depth->stencil atIndex:1];
         [encoder drawPrimitives:MTLPrimitiveTypeTriangle

@@ -736,18 +736,46 @@ static MtlTexture *entry_texture(NV2AState *d, MtlTextureSlot *slot)
  * Whether a texture reads a depth buffer as 32-bit color, as games do for fog
  * and similar full screen effects
  */
-static bool depth_matches(const MtlDepthSurface *depth, const TextureShape *s,
+/*
+ * How a texture can read a depth buffer: as the bytes of its Z24S8 words, or
+ * (shadow maps) as depth in the depth formats. -1 if it cannot.
+ */
+static int depth_pack_for(const MtlDepthSurface *depth, const TextureShape *s,
                           uint8_t swizzle[4])
 {
-    if (!depth->z24s8 || s->cubemap || s->dimensionality != 2 ||
-        s->levels != 1 || s->width != depth->width ||
-        s->height != depth->height || s->pitch != depth->width * 4 ||
-        (s->color_format != NV097_SET_TEXTURE_FORMAT_COLOR_LU_IMAGE_A8R8G8B8 &&
-         s->color_format != NV097_SET_TEXTURE_FORMAT_COLOR_LU_IMAGE_X8R8G8B8)) {
-        return false;
+    if (s->cubemap || s->dimensionality != 2 || s->levels != 1 ||
+        s->width != depth->width || s->height != depth->height) {
+        return -1;
     }
-    memcpy(swizzle, formats[s->color_format].swizzle, 4);
-    return true;
+
+    int pack;
+    switch (s->color_format) {
+    case NV097_SET_TEXTURE_FORMAT_COLOR_LU_IMAGE_A8R8G8B8:
+    case NV097_SET_TEXTURE_FORMAT_COLOR_LU_IMAGE_X8R8G8B8:
+        pack = depth->z24s8 && s->pitch == depth->width * 4 ?
+                   MTL_DEPTH_PACK_BYTES : -1;
+        break;
+    case NV097_SET_TEXTURE_FORMAT_COLOR_LU_IMAGE_DEPTH_X8_Y24_FIXED:
+    case NV097_SET_TEXTURE_FORMAT_COLOR_LU_IMAGE_DEPTH_X8_Y24_FLOAT:
+        pack = depth->z24s8 && s->pitch == depth->width * 4 ?
+                   MTL_DEPTH_PACK_WORDS : -1;
+        break;
+    case NV097_SET_TEXTURE_FORMAT_COLOR_LU_IMAGE_DEPTH_Y16_FIXED:
+        pack = !depth->z24s8 && s->pitch == depth->width * 2 ?
+                   MTL_DEPTH_PACK_FIXED16 : -1;
+        break;
+    case NV097_SET_TEXTURE_FORMAT_COLOR_SZ_DEPTH_Y16_FIXED:
+        /* Swizzled: there is no pitch to check */
+        pack = !depth->z24s8 ? MTL_DEPTH_PACK_FIXED16 : -1;
+        break;
+    default:
+        pack = -1;
+        break;
+    }
+    if (pack >= 0) {
+        memcpy(swizzle, formats[s->color_format].swizzle, 4);
+    }
+    return pack;
 }
 
 static void look_up(NV2AState *d, int i, MtlTextureSlot *slot)
@@ -807,8 +835,10 @@ static void look_up(NV2AState *d, int i, MtlTextureSlot *slot)
 
     /* Of a color and a depth buffer at one address, the newer one counts */
     if (depth && (!surface || depth->write_seq > surface->write_seq)) {
-        if (depth_matches(depth, &s, swizzle)) {
+        int pack = depth_pack_for(depth, &s, swizzle);
+        if (pack >= 0) {
             slot->depth = depth;
+            slot->depth_pack = pack;
             memcpy(slot->swizzle, swizzle, sizeof(slot->swizzle));
             slot->kind = kind;
             return;
@@ -816,6 +846,12 @@ static void look_up(NV2AState *d, int i, MtlTextureSlot *slot)
         if (!surface) {
             /* Video memory does not hold what was drawn */
             r->stats.depth_textures++;
+            pgraph_mtl_note(r, "texture %08x %ux%u format 0x%x pitch %u "
+                            "levels %u reads depth buffer %ux%u %s: "
+                            "not supported",
+                            (unsigned)addr, s.width, s.height,
+                            s.color_format, s.pitch, s.levels, depth->width,
+                            depth->height, depth->z24s8 ? "Z24S8" : "Z16");
             return;
         }
     }
@@ -1005,22 +1041,29 @@ static MtlTexture *depth_texture(NV2AState *d, MtlTextureSlot *slot)
     PGRAPHMtlState *r = d->pgraph.mtl_renderer_state;
     MtlDepthSurface *depth = slot->depth;
 
+    static const MtlImageFormat pack_formats[MTL_DEPTH_PACKS] = {
+        [MTL_DEPTH_PACK_BYTES] = MTL_IMAGE_BGRA8,
+        [MTL_DEPTH_PACK_WORDS] = MTL_IMAGE_R32_UINT,
+        [MTL_DEPTH_PACK_FIXED16] = MTL_IMAGE_R16,
+    };
+    unsigned int pack = slot->depth_pack;
+
     depth->frame_time = d->pgraph.frame_time;
-    if (!depth->packed) {
-        depth->packed = mtl_image_create(r->backend, MTL_IMAGE_BGRA8,
-                                         depth->width, depth->height);
-        if (!depth->packed) {
+    if (!depth->packed[pack]) {
+        depth->packed[pack] = mtl_image_create(
+            r->backend, pack_formats[pack], depth->width, depth->height);
+        if (!depth->packed[pack]) {
             return NULL;
         }
-        depth->packed_seq = UINT64_MAX;
+        depth->packed_seq[pack] = UINT64_MAX;
     }
-    if (depth->packed_seq != depth->write_seq) {
-        mtl_image_pack_depth(r->backend, depth->packed, depth->image);
-        depth->packed_seq = depth->write_seq;
+    if (depth->packed_seq[pack] != depth->write_seq) {
+        mtl_image_pack_depth(r->backend, depth->packed[pack], depth->image);
+        depth->packed_seq[pack] = depth->write_seq;
         r->stats.depth_packs++;
     }
     if (!slot->view) {
-        slot->view = mtl_texture_from_image(r->backend, depth->packed,
+        slot->view = mtl_texture_from_image(r->backend, depth->packed[pack],
                                             slot->swizzle);
         slot->view_of_copy = false;
     }

@@ -56,10 +56,12 @@ static void pgraph_mtl_log_stats(PGRAPHMtlState *r)
             s->skipped_presents / seconds);
     fprintf(stderr,
             "xemu_ios: metal: draw: drawn=%u no_target=%u no_shader=%u "
-            "bad_vertices=%u cpu=%.1f%% vertex_data=%.1fMiB\n",
+            "bad_vertices=%u cpu=%.1f%% vertex_data=%.1fMiB "
+            "counted=%u reports=%u report_clears=%u report_waits=%u\n",
             s->drawn, s->no_target, s->no_shader, s->bad_vertices,
             100.0 * s->draw_us / elapsed,
-            s->vertex_bytes / (1024.0 * 1024.0));
+            s->vertex_bytes / (1024.0 * 1024.0), s->counted_draws,
+            s->reports, s->report_clears, s->report_waits);
     fprintf(stderr,
             "xemu_ios: metal: shaders: new_states=%u vsh=%u psh=%u "
             "failed=%u build=%.0fms pipelines=%u failed=%u "
@@ -436,8 +438,90 @@ static int pgraph_mtl_get_framebuffer_surface(NV2AState *d)
     return 0;
 }
 
+/* Take the query results the GPU has written; only after waiting for it */
+static void collect_query_results(PGRAPHMtlState *r)
+{
+    unsigned int n = mtl_query_read(r->backend, r->query_segments_buf,
+                                    r->query_counts_buf);
+
+    for (unsigned int i = 0; i < n; i++) {
+        if (r->reports->len) {
+            MtlQueryResult result = { r->query_segments_buf[i],
+                                      r->query_counts_buf[i] };
+            g_array_append_val(r->query_results, result);
+        } else {
+            /* Every later report covers these */
+            r->zpass_count += r->query_counts_buf[i];
+        }
+    }
+}
+
+void pgraph_mtl_query_reserve(NV2AState *d)
+{
+    PGRAPHMtlState *r = d->pgraph.mtl_renderer_state;
+
+    if (!mtl_query_free(r->backend)) {
+        pgraph_mtl_wait(d);
+        collect_query_results(r);
+    }
+}
+
+/*
+ * Write every queued report, in order, as the hardware would: the samples
+ * counted since the last clear by the draws before the report. Waits for the
+ * GPU. Needs pgraph.lock.
+ */
+static void resolve_reports(NV2AState *d)
+{
+    PGRAPHMtlState *r = d->pgraph.mtl_renderer_state;
+
+    if (!r->reports->len) {
+        return;
+    }
+    pgraph_mtl_wait(d);
+    r->stats.report_waits++;
+    collect_query_results(r);
+
+    const MtlQueryResult *results =
+        &g_array_index(r->query_results, MtlQueryResult, 0);
+    guint pos = 0;
+    for (guint i = 0; i < r->reports->len; i++) {
+        const MtlReport *report = &g_array_index(r->reports, MtlReport, i);
+        while (pos < r->query_results->len &&
+               results[pos].segment < report->segment_end) {
+            r->zpass_count += results[pos++].count;
+        }
+        if (report->clear) {
+            r->zpass_count = 0;
+        } else {
+            pgraph_write_zpass_pixel_cnt_report(
+                d, report->parameter, MIN(r->zpass_count, UINT32_MAX));
+        }
+    }
+    while (pos < r->query_results->len) {
+        r->zpass_count += results[pos++].count;
+    }
+    g_array_set_size(r->query_results, 0);
+    g_array_set_size(r->reports, 0);
+}
+
+static void queue_report(PGRAPHMtlState *r, bool clear, uint32_t parameter)
+{
+    MtlReport report = { clear, parameter, r->next_query_segment };
+
+    g_array_append_val(r->reports, report);
+    /* Later draws count toward later reports */
+    r->new_query_needed = true;
+}
+
 static void pgraph_mtl_clear_report_value(NV2AState *d)
 {
+    PGRAPHMtlState *r = d->pgraph.mtl_renderer_state;
+
+    r->stats.report_clears++;
+    if (r->queries) {
+        queue_report(r, true, 0);
+    }
 }
 
 static void pgraph_mtl_draw_begin(NV2AState *d)
@@ -459,6 +543,9 @@ static void pgraph_mtl_flip_stall(NV2AState *d)
     r->unsubmitted_draws = 0;
     r->stats.flip_wait_us += g_get_monotonic_time() - start;
 
+    /* Without frame ahead the GPU is idle now, so this costs nothing */
+    resolve_reports(d);
+
     pgraph_mtl_expire_surfaces(d);
     pgraph_mtl_expire_textures(d);
 
@@ -469,7 +556,14 @@ static void pgraph_mtl_flip_stall(NV2AState *d)
 
 static void pgraph_mtl_get_report(NV2AState *d, uint32_t parameter)
 {
-    pgraph_write_zpass_pixel_cnt_report(d, parameter, 0);
+    PGRAPHMtlState *r = d->pgraph.mtl_renderer_state;
+
+    r->stats.reports++;
+    if (!r->queries) {
+        pgraph_write_zpass_pixel_cnt_report(d, parameter, 0);
+        return;
+    }
+    queue_report(r, false, parameter);
 }
 
 static void pgraph_mtl_blit(NV2AState *d)
@@ -501,8 +595,33 @@ static void pgraph_mtl_pre_shutdown_wait(NV2AState *d)
 {
 }
 
+/*
+ * From the PFIFO thread's loop, holding pfifo.lock: once the guest has sent
+ * everything, write the reports it may be waiting for.
+ */
 static void pgraph_mtl_process_pending_reports(NV2AState *d)
 {
+    PGRAPHMtlState *r = d->pgraph.mtl_renderer_state;
+    uint32_t *dma_get = &d->pfifo.regs[NV_PFIFO_CACHE1_DMA_GET];
+    uint32_t *dma_put = &d->pfifo.regs[NV_PFIFO_CACHE1_DMA_PUT];
+
+    /* Only this thread queues reports */
+    if (!r || !r->reports->len || *dma_get != *dma_put) {
+        return;
+    }
+    qemu_mutex_unlock(&d->pfifo.lock);
+    qemu_mutex_lock(&d->pgraph.lock);
+    NV2A_PG_OWNER(4);
+    resolve_reports(d);
+    NV2A_PG_RELEASE();
+    qemu_mutex_unlock(&d->pgraph.lock);
+    qemu_mutex_lock(&d->pfifo.lock);
+}
+
+/* From a method, holding pgraph.lock: before the report DMA object changes */
+static void pgraph_mtl_flush_reports(NV2AState *d)
+{
+    resolve_reports(d);
 }
 
 static void pgraph_mtl_surface_update(NV2AState *d, bool upload,
@@ -540,6 +659,13 @@ static void pgraph_mtl_init(NV2AState *d, Error **errp)
                      mtl_backend_enable_frame_ahead(backend);
     fprintf(stderr, "xemu_ios: metal: cpu_wait=%s\n",
             r->frame_ahead ? "one_frame_ahead" : "every_frame");
+    r->reports = g_array_new(false, false, sizeof(MtlReport));
+    r->query_results = g_array_new(false, false, sizeof(MtlQueryResult));
+    r->query_segments_buf = g_new(uint32_t, MTL_MAX_QUERIES);
+    r->query_counts_buf = g_new(uint64_t, MTL_MAX_QUERIES);
+    r->next_query_segment = 1;
+    const char *queries = getenv("XEMU_IOS_METAL_QUERIES");
+    r->queries = !queries || strcmp(queries, "0");
     pg->mtl_renderer_state = r;
     /* No resolution scaling yet; the shader generators need the factor */
     pg->surface_scale_factor = 1;
@@ -564,6 +690,10 @@ static void pgraph_mtl_finalize(NV2AState *d)
     pgraph_mtl_finalize_shaders(pg);
     mtl_image_destroy(r->vram_image);
     mtl_backend_destroy(r->backend);
+    g_array_free(r->reports, true);
+    g_array_free(r->query_results, true);
+    g_free(r->query_segments_buf);
+    g_free(r->query_counts_buf);
     g_free(r);
     pg->mtl_renderer_state = NULL;
 }
@@ -588,6 +718,7 @@ static PGRAPHRenderer pgraph_mtl_renderer = {
         .pre_shutdown_wait = pgraph_mtl_pre_shutdown_wait,
         .process_pending = pgraph_mtl_process_pending,
         .process_pending_reports = pgraph_mtl_process_pending_reports,
+        .flush_reports = pgraph_mtl_flush_reports,
         .surface_update = pgraph_mtl_surface_update,
         .get_framebuffer_surface = pgraph_mtl_get_framebuffer_surface,
     }

@@ -368,7 +368,9 @@ static void remove_depth_surface(PGRAPHMtlState *r, MtlDepthSurface *surface)
     QTAILQ_REMOVE(&r->depth_surfaces, surface, entry);
     r->surface_generation++;
     mtl_image_destroy(surface->image);
-    mtl_image_destroy(surface->packed);
+    for (int i = 0; i < MTL_DEPTH_PACKS; i++) {
+        mtl_image_destroy(surface->packed[i]);
+    }
     g_free(surface);
 }
 

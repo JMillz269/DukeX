@@ -726,6 +726,17 @@ static DrawResult draw_current(NV2AState *d)
     memcpy(out.samplers, program->psh->layout.samplers, sizeof(out.samplers));
 
     /* Everything that may wait for the GPU comes before the reservation */
+    if (pg->zpass_pixel_count_enable && !pg->clearing && r->queries) {
+        if (!r->query_segment || r->new_query_needed) {
+            r->query_segment = r->next_query_segment++;
+            r->new_query_needed = false;
+        }
+        out.query = r->query_segment;
+        r->stats.counted_draws++;
+        pgraph_mtl_query_reserve(d);
+    } else {
+        r->query_segment = 0;
+    }
     sync_vertex_sources(d, &draw);
     if (color) {
         pgraph_mtl_surface_upload_if_pending(d, color);

@@ -87,6 +87,15 @@ struct SettingsView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 
+                Toggle(isOn: $store.metalQueriesEnabled) {
+                    Label("Metal: Occlusion Queries", systemImage: "eye")
+                }
+                .disabled(!store.metalRendererEnabled)
+
+                Text("On: games learn how much of an object was visible, as on the console (used to hide things behind walls and for sun glare). Off: games are always told nothing was visible, as before. Changes apply on the next launch.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
                 Toggle(isOn: $store.audioAllCoresEnabled) {
                     Label("Audio: Use All CPU Cores (Test)", systemImage: "waveform")
                 }

@@ -43,6 +43,14 @@ typedef struct MtlSurface {
     MemAccessCallback *access_cb;
 } MtlSurface;
 
+/* How a texture reads a depth buffer (see mtl_image_pack_depth) */
+typedef enum MtlDepthPack {
+    MTL_DEPTH_PACK_BYTES,   /* A8R8G8B8: the bytes of Z24S8 words */
+    MTL_DEPTH_PACK_WORDS,   /* X8_Y24: Z24S8 words, for shadow maps */
+    MTL_DEPTH_PACK_FIXED16, /* Y16: Z16, for shadow maps */
+    MTL_DEPTH_PACKS,
+} MtlDepthPack;
+
 /* A depth/stencil buffer. It exists only on the GPU. */
 typedef struct MtlDepthSurface {
     QTAILQ_ENTRY(MtlDepthSurface) entry;
@@ -53,8 +61,9 @@ typedef struct MtlDepthSurface {
     MtlImage *image;
     bool z24s8;
     uint64_t write_seq;  /* When the guest last wrote it */
-    MtlImage *packed;    /* For sampling it as a color texture */
-    uint64_t packed_seq; /* The contents that packed holds */
+    /* For sampling it as a texture, by MtlDepthPack */
+    MtlImage *packed[MTL_DEPTH_PACKS];
+    uint64_t packed_seq[MTL_DEPTH_PACKS]; /* The contents each one holds */
 } MtlDepthSurface;
 
 /* A built shader and where its uniforms go */
@@ -91,6 +100,7 @@ typedef struct MtlTextureSlot {
     unsigned int composite_levels;
     MtlSurface *surface;     /* a render target */
     MtlDepthSurface *depth;  /* or a depth buffer */
+    uint8_t depth_pack;      /* MtlDepthPack */
     bool aliased;            /* A depth buffer shares the address */
     uint8_t swizzle[4];
     MtlTexture *view;
@@ -129,9 +139,22 @@ typedef struct MtlStats {
     unsigned int pipelines, failed_pipelines;
     int64_t pipeline_us;
     unsigned int drawn, no_target, no_shader, bad_vertices;
+    unsigned int counted_draws, reports, report_clears, report_waits;
     uint64_t vertex_bytes;
     int64_t draw_us;
 } MtlStats;
+
+/* A GET_REPORT or CLEAR_REPORT_VALUE, resolved once its queries are done */
+typedef struct MtlReport {
+    bool clear;
+    uint32_t parameter;
+    uint32_t segment_end; /* Covers query segments before this one */
+} MtlReport;
+
+typedef struct MtlQueryResult {
+    uint32_t segment;
+    uint64_t count;
+} MtlQueryResult;
 
 /* A few whole guest frames are logged operation by operation */
 typedef struct MtlTrace {
@@ -199,6 +222,20 @@ struct PGRAPHMtlState {
 
     uint64_t guest_flips;
     MtlStats stats;
+
+    /*
+     * Occlusion queries. Draws that count samples are grouped into segments;
+     * a report adds up the segments before it.
+     */
+    bool queries; /* Off: every report reads 0 (XEMU_IOS_METAL_QUERIES=0) */
+    uint32_t query_segment; /* Of the draws being counted; 0 if not counting */
+    uint32_t next_query_segment;
+    bool new_query_needed;
+    GArray *reports;       /* MtlReport, in order */
+    GArray *query_results; /* MtlQueryResult, read back, in segment order */
+    uint64_t zpass_count;  /* Of the results already added up */
+    uint32_t *query_segments_buf;
+    uint64_t *query_counts_buf;
 
     /* What the last present showed, to skip presenting the same image again */
     struct {
@@ -271,6 +308,10 @@ void pgraph_mtl_finalize_textures(PGRAPHState *pg);
 void pgraph_mtl_expire_textures(NV2AState *d);
 void pgraph_mtl_bind_textures(NV2AState *d, const MtlProgram *program,
                               const MtlSurface *target, MtlDraw *draw);
+
+/* renderer.c */
+/* Before a draw that counts samples: may wait for the GPU */
+void pgraph_mtl_query_reserve(NV2AState *d);
 
 /* draw.c */
 void pgraph_mtl_init_draw(PGRAPHState *pg);
