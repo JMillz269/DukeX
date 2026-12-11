@@ -71,7 +71,21 @@ typedef struct MtlGuestShader {
     MtlShader *shader; /* NULL if it could not be built */
     MtlShaderLayout layout;
     int locs[MTL_MAX_UNIFORMS];
+    bool fresh; /* Translated in this run rather than loaded from disk */
+    /*
+     * Set (with release order) once the fields above are final. Shaders that
+     * miss the disk cache are built on the compiler thread meanwhile.
+     */
+    int ready;
 } MtlGuestShader;
+
+/* A render pipeline, possibly still being built on the compiler thread */
+typedef struct MtlPipelineSlot {
+    MtlPipeline *pipeline; /* NULL if it could not be built */
+    int ready;
+} MtlPipelineSlot;
+
+typedef struct MtlCompiler MtlCompiler;
 
 typedef struct MtlProgram {
     ShaderState state;
@@ -139,6 +153,7 @@ typedef struct MtlStats {
     int64_t translate_us, compile_us;
     unsigned int pipelines, failed_pipelines;
     int64_t pipeline_us;
+    unsigned int async_shaders, async_pipelines, waiting_draws;
     unsigned int drawn, no_target, no_shader, bad_vertices;
     unsigned int counted_draws, reports, report_clears, report_waits;
     unsigned int offset_draws;
@@ -217,7 +232,8 @@ struct PGRAPHMtlState {
     unsigned int total_failed_shaders, total_failed_pipelines;
     unsigned int logged_shader_failures;
 
-    GHashTable *pipelines;
+    GHashTable *pipelines; /* MtlPipelineDesc -> MtlPipelineSlot */
+    MtlCompiler *compiler; /* NULL: everything is built on this thread */
     GHashTable *depth_states;
     PrimRewriteBuf rewrite_buf;
     unsigned int unsubmitted_draws;
@@ -292,6 +308,18 @@ void pgraph_mtl_write_uniforms(PGRAPHState *pg, const MtlProgram *program,
 void pgraph_mtl_log_shader_failure(PGRAPHMtlState *r, const char *what,
                                    const char *error, const char *glsl,
                                    const char *msl);
+/* Whether both shaders of a program have been built (or failed) */
+bool pgraph_mtl_program_ready(const MtlProgram *program);
+/*
+ * Build a pipeline into a new slot, on the compiler thread if async and there
+ * is one, otherwise now.
+ */
+void pgraph_mtl_build_pipeline(PGRAPHMtlState *r, MtlPipelineSlot *slot,
+                               const MtlPipelineDesc *desc, bool async);
+/* Account for work the compiler thread finished; PFIFO thread only */
+void pgraph_mtl_collect_compiled(PGRAPHMtlState *r);
+/* Finish all queued work and end the compiler thread */
+void pgraph_mtl_stop_compiler(PGRAPHState *pg);
 
 /* Logs a message the first time it occurs, to describe how a game uses memory */
 void pgraph_mtl_note(PGRAPHMtlState *r, const char *format, ...)

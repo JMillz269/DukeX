@@ -96,6 +96,11 @@ final class EmulatorFileStore: ObservableObject {
             UserDefaults.standard.set(metalQueriesEnabled, forKey: Self.metalQueriesEnabledKey)
         }
     }
+    @Published var asyncShadersEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(asyncShadersEnabled, forKey: Self.asyncShadersEnabledKey)
+        }
+    }
     @Published var audioAllCoresEnabled: Bool {
         didSet {
             UserDefaults.standard.set(audioAllCoresEnabled, forKey: Self.audioAllCoresEnabledKey)
@@ -271,6 +276,7 @@ final class EmulatorFileStore: ObservableObject {
     static let fastX87EnabledKey = "DukeXFastX87Enabled"
     static let hardFPUEnabledKey = "DukeXHardFPUEnabled"
     static let metalQueriesEnabledKey = "DukeXMetalQueriesEnabled"
+    static let asyncShadersEnabledKey = "DukeXAsyncShadersEnabled"
     static let firstFitLocksEnabledKey = "DukeXFirstFitLocksEnabled"
     static let presentUnlockedEnabledKey = "DukeXPresentUnlockedEnabled"
     static let xboxCameraPeripheralAvailable = false
@@ -441,6 +447,7 @@ final class EmulatorFileStore: ObservableObject {
         fastX87Enabled = UserDefaults.standard.object(forKey: Self.fastX87EnabledKey) as? Bool ?? true
         hardFPUEnabled = UserDefaults.standard.object(forKey: Self.hardFPUEnabledKey) as? Bool ?? true
         metalQueriesEnabled = UserDefaults.standard.object(forKey: Self.metalQueriesEnabledKey) as? Bool ?? true
+        asyncShadersEnabled = UserDefaults.standard.object(forKey: Self.asyncShadersEnabledKey) as? Bool ?? true
         firstFitLocksEnabled = UserDefaults.standard.object(forKey: Self.firstFitLocksEnabledKey) as? Bool ?? false
         presentUnlockedEnabled = UserDefaults.standard.object(forKey: Self.presentUnlockedEnabledKey) as? Bool ?? true
         let effectiveXboxCameraPeripheralEnabled = Self.xboxCameraPeripheralAvailable

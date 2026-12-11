@@ -14,8 +14,55 @@
 #include "cache.h"
 #include "qemu/fast-hash.h"
 #include "qemu/mstring.h"
+#ifdef CONFIG_IOS
+#include "ui/xemu-ios-tcg-profile.h"
+#endif
 
 #define MAX_LOGGED_FAILURES 4
+
+/*
+ * Shaders that are not in the disk cache take tens of milliseconds to
+ * translate and compile, and a new pipeline for them about as long. Done on
+ * the PFIFO thread under pgraph.lock, that stalls the guest (and, through the
+ * BQL its register accesses hold, other devices such as audio). With the
+ * compiler thread the work happens there; draws that need it are skipped
+ * until it is done.
+ */
+typedef enum CompileJobKind {
+    JOB_SHADER,
+    JOB_PIPELINE,
+    JOB_STOP,
+} CompileJobKind;
+
+typedef struct CompileJob {
+    CompileJobKind kind;
+    MtlBackend *backend;
+
+    /* JOB_SHADER */
+    MtlGuestShader *entry;
+    bool fragment;
+    char *glsl;
+    char *path; /* Disk cache file, or NULL */
+
+    /* JOB_PIPELINE */
+    MtlPipelineSlot *slot;
+    MtlPipelineDesc desc;
+
+    bool async; /* Ran on the compiler thread */
+
+    /* Results, accounted for on the PFIFO thread */
+    int64_t translate_us, compile_us, pipeline_us;
+    char *msl;
+    char *error;
+} CompileJob;
+
+struct MtlCompiler {
+    QemuThread thread;
+    GAsyncQueue *jobs;
+    GAsyncQueue *done;
+};
+
+static void *compiler_thread(void *opaque);
 
 static guint shader_state_hash(gconstpointer key)
 {
@@ -51,12 +98,25 @@ void pgraph_mtl_init_shaders(PGRAPHState *pg)
                                               destroy_guest_shader);
     r->fragment_shaders = g_hash_table_new_full(g_str_hash, g_str_equal,
                                                 g_free, destroy_guest_shader);
+
+    const char *async = getenv("XEMU_IOS_ASYNC_SHADERS");
+    if (!async || strcmp(async, "0")) {
+        MtlCompiler *compiler = g_new0(MtlCompiler, 1);
+        compiler->jobs = g_async_queue_new();
+        compiler->done = g_async_queue_new();
+        qemu_thread_create(&compiler->thread, "mtl_compiler", compiler_thread,
+                           compiler, QEMU_THREAD_JOINABLE);
+        r->compiler = compiler;
+    }
+    fprintf(stderr, "xemu_ios: metal: shader builds %s\n",
+            r->compiler ? "on a background thread" : "on the PFIFO thread");
 }
 
 void pgraph_mtl_finalize_shaders(PGRAPHState *pg)
 {
     PGRAPHMtlState *r = pg->mtl_renderer_state;
 
+    pgraph_mtl_stop_compiler(pg);
     r->program = NULL;
     g_hash_table_destroy(r->programs);
     g_hash_table_destroy(r->vertex_shaders);
@@ -94,6 +154,189 @@ static int find_uniform(const MtlShaderLayout *layout, const char *name)
     return -1;
 }
 
+static void set_locs(MtlGuestShader *entry, bool fragment)
+{
+    if (fragment) {
+        for (int i = 0; i < PshUniform__COUNT; i++) {
+            entry->locs[i] =
+                find_uniform(&entry->layout, PshUniformInfo[i].name);
+        }
+    } else {
+        for (int i = 0; i < VshUniform__COUNT; i++) {
+            entry->locs[i] =
+                find_uniform(&entry->layout, VshUniformInfo[i].name);
+        }
+    }
+}
+
+/* Translate, compile and store on disk. Runs on either thread. */
+static void run_shader_job(CompileJob *job)
+{
+    MtlGuestShader *entry = job->entry;
+
+    int64_t start = g_get_monotonic_time();
+    job->msl = pgraph_mtl_translate_glsl(job->fragment, job->glsl,
+                                         MTL_FIRST_TEXTURE_INDEX,
+                                         &entry->layout, &job->error);
+    job->translate_us = g_get_monotonic_time() - start;
+
+    if (job->msl) {
+        char message[1024] = "";
+        start = g_get_monotonic_time();
+        entry->shader = mtl_shader_create(job->backend, job->msl, message,
+                                          sizeof(message));
+        job->compile_us = g_get_monotonic_time() - start;
+        if (!entry->shader) {
+            job->error = g_strdup(message);
+        }
+    }
+    if (entry->shader) {
+        if (job->path) {
+            pgraph_mtl_cache_store(job->path, &entry->layout, job->msl);
+        }
+        set_locs(entry, job->fragment);
+    }
+    entry->fresh = true;
+    qatomic_store_release(&entry->ready, 1);
+}
+
+static void run_pipeline_job(CompileJob *job)
+{
+    char message[1024] = "";
+    int64_t start = g_get_monotonic_time();
+
+    job->slot->pipeline = mtl_pipeline_create(job->backend, &job->desc,
+                                              message, sizeof(message));
+    job->pipeline_us = g_get_monotonic_time() - start;
+    if (!job->slot->pipeline) {
+        job->error = g_strdup(message);
+    }
+    qatomic_store_release(&job->slot->ready, 1);
+}
+
+/* Statistics and failure messages for a finished job; frees it */
+static void finish_job(PGRAPHMtlState *r, CompileJob *job)
+{
+    if (job->kind == JOB_SHADER) {
+        r->stats.translate_us += job->translate_us;
+        r->stats.compile_us += job->compile_us;
+        if (job->async) {
+            /* Otherwise build_program timed it */
+            r->stats.shader_us += job->translate_us + job->compile_us;
+        }
+        r->stats.cache_misses++;
+        if (job->entry->shader) {
+            if (job->fragment) {
+                r->stats.fragment_shaders++;
+            } else {
+                r->stats.vertex_shaders++;
+            }
+        } else {
+            r->stats.failed_shaders++;
+            r->total_failed_shaders++;
+            pgraph_mtl_log_shader_failure(
+                r, job->fragment ? "fragment shader" : "vertex shader",
+                job->error, job->glsl, job->msl);
+        }
+    } else if (job->kind == JOB_PIPELINE) {
+        r->stats.pipeline_us += job->pipeline_us;
+        if (job->slot->pipeline) {
+            r->stats.pipelines++;
+        } else {
+            r->stats.failed_pipelines++;
+            r->total_failed_pipelines++;
+            pgraph_mtl_log_shader_failure(r, "pipeline", job->error, NULL,
+                                          NULL);
+        }
+    }
+    g_free(job->glsl);
+    g_free(job->path);
+    g_free(job->msl);
+    g_free(job->error);
+    g_free(job);
+}
+
+static void *compiler_thread(void *opaque)
+{
+    MtlCompiler *compiler = opaque;
+
+#ifdef CONFIG_IOS
+    xemu_ios_profile_register_thread("nv2a.mtl_compiler");
+#endif
+    while (true) {
+        CompileJob *job = g_async_queue_pop(compiler->jobs);
+        if (job->kind == JOB_STOP) {
+            g_free(job);
+            break;
+        }
+        if (job->kind == JOB_SHADER) {
+            run_shader_job(job);
+        } else {
+            run_pipeline_job(job);
+        }
+        g_async_queue_push(compiler->done, job);
+    }
+    return NULL;
+}
+
+void pgraph_mtl_collect_compiled(PGRAPHMtlState *r)
+{
+    CompileJob *job;
+
+    if (!r->compiler) {
+        return;
+    }
+    while ((job = g_async_queue_try_pop(r->compiler->done))) {
+        finish_job(r, job);
+    }
+}
+
+void pgraph_mtl_stop_compiler(PGRAPHState *pg)
+{
+    PGRAPHMtlState *r = pg->mtl_renderer_state;
+    MtlCompiler *compiler = r->compiler;
+
+    if (!compiler) {
+        return;
+    }
+    /* Queued work finishes first: the stop job is last in line */
+    CompileJob *stop = g_new0(CompileJob, 1);
+    stop->kind = JOB_STOP;
+    g_async_queue_push(compiler->jobs, stop);
+    qemu_thread_join(&compiler->thread);
+
+    pgraph_mtl_collect_compiled(r);
+    r->compiler = NULL;
+    g_async_queue_unref(compiler->jobs);
+    g_async_queue_unref(compiler->done);
+    g_free(compiler);
+}
+
+bool pgraph_mtl_program_ready(const MtlProgram *program)
+{
+    return qatomic_load_acquire(&program->vsh->ready) &&
+           qatomic_load_acquire(&program->psh->ready);
+}
+
+void pgraph_mtl_build_pipeline(PGRAPHMtlState *r, MtlPipelineSlot *slot,
+                               const MtlPipelineDesc *desc, bool async)
+{
+    CompileJob *job = g_new0(CompileJob, 1);
+    job->kind = JOB_PIPELINE;
+    job->backend = r->backend;
+    job->slot = slot;
+    job->desc = *desc;
+
+    if (async && r->compiler) {
+        job->async = true;
+        r->stats.async_pipelines++;
+        g_async_queue_push(r->compiler->jobs, job);
+        return;
+    }
+    run_pipeline_job(job);
+    finish_job(r, job);
+}
+
 static MtlShader *compile_msl(PGRAPHMtlState *r, const char *msl,
                               char **error)
 {
@@ -108,7 +351,12 @@ static MtlShader *compile_msl(PGRAPHMtlState *r, const char *msl,
     return shader;
 }
 
-/* Always returns an entry; its shader is NULL if it could not be built. */
+/*
+ * Always returns an entry. A disk cache hit is built now (Metal compiles
+ * those quickly); a miss is translated on the compiler thread if there is one,
+ * and the entry is not ready until then. Its shader is NULL if it could not
+ * be built.
+ */
 static MtlGuestShader *get_shader(PGRAPHMtlState *r, bool fragment,
                                   MString *code)
 {
@@ -120,64 +368,52 @@ static MtlGuestShader *get_shader(PGRAPHMtlState *r, bool fragment,
         return entry;
     }
     entry = g_new0(MtlGuestShader, 1);
+    g_hash_table_insert(cache, g_strdup(glsl), entry);
 
-    const char *what = fragment ? "fragment shader" : "vertex shader";
-    char *error = NULL;
-    char *msl = NULL;
-    g_autofree char *path =
-        r->shader_cache_dir ?
-            pgraph_mtl_cache_path(r->shader_cache_dir, fragment, glsl) :
-            NULL;
+    char *path = r->shader_cache_dir ?
+                     pgraph_mtl_cache_path(r->shader_cache_dir, fragment,
+                                           glsl) :
+                     NULL;
 
     if (path) {
-        msl = pgraph_mtl_cache_load(path, &entry->layout);
+        char *msl = pgraph_mtl_cache_load(path, &entry->layout);
         if (msl) {
             entry->shader = compile_msl(r, msl, NULL);
+            g_free(msl);
         }
     }
 
     if (entry->shader) {
         r->stats.cache_hits++;
-    } else {
-        /* Not cached, or what was cached no longer compiles */
-        g_free(msl);
-        int64_t start = g_get_monotonic_time();
-        msl = pgraph_mtl_translate_glsl(fragment, glsl,
-                                        MTL_FIRST_TEXTURE_INDEX,
-                                        &entry->layout, &error);
-        r->stats.translate_us += g_get_monotonic_time() - start;
-        if (msl) {
-            entry->shader = compile_msl(r, msl, &error);
-        }
-        if (entry->shader && path) {
-            pgraph_mtl_cache_store(path, &entry->layout, msl);
-        }
-        r->stats.cache_misses++;
-    }
-
-    if (entry->shader) {
         if (fragment) {
             r->stats.fragment_shaders++;
-            for (int i = 0; i < PshUniform__COUNT; i++) {
-                entry->locs[i] =
-                    find_uniform(&entry->layout, PshUniformInfo[i].name);
-            }
         } else {
             r->stats.vertex_shaders++;
-            for (int i = 0; i < VshUniform__COUNT; i++) {
-                entry->locs[i] =
-                    find_uniform(&entry->layout, VshUniformInfo[i].name);
-            }
         }
-    } else {
-        r->stats.failed_shaders++;
-        r->total_failed_shaders++;
-        pgraph_mtl_log_shader_failure(r, what, error, glsl, msl);
+        set_locs(entry, fragment);
+        g_free(path);
+        qatomic_store_release(&entry->ready, 1);
+        return entry;
     }
 
-    g_free(msl);
-    g_free(error);
-    g_hash_table_insert(cache, g_strdup(glsl), entry);
+    /* Not cached, or what was cached no longer compiles */
+    memset(&entry->layout, 0, sizeof(entry->layout));
+    CompileJob *job = g_new0(CompileJob, 1);
+    job->kind = JOB_SHADER;
+    job->backend = r->backend;
+    job->entry = entry;
+    job->fragment = fragment;
+    job->glsl = g_strdup(glsl);
+    job->path = path;
+
+    if (r->compiler) {
+        job->async = true;
+        r->stats.async_shaders++;
+        g_async_queue_push(r->compiler->jobs, job);
+    } else {
+        run_shader_job(job);
+        finish_job(r, job);
+    }
     return entry;
 }
 
@@ -219,6 +455,8 @@ static void build_program(PGRAPHMtlState *r, MtlProgram *program)
 MtlProgram *pgraph_mtl_get_program(PGRAPHState *pg)
 {
     PGRAPHMtlState *r = pg->mtl_renderer_state;
+
+    pgraph_mtl_collect_compiled(r);
 
     if (r->program &&
         !pgraph_glsl_check_shader_state_dirty(pg, &r->program->state)) {

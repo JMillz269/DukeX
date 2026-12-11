@@ -55,9 +55,12 @@ static gboolean depth_equal(gconstpointer a, gconstpointer b)
     return !memcmp(a, b, sizeof(MtlDepthDesc));
 }
 
-static void destroy_pipeline(gpointer pipeline)
+static void destroy_pipeline(gpointer value)
 {
-    mtl_pipeline_destroy(pipeline);
+    MtlPipelineSlot *slot = value;
+
+    mtl_pipeline_destroy(slot->pipeline);
+    g_free(slot);
 }
 
 static void destroy_depth_state(gpointer state)
@@ -69,7 +72,7 @@ void pgraph_mtl_init_draw(PGRAPHState *pg)
 {
     PGRAPHMtlState *r = pg->mtl_renderer_state;
 
-    /* A NULL pipeline records one that could not be built */
+    /* A slot with a NULL pipeline records one that could not be built */
     r->pipelines = g_hash_table_new_full(pipeline_hash, pipeline_equal, g_free,
                                          destroy_pipeline);
     r->depth_states = g_hash_table_new_full(depth_hash, depth_equal, g_free,
@@ -388,9 +391,10 @@ static MtlDepthState *get_depth_state(PGRAPHState *pg, bool stencil_available)
     return state;
 }
 
+/* NULL if it could not be built, or (*pending) is still being built */
 static MtlPipeline *get_pipeline(PGRAPHState *pg, const MtlProgram *program,
                                  const Draw *draw, const MtlSurface *color,
-                                 bool has_depth)
+                                 bool has_depth, bool *pending)
 {
     PGRAPHMtlState *r = pg->mtl_renderer_state;
     uint32_t control_0 = pgraph_reg_r(pg, NV_PGRAPH_CONTROL_0);
@@ -433,27 +437,20 @@ static MtlPipeline *get_pipeline(PGRAPHState *pg, const MtlProgram *program,
         }
     }
 
-    gpointer value;
-    if (g_hash_table_lookup_extended(r->pipelines, &desc, NULL, &value)) {
-        return value;
+    MtlPipelineSlot *slot = g_hash_table_lookup(r->pipelines, &desc);
+    if (!slot) {
+        slot = g_new0(MtlPipelineSlot, 1);
+        g_hash_table_insert(r->pipelines, g_memdup2(&desc, sizeof(desc)),
+                            slot);
+        /*
+         * Pipelines of shaders that came from the disk cache are usually in
+         * Metal's own cache too, and quick to make; build those now.
+         */
+        pgraph_mtl_build_pipeline(r, slot, &desc,
+                                  program->vsh->fresh || program->psh->fresh);
     }
-
-    char error[1024] = "";
-    int64_t start = g_get_monotonic_time();
-    MtlPipeline *pipeline =
-        mtl_pipeline_create(r->backend, &desc, error, sizeof(error));
-    r->stats.pipeline_us += g_get_monotonic_time() - start;
-
-    if (pipeline) {
-        r->stats.pipelines++;
-    } else {
-        r->stats.failed_pipelines++;
-        r->total_failed_pipelines++;
-        pgraph_mtl_log_shader_failure(r, "pipeline", error, NULL, NULL);
-    }
-    g_hash_table_insert(r->pipelines, g_memdup2(&desc, sizeof(desc)),
-                        pipeline);
-    return pipeline;
+    *pending = !qatomic_load_acquire(&slot->ready);
+    return *pending ? NULL : slot->pipeline;
 }
 
 /* A contiguous run of source memory, copied once even if attributes share it */
@@ -611,6 +608,7 @@ typedef enum DrawResult {
     DRAW_NOTHING,   /* Legitimately nothing to rasterize */
     DRAW_NO_TARGET, /* A render target this renderer cannot handle yet */
     DRAW_NO_SHADER,
+    DRAW_WAITING,   /* Its shaders or pipeline are still being built */
     DRAW_BAD_VERTICES,
 } DrawResult;
 
@@ -703,11 +701,19 @@ static DrawResult draw_current(NV2AState *d)
     out.viewport_height = height;
 
     MtlProgram *program = pgraph_mtl_get_program(pg);
+    if (!pgraph_mtl_program_ready(program)) {
+        return DRAW_WAITING;
+    }
     if (!program->vsh->shader || !program->psh->shader) {
         return DRAW_NO_SHADER;
     }
 
-    out.pipeline = get_pipeline(pg, program, &draw, color, depth != NULL);
+    bool pending;
+    out.pipeline =
+        get_pipeline(pg, program, &draw, color, depth != NULL, &pending);
+    if (pending) {
+        return DRAW_WAITING;
+    }
     if (!out.pipeline) {
         return DRAW_NO_SHADER;
     }
@@ -851,6 +857,9 @@ void pgraph_mtl_flush_draw(NV2AState *d)
         break;
     case DRAW_NO_SHADER:
         r->stats.no_shader++;
+        break;
+    case DRAW_WAITING:
+        r->stats.waiting_draws++;
         break;
     case DRAW_BAD_VERTICES:
         r->stats.bad_vertices++;

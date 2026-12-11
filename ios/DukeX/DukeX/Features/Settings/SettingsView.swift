@@ -96,6 +96,15 @@ struct SettingsView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 
+                Toggle(isOn: $store.asyncShadersEnabled) {
+                    Label("Metal: Build New Shaders in Background", systemImage: "hammer")
+                }
+                .disabled(!store.metalRendererEnabled)
+
+                Text("On: the first time something new is drawn, its shader is built on a separate thread, so the game and its audio keep running; the object may be missing for a frame or two. Off: the game pauses until the shader is built. Shaders built once are saved, so later visits are smooth either way. Changes apply on the next launch.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
                 Toggle(isOn: $store.audioAllCoresEnabled) {
                     Label("Audio: Use All CPU Cores (Test)", systemImage: "waveform")
                 }

@@ -32,6 +32,8 @@ static void pgraph_mtl_log_stats(PGRAPHMtlState *r)
     if (elapsed < STATS_INTERVAL_US) {
         return;
     }
+    /* Count the compiler thread's finished work in this window */
+    pgraph_mtl_collect_compiled(r);
 
     double seconds = elapsed / (double)G_USEC_PER_SEC;
     unsigned int attempts = s->presents + s->failed_presents + s->skipped_presents;
@@ -76,12 +78,14 @@ static void pgraph_mtl_log_stats(PGRAPHMtlState *r)
             "xemu_ios: metal: shaders: new_states=%u vsh=%u psh=%u "
             "failed=%u build=%.0fms pipelines=%u failed=%u "
             "pipeline_build=%.0fms | total states=%u pipelines=%u "
-            "failed_shaders=%u failed_pipelines=%u\n",
+            "failed_shaders=%u failed_pipelines=%u | background: "
+            "shaders=%u pipelines=%u skipped_draws=%u\n",
             s->shader_states, s->vertex_shaders, s->fragment_shaders,
             s->failed_shaders, s->shader_us / 1000.0, s->pipelines,
             s->failed_pipelines, s->pipeline_us / 1000.0,
             g_hash_table_size(r->programs), g_hash_table_size(r->pipelines),
-            r->total_failed_shaders, r->total_failed_pipelines);
+            r->total_failed_shaders, r->total_failed_pipelines,
+            s->async_shaders, s->async_pipelines, s->waiting_draws);
 
     fprintf(stderr,
             "xemu_ios: metal: textures: uploads=%u/%.1fMiB/%.0fms cached=%u/"
