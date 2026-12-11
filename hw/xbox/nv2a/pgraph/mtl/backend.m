@@ -71,6 +71,48 @@ static NSString *const shader_source =
      "                           texture2d<float> image [[texture(0)]]) {\n"
      "    constexpr sampler s(filter::linear, address::clamp_to_edge);\n"
      "    return float4(image.sample(s, in.uv).rgb, 1.0);\n"
+     "}\n"
+     /*
+      * The frame plus the PVIDEO overlay (MtlOverlay). The video is YUY2 in
+      * a GBGR422 texture: sampling gives r = V (Cr), g = Y, b = U (Cb),
+      * filtered, then BT.601 studio range to RGB with the coefficients of
+      * convert_yuy2_to_rgb (298, 409, 100, 208, 516 / 256). The color key is
+      * tested on the unfiltered frame pixel, in the frame's own levels.
+      */
+     "struct OverlayParams {\n"
+     "    float2 in_pos; float2 out_pos; float2 out_size; float2 scale;\n"
+     "    float4 key; float4 key_levels; uint color_key;\n"
+     "};\n"
+     "fragment float4 display_overlay_fs(VSOut in [[stage_in]],\n"
+     "        texture2d<float> image [[texture(0)]],\n"
+     "        texture2d<float> video [[texture(1)]],\n"
+     "        constant OverlayParams &p [[buffer(0)]]) {\n"
+     "    constexpr sampler s(filter::linear, address::clamp_to_edge);\n"
+     "    float2 size = float2(image.get_width(), image.get_height());\n"
+     "    float3 color = image.sample(s, in.uv).rgb;\n"
+     "    float2 screen = in.uv * size;\n"
+     "    float2 rel = screen - p.out_pos;\n"
+     "    if (any(rel < 0.0) || any(rel > p.out_size)) {\n"
+     "        return float4(color, 1.0);\n"
+     "    }\n"
+     "    if (p.color_key != 0) {\n"
+     "        uint2 at = uint2(min(screen, size - 1.0));\n"
+     "        float3 px = round(image.read(at).rgb * p.key_levels.rgb);\n"
+     "        float3 key = floor(p.key.rgb * p.key_levels.rgb / 255.0);\n"
+     "        if (any(px != key)) {\n"
+     "            return float4(color, 1.0);\n"
+     "        }\n"
+     "    }\n"
+     "    float2 st = (p.in_pos + rel * p.scale) /\n"
+     "                float2(video.get_width(), video.get_height());\n"
+     "    float3 yuv = video.sample(s, st).gbr;\n"
+     "    float y = yuv.x - 16.0 / 255.0;\n"
+     "    float u = yuv.y - 128.0 / 255.0;\n"
+     "    float v = yuv.z - 128.0 / 255.0;\n"
+     "    float3 rgb = float3(1.1640625 * y + 1.59765625 * v,\n"
+     "                        1.1640625 * y - 0.390625 * u - 0.8125 * v,\n"
+     "                        1.1640625 * y + 2.015625 * u);\n"
+     "    return float4(saturate(rgb), 1.0);\n"
      "}\n";
 
 struct MtlShader {
@@ -107,6 +149,7 @@ struct MtlBackend {
     id<MTLBuffer> vram;
     id<MTLLibrary> library;
     id<MTLRenderPipelineState> display_pipeline;
+    id<MTLRenderPipelineState> overlay_pipeline;
     /* Created on first use */
     id<MTLRenderPipelineState> fill_pipelines[MTL_IMAGE_FORMAT_COUNT]
                                              [CHANNEL_MASKS];
@@ -173,6 +216,8 @@ static MTLPixelFormat pixel_format(MtlImageFormat format)
         return MTLPixelFormatR32Uint;
     case MTL_IMAGE_R16:
         return MTLPixelFormatR16Unorm;
+    case MTL_IMAGE_YUY2:
+        return MTLPixelFormatGBGR422;
     default:
         return MTLPixelFormatBGRA8Unorm;
     }
@@ -481,6 +526,10 @@ MtlBackend *mtl_backend_create(void *metal_layer, void *vram, size_t vram_size,
             backend->display_pipeline = new_pipeline(
                 backend, @"display_fs", MTLPixelFormatBGRA8Unorm,
                 MTLColorWriteMaskAll);
+            /* Without it, presents just leave the video out */
+            backend->overlay_pipeline = new_pipeline(
+                backend, @"display_overlay_fs", MTLPixelFormatBGRA8Unorm,
+                MTLColorWriteMaskAll);
         } else {
             fprintf(stderr, "xemu_ios: metal: shader compile failed: %s\n",
                     compile_error.localizedDescription.UTF8String);
@@ -538,6 +587,7 @@ void mtl_backend_destroy(MtlBackend *backend)
         }
     }
     [backend->display_pipeline release];
+    [backend->overlay_pipeline release];
     [backend->depth_fill_pipeline release];
     [backend->depth_pack_pipeline release];
     [backend->depth_pack_u32_pipeline release];
@@ -572,6 +622,9 @@ MtlImage *mtl_image_create(MtlBackend *backend, MtlImageFormat format,
                                      mipmapped:NO];
         desc.storageMode = MTLStorageModePrivate;
         desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        if (format == MTL_IMAGE_YUY2) {
+            desc.usage = MTLTextureUsageShaderRead; /* not renderable */
+        }
         if (format == MTL_IMAGE_DEPTH_STENCIL) {
             desc.usage |= MTLTextureUsagePixelFormatView;
         }
@@ -608,6 +661,11 @@ MtlImage *mtl_image_create(MtlBackend *backend, MtlImageFormat format,
         }
         return image;
     }
+}
+
+MtlImageFormat mtl_image_format(const MtlImage *image)
+{
+    return image->format;
 }
 
 void mtl_image_destroy(MtlImage *image)
@@ -1645,8 +1703,17 @@ void *mtl_backend_acquire_drawable(MtlBackend *backend)
     }
 }
 
+/* Same layout as OverlayParams in the shader */
+typedef struct OverlayParams {
+    float in_pos[2], out_pos[2], out_size[2], scale[2];
+    float key[4], key_levels[4];
+    uint32_t color_key;
+    uint32_t pad[3];
+} OverlayParams;
+
 bool mtl_backend_present_drawable(MtlBackend *backend, void *handle,
                                   MtlImage *image, float aspect,
+                                  const MtlOverlay *overlay,
                                   bool *wait_for_gpu)
 {
     *wait_for_gpu = false;
@@ -1673,7 +1740,27 @@ bool mtl_backend_present_drawable(MtlBackend *backend, void *handle,
         if (image) {
             [encoder setViewport:fit_viewport(target.width, target.height,
                                               aspect)];
-            [encoder setRenderPipelineState:backend->display_pipeline];
+            if (overlay && overlay->video && backend->overlay_pipeline) {
+                OverlayParams params = {
+                    .in_pos = { overlay->in_pos[0], overlay->in_pos[1] },
+                    .out_pos = { overlay->out_pos[0], overlay->out_pos[1] },
+                    .out_size = { overlay->out_size[0], overlay->out_size[1] },
+                    .scale = { overlay->scale[0], overlay->scale[1] },
+                    .key = { overlay->key[0], overlay->key[1],
+                             overlay->key[2], 0 },
+                    .key_levels = { overlay->key_levels[0],
+                                    overlay->key_levels[1],
+                                    overlay->key_levels[2], 0 },
+                    .color_key = overlay->color_key,
+                };
+                [encoder setRenderPipelineState:backend->overlay_pipeline];
+                [encoder setFragmentTexture:overlay->video->texture atIndex:1];
+                [encoder setFragmentBytes:&params
+                                   length:sizeof(params)
+                                  atIndex:0];
+            } else {
+                [encoder setRenderPipelineState:backend->display_pipeline];
+            }
             [encoder setFragmentTexture:image->texture atIndex:0];
             [encoder drawPrimitives:MTLPrimitiveTypeTriangle
                         vertexStart:0
@@ -1699,7 +1786,7 @@ bool mtl_backend_present(MtlBackend *backend, MtlImage *image, float aspect)
 {
     bool wait_for_gpu;
     bool ok = mtl_backend_present_drawable(
-        backend, mtl_backend_acquire_drawable(backend), image, aspect,
+        backend, mtl_backend_acquire_drawable(backend), image, aspect, NULL,
         &wait_for_gpu);
     if (wait_for_gpu) {
         mtl_backend_wait(backend);

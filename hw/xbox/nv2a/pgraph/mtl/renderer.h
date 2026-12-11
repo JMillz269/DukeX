@@ -157,6 +157,8 @@ typedef struct MtlStats {
     unsigned int drawn, no_target, no_shader, bad_vertices;
     unsigned int counted_draws, reports, report_clears, report_waits;
     unsigned int reports_immediate; /* written without a GPU wait */
+    unsigned int video_presents;    /* presents with the PVIDEO overlay */
+    unsigned int video_refused;     /* overlay on but not drawable */
     unsigned int offset_draws;
     unsigned int wrap_draws; /* Textures with cylindrical wrapping */
     uint64_t vertex_bytes;
@@ -224,6 +226,10 @@ struct PGRAPHMtlState {
     MtlImage *vram_image;
     MtlImageFormat vram_image_format;
     unsigned int vram_image_width, vram_image_height;
+
+    /* PVIDEO overlay frame (YUY2), reloaded from memory every present */
+    MtlImage *video_image;
+    unsigned int video_width, video_height;
 
     /* Every shader state seen, and the shaders built for them */
     GHashTable *programs;

@@ -33,6 +33,8 @@ typedef enum MtlImageFormat {
     /* Depth buffers packed for sampling; never loaded/stored or cleared */
     MTL_IMAGE_R32_UINT,
     MTL_IMAGE_R16,
+    /* Packed 4:2:2 video (Y0 U Y1 V bytes); sample only, even width */
+    MTL_IMAGE_YUY2,
 } MtlImageFormat;
 
 /* Channel bits for mtl_image_clear */
@@ -54,6 +56,7 @@ void mtl_backend_destroy(MtlBackend *backend);
 MtlImage *mtl_image_create(MtlBackend *backend, MtlImageFormat format,
                            unsigned int width, unsigned int height);
 void mtl_image_destroy(MtlImage *image);
+MtlImageFormat mtl_image_format(const MtlImage *image);
 
 /*
  * Copy between video memory and an image. Both are queued, in order with all
@@ -328,8 +331,24 @@ bool mtl_backend_set_layer(MtlBackend *backend, void *metal_layer);
 /* The layer's current drawable size in pixels (0 x 0 without a layer). */
 void mtl_backend_layer_drawable_size(MtlBackend *backend, double *width,
                                      double *height);
+/*
+ * The PVIDEO video overlay, drawn over the frame as it is presented. All
+ * positions are in pixels of the displayed frame (its top left is 0,0).
+ */
+typedef struct MtlOverlay {
+    MtlImage *video;       /* MTL_IMAGE_YUY2 */
+    float in_pos[2];       /* first source pixel (POINT_IN) */
+    float out_pos[2];      /* where it goes (POINT_OUT) */
+    float out_size[2];     /* SIZE_OUT */
+    float scale[2];        /* source pixels per output pixel */
+    bool color_key;        /* only where the frame has this color */
+    float key[3];          /* 0-255 */
+    float key_levels[3];   /* the frame's levels per channel, e.g. 31,63,31 */
+} MtlOverlay;
+
 bool mtl_backend_present_drawable(MtlBackend *backend, void *drawable,
                                   MtlImage *image, float aspect,
+                                  const MtlOverlay *overlay,
                                   bool *wait_for_gpu);
 
 #endif

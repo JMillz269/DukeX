@@ -14,6 +14,7 @@
 #include "renderer.h"
 #include "qapi/error.h"
 #include "ui/xemu-widescreen.h"
+#include <math.h>
 
 bool xemu_ios_vulkan_presenter_enabled(void);
 void *xemu_ios_get_metal_layer(void);
@@ -57,14 +58,16 @@ static void pgraph_mtl_log_stats(PGRAPHMtlState *r)
     fprintf(stderr,
             "xemu_ios: metal: present_block=%.1f%% (avg %.2fms) "
             "uploads=%u/%.0fms downloads=%u/%.0fms flip_wait=%.0fms "
-            "vram_presents=%u blank_presents=%u skipped_presents=%.1f/s\n",
+            "vram_presents=%u blank_presents=%u skipped_presents=%.1f/s "
+            "video=%u video_refused=%u\n",
             100.0 * s->present_us / elapsed,
             attempts ? s->present_us / 1000.0 / attempts : 0.0,
             s->uploads, s->upload_us / 1000.0,
             s->downloads, s->download_us / 1000.0,
             s->flip_wait_us / 1000.0,
             s->vram_presents, s->blank_presents,
-            s->skipped_presents / seconds);
+            s->skipped_presents / seconds, s->video_presents,
+            s->video_refused);
     fprintf(stderr,
             "xemu_ios: metal: draw: drawn=%u no_target=%u no_shader=%u "
             "bad_vertices=%u cpu=%.1f%% vertex_data=%.1fMiB "
@@ -185,6 +188,152 @@ static MtlImage *framebuffer_from_vram(NV2AState *d, unsigned int pitch,
     return r->vram_image;
 }
 
+/* As the Vulkan renderer: DS_DX/DT_DY are 12.20 fixed point */
+static float pvideo_scale(unsigned int din_dout, unsigned int output_size)
+{
+    float in = din_dout * (output_size - 1.0f);
+    in = floorf(in / (1 << 20) + 0.5f);
+    return (in + 1.0f) / output_size;
+}
+
+/* Count a refused overlay, and log it now and then */
+static void video_refuse(PGRAPHMtlState *r, const char *why, uint32_t a,
+                         uint32_t b, uint32_t c)
+{
+    static unsigned int logged;
+
+    r->stats.video_refused++;
+    if (logged < 16 || !(logged % 600)) {
+        fprintf(stderr, "xemu_ios: metal: video overlay not shown: %s "
+                "(%u %u %u)\n", why, a, b, c);
+    }
+    logged++;
+}
+
+/*
+ * The PVIDEO overlay (video playback: intros, cutscenes, menus), read from
+ * its registers as the Vulkan renderer does (get_pvideo_state), with its
+ * frame loaded from video memory. Returns false when there is none to draw.
+ * @frame is the image being presented, for the color key's levels.
+ */
+static bool video_overlay(NV2AState *d, MtlImage *frame, MtlOverlay *out)
+{
+    PGRAPHMtlState *r = d->pgraph.mtl_renderer_state;
+    const uint32_t *regs = d->pvideo.regs;
+
+    /*
+     * 0xFFFFFFFF in SIZE_IN is what games write while starting or stopping
+     * the overlay; the Vulkan renderer treats it as stopped too.
+     */
+    if (!(regs[NV_PVIDEO_BUFFER] & NV_PVIDEO_BUFFER_0_USE) ||
+        regs[NV_PVIDEO_SIZE_IN] == 0xFFFFFFFF || !frame) {
+        return false;
+    }
+
+    uint32_t format = GET_MASK(regs[NV_PVIDEO_FORMAT], NV_PVIDEO_FORMAT_COLOR);
+    if (format != NV_PVIDEO_FORMAT_COLOR_LE_CR8YB8CB8YA8) {
+        video_refuse(r, "color format", format, 0, 0);
+        return false;
+    }
+
+    hwaddr base = regs[NV_PVIDEO_BASE];
+    hwaddr limit = regs[NV_PVIDEO_LIMIT];
+    hwaddr offset = regs[NV_PVIDEO_OFFSET];
+    unsigned int pitch = GET_MASK(regs[NV_PVIDEO_FORMAT],
+                                  NV_PVIDEO_FORMAT_PITCH);
+    unsigned int in_width = GET_MASK(regs[NV_PVIDEO_SIZE_IN],
+                                     NV_PVIDEO_SIZE_IN_WIDTH);
+    unsigned int in_height = GET_MASK(regs[NV_PVIDEO_SIZE_IN],
+                                      NV_PVIDEO_SIZE_IN_HEIGHT);
+    unsigned int out_width = GET_MASK(regs[NV_PVIDEO_SIZE_OUT],
+                                      NV_PVIDEO_SIZE_OUT_WIDTH);
+    unsigned int out_height = GET_MASK(regs[NV_PVIDEO_SIZE_OUT],
+                                       NV_PVIDEO_SIZE_OUT_HEIGHT);
+    if (!in_width || !in_height || !out_width || !out_height || !pitch) {
+        video_refuse(r, "size", in_width, in_height, pitch);
+        return false;
+    }
+
+    uint32_t ds_dx = regs[NV_PVIDEO_DS_DX];
+    uint32_t dt_dy = regs[NV_PVIDEO_DT_DY];
+    float scale_x = ds_dx == NV_PVIDEO_DIN_DOUT_UNITY ?
+                        1.0f : pvideo_scale(ds_dx, out_width);
+    float scale_y = dt_dy == NV_PVIDEO_DIN_DOUT_UNITY ?
+                        1.0f : pvideo_scale(dt_dy, out_height);
+
+    /* A larger input than output is cut to it on the hardware, not scaled */
+    if (in_width > out_width) {
+        in_width = floorf(out_width * scale_x + 0.5f);
+    }
+    if (in_height > out_height) {
+        in_height = floorf(out_height * scale_y + 0.5f);
+    }
+    /* GBGR422 textures hold pixel pairs */
+    in_width &= ~1u;
+    if (!in_width || !in_height || in_width > 4096 || in_height > 4096) {
+        video_refuse(r, "input size", in_width, in_height, 0);
+        return false;
+    }
+
+    /* The whole frame inside its DMA object and video memory, blittable */
+    uint64_t span = (uint64_t)pitch * in_height;
+    if (pitch < in_width * 2 || offset > limit || span > limit - offset ||
+        base + offset + span > memory_region_size(d->vram)) {
+        video_refuse(r, "bounds", pitch, (uint32_t)offset, (uint32_t)limit);
+        return false;
+    }
+    if ((base + offset) % 4 || pitch % 4) {
+        video_refuse(r, "alignment", (uint32_t)(base + offset), pitch, 0);
+        return false;
+    }
+
+    if (!r->video_image || r->video_width != in_width ||
+        r->video_height != in_height) {
+        mtl_image_destroy(r->video_image);
+        r->video_image = mtl_image_create(r->backend, MTL_IMAGE_YUY2,
+                                          in_width, in_height);
+        r->video_width = in_width;
+        r->video_height = in_height;
+        if (!r->video_image) {
+            video_refuse(r, "texture", in_width, in_height, 0);
+            return false;
+        }
+    }
+    /* Every present: decoders write their frames with the CPU */
+    mtl_image_load(r->backend, r->video_image, base + offset, pitch);
+
+    uint32_t key = regs[NV_PVIDEO_COLOR_KEY];
+    MtlImageFormat frame_format = mtl_image_format(frame);
+    *out = (MtlOverlay){
+        .video = r->video_image,
+        .in_pos = { GET_MASK(regs[NV_PVIDEO_POINT_IN], NV_PVIDEO_POINT_IN_S) /
+                        16.0f,
+                    GET_MASK(regs[NV_PVIDEO_POINT_IN], NV_PVIDEO_POINT_IN_T) /
+                        8.0f },
+        .out_pos = { GET_MASK(regs[NV_PVIDEO_POINT_OUT],
+                              NV_PVIDEO_POINT_OUT_X),
+                     GET_MASK(regs[NV_PVIDEO_POINT_OUT],
+                              NV_PVIDEO_POINT_OUT_Y) },
+        .out_size = { out_width, out_height },
+        .scale = { scale_x, scale_y },
+        .color_key = GET_MASK(regs[NV_PVIDEO_FORMAT],
+                              NV_PVIDEO_FORMAT_DISPLAY),
+        /* Color keying ignores alpha */
+        .key = { GET_MASK(key, NV_PVIDEO_COLOR_KEY_RED),
+                 GET_MASK(key, NV_PVIDEO_COLOR_KEY_GREEN),
+                 GET_MASK(key, NV_PVIDEO_COLOR_KEY_BLUE) },
+        .key_levels = { 255, 255, 255 },
+    };
+    if (frame_format == MTL_IMAGE_B5G6R5) {
+        out->key_levels[0] = out->key_levels[2] = 31;
+        out->key_levels[1] = 63;
+    } else if (frame_format == MTL_IMAGE_BGR5A1) {
+        out->key_levels[0] = out->key_levels[1] = out->key_levels[2] = 31;
+    }
+    r->stats.video_presents++;
+    return true;
+}
+
 static float display_aspect(unsigned int width, unsigned int height)
 {
     const char *env = getenv("XEMU_IOS_PRESENTER_ASPECT");
@@ -242,6 +391,11 @@ static bool present_would_repeat(NV2AState *d, PGRAPHMtlState *r)
     double dw, dh;
 
     if (!present_on_change() || !r->last_present.valid) {
+        return false;
+    }
+    /* Video frames change without the frame under them changing */
+    if ((d->pvideo.regs[NV_PVIDEO_BUFFER] & NV_PVIDEO_BUFFER_0_USE) &&
+        d->pvideo.regs[NV_PVIDEO_SIZE_IN] != 0xFFFFFFFF) {
         return false;
     }
     if (g_get_monotonic_time() - r->last_present.time_us >=
@@ -355,7 +509,10 @@ static void pgraph_mtl_present(NV2AState *d)
                      height, from_vram ? "memory" : "target");
 
     float aspect = display_aspect(width, height);
+    MtlOverlay overlay;
+    bool with_video = video_overlay(d, image, &overlay);
     if (mtl_backend_present_drawable(r->backend, drawable, image, aspect,
+                                     with_video ? &overlay : NULL,
                                      &wait_for_gpu)) {
         r->stats.presents++;
         r->stats.vram_presents += from_vram;
@@ -737,6 +894,7 @@ static void pgraph_mtl_finalize(NV2AState *d)
     pgraph_mtl_finalize_draw(pg);
     pgraph_mtl_finalize_shaders(pg);
     mtl_image_destroy(r->vram_image);
+    mtl_image_destroy(r->video_image);
     mtl_backend_destroy(r->backend);
     g_array_free(r->reports, true);
     g_array_free(r->query_results, true);
