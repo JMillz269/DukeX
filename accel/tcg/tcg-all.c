@@ -106,6 +106,10 @@ static int tcg_init_machine(AccelState *as, MachineState *ms)
     TCGState *s = TCG_STATE(as);
     unsigned max_threads = 1;
 
+#ifdef CONFIG_IOS
+    tb_ios_options_init();
+#endif
+
 #ifndef CONFIG_USER_ONLY
     CPUClass *cc = CPU_CLASS(object_class_by_name(target_cpu_type()));
     bool mttcg_supported = cc->tcg_ops->mttcg_supported;

@@ -145,7 +145,27 @@ struct TranslationBlock {
     uintptr_t jmp_list_head;
     uintptr_t jmp_list_next[2];
     uintptr_t jmp_dest[2];
+
+#ifdef CONFIG_IOS
+    /*
+     * Outgoing jumps (bit n for jump n) to a block on another page; their
+     * links are removed when that page's mapping is flushed.
+     */
+    uint8_t ios_xpage_jmp;
+#endif
 };
+
+#ifdef CONFIG_IOS
+/* Direct jumps may chain across pages (XEMU_IOS_XPAGE_CHAIN, default on) */
+extern bool tb_ios_xpage_enabled;
+
+/*
+ * helper_lookup_tb_ptr for a target that already computed its block state:
+ * the code pointer of the block at @pc, or the epilogue. @kind only counts.
+ */
+const void *tb_ios_lookup_ptr(CPUState *cpu, vaddr pc, uint64_t cs_base,
+                              uint32_t flags, unsigned kind);
+#endif
 
 /* The alignment given to TranslationBlock during allocation. */
 #define CODE_GEN_ALIGN  16

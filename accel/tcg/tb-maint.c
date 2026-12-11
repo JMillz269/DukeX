@@ -33,6 +33,7 @@
 #include "tb-hash.h"
 #include "tb-jmp-cache.h"
 #include "qemu/xemu-ios-exec-stats.h"
+#include "qemu/bitmap.h"
 #include "tb-context.h"
 #include "tb-internal.h"
 #include "internal-common.h"
@@ -882,6 +883,136 @@ void tb_reset_jump(TranslationBlock *tb, int n)
     uintptr_t addr = (uintptr_t)(tb->tc.ptr + tb->jmp_reset_offset[n]);
     tb_set_jmp_target(tb, n, addr);
 }
+
+#ifdef CONFIG_IOS
+bool tb_jmp_cache_ios_mixed = true;
+unsigned long tb_jc_ios_pages[TB_JC_IOS_PAGES / BITS_PER_LONG];
+bool tb_ios_xpage_enabled = true;
+
+static bool ios_env_on(const char *name)
+{
+    const char *v = getenv(name);
+
+    return !(v && v[0] == '0');
+}
+
+void tb_ios_options_init(void)
+{
+    tb_jmp_cache_ios_mixed = ios_env_on("XEMU_IOS_JC_HASH");
+    tb_ios_xpage_enabled = ios_env_on("XEMU_IOS_XPAGE_CHAIN");
+    fprintf(stderr, "xemu_ios: tb: jump cache hash %s, cross-page chaining %s\n",
+            tb_jmp_cache_ios_mixed ? "mixed" : "by page",
+            tb_ios_xpage_enabled ? "on" : "off");
+}
+
+/*
+ * Upstream only chains direct jumps within a page: a jump into another
+ * page must follow that page's current mapping. Here such jumps chain too,
+ * and the virtual pages they lead into are recorded (one bit per 4K page
+ * of the 32-bit space). When a TLB flush covers a recorded page, or all
+ * pages, every cross-page link is removed again, so the next jump looks
+ * the block up through the new mapping. Xbox games rarely remap code, so
+ * this is rare; data-page flushes only test a bit.
+ */
+#define XPAGE_PAGES (1u << 20)
+static unsigned long xpage_targets[XPAGE_PAGES / BITS_PER_LONG];
+static bool xpage_any;
+
+static inline uint32_t xpage_index(vaddr addr)
+{
+    return (addr >> TARGET_PAGE_BITS) & (XPAGE_PAGES - 1);
+}
+
+void tb_ios_xpage_mark(vaddr pc)
+{
+    uint32_t i = xpage_index(pc);
+
+    if (!test_bit(i, xpage_targets)) {
+        set_bit(i, xpage_targets);
+        XEMU_IOS_EXEC_STAT(xpage_pages);
+    }
+    xpage_any = true;
+    XEMU_IOS_EXEC_STAT(xpage_links);
+}
+
+/* Like tb_remove_from_jmp_list, but the slot may be linked again later */
+static void xpage_unlink(TranslationBlock *orig, int n_orig)
+{
+    uintptr_t ptr = qatomic_read(&orig->jmp_dest[n_orig]);
+    TranslationBlock *dest = (TranslationBlock *)ptr;
+    TranslationBlock *tb;
+    uintptr_t *pprev;
+    int n;
+
+    if (!ptr || (ptr & 1)) {
+        return; /* not linked, or being invalidated */
+    }
+    qemu_spin_lock(&dest->jmp_lock);
+    if (qatomic_read(&orig->jmp_dest[n_orig]) != ptr) {
+        qemu_spin_unlock(&dest->jmp_lock);
+        return;
+    }
+    pprev = &dest->jmp_list_head;
+    TB_FOR_EACH_JMP(dest, tb, n) {
+        if (tb == orig && n == n_orig) {
+            *pprev = tb->jmp_list_next[n];
+            break;
+        }
+        pprev = &tb->jmp_list_next[n];
+    }
+    tb_reset_jump(orig, n_orig);
+    qatomic_set(&orig->jmp_dest[n_orig], (uintptr_t)NULL);
+    qemu_spin_unlock(&dest->jmp_lock);
+    XEMU_IOS_EXEC_STAT(xpage_unlinked);
+}
+
+static gboolean xpage_unlink_tb(gpointer key, gpointer value, gpointer data)
+{
+    TranslationBlock *tb = value;
+
+    for (int n = 0; n < 2; n++) {
+        if (tb->ios_xpage_jmp & (1 << n)) {
+            xpage_unlink(tb, n);
+        }
+    }
+    return false;
+}
+
+static void xpage_unlink_all(void)
+{
+    XEMU_IOS_EXEC_STAT(xpage_unlink_all);
+    xpage_any = false;
+    bitmap_zero(xpage_targets, XPAGE_PAGES);
+    /* As tb_phys_invalidate__locked: may run inside a helper */
+    qemu_thread_jit_write();
+    tcg_tb_foreach(xpage_unlink_tb, NULL);
+    qemu_thread_jit_execute();
+}
+
+void tb_ios_xpage_flush(vaddr addr, vaddr npages)
+{
+    if (likely(!xpage_any)) {
+        return;
+    }
+    if (npages >= 256) {
+        xpage_unlink_all();
+        return;
+    }
+    for (vaddr i = 0; i < npages; i++) {
+        if (test_bit(xpage_index(addr + i * TARGET_PAGE_SIZE), xpage_targets)) {
+            xpage_unlink_all();
+            return;
+        }
+    }
+}
+
+void tb_ios_xpage_flush_all(void)
+{
+    if (xpage_any) {
+        xpage_unlink_all();
+    }
+}
+#endif
 
 /* remove any jumps to the TB */
 static inline void tb_jmp_unlink(TranslationBlock *dest)

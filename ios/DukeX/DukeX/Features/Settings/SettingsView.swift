@@ -161,6 +161,30 @@ struct SettingsView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 
+                Toggle(isOn: $store.fastSSEEnabled) {
+                    Label("CPU: Fast SSE Math", systemImage: "function")
+                }
+
+                Text("On: the game's newer-style (SSE) floating-point math runs on the phone's own FPU when the result is guaranteed to be identical, and only falls back to the slow software version for unusual values. Off: always use the software version. Changes apply on the next launch.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
+                Toggle(isOn: $store.crossPageChainEnabled) {
+                    Label("CPU: Chain Jumps Across Pages", systemImage: "link")
+                }
+
+                Text("On: translated code jumps straight to code in another 4 KB page instead of looking it up each time; the links are dropped whenever the game changes how that memory is mapped. Turn off if a game crashes or behaves oddly. Off: upstream behavior. Changes apply on the next launch.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
+                Toggle(isOn: $store.jumpCacheHashEnabled) {
+                    Label("CPU: Spread Jump Cache", systemImage: "square.grid.3x3")
+                }
+
+                Text("On: the cache that finds translated code after a return or indirect jump spreads entries over all its slots, so far fewer lookups miss. Off: upstream layout. Changes apply on the next launch.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
                 Toggle(isOn: $store.gpuMipTargetsEnabled) {
                     Label("GPU: Mipmaps From Render Targets", systemImage: "square.stack.3d.down.right")
                 }

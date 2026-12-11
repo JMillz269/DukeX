@@ -20,6 +20,14 @@ typedef struct XemuIosExecStats {
     uint64_t jc_flush;         /* jump cache flushes */
     uint64_t jc_scan;          /* TB invalidations handled by entry scan */
     uint64_t tlb_reset_dirty;  /* tlb_reset_dirty calls */
+    uint64_t tlb_flush_page;   /* page or range TLB flushes */
+    uint64_t jc_page_clear;    /* jump cache clears for flushed pages */
+    uint64_t jc_page_scan;     /* ... that had to scan the cache */
+    uint64_t lookup_kind[5];   /* i386 lookups: other, direct, ret, indirect, far */
+    uint64_t xpage_links;      /* cross-page jumps linked */
+    uint64_t xpage_pages;      /* ... into newly recorded pages */
+    uint64_t xpage_unlink_all; /* flushes that removed all of them */
+    uint64_t xpage_unlinked;   /* links removed */
     uint64_t cc_all;           /* helper_cc_compute_all calls */
     uint64_t cc_all_op[64];    /* ... by CC_OP */
 } XemuIosExecStats;

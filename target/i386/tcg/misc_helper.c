@@ -23,6 +23,7 @@
 #include "exec/helper-proto.h"
 #include "exec/cputlb.h"
 #include "helper-tcg.h"
+#include "exec/translation-block.h"
 
 /*
  * NOTE: the translator must set DisasContext.cc_op to CC_OP_EFLAGS
@@ -97,6 +98,24 @@ static pthread_cond_t ios_spin_cv = PTHREAD_COND_INITIALIZER;
 static int ios_spin_waiting;
 
 void xemu_ios_spin_wake(void);
+
+#ifdef CONFIG_IOS
+/*
+ * End of a block that continues at a computed address (ret, indirect jump
+ * or call, cross-page jump that is not chained). The generic helper reaches
+ * the same state through two calls (get_tb_cpu_state, curr_cflags); here it
+ * is read inline. Morrowind does ~22M of these a second.
+ */
+const void *helper_ios_lookup_tb_ptr(CPUX86State *env, uint32_t kind)
+{
+    uint32_t flags;
+    uint64_t cs_base;
+    vaddr pc;
+
+    x86_tb_state(env, &pc, &cs_base, &flags);
+    return tb_ios_lookup_ptr(env_cpu(env), pc, cs_base, flags, kind);
+}
+#endif
 
 /* From qemu_cpu_kick(): end a spin-yield wait early. */
 void xemu_ios_spin_wake(void)

@@ -3847,6 +3847,10 @@ void helper_emms(CPUX86State *env)
     *(uint32_t *)(env->fptags + 4) = 0x01010101;
 }
 
+#ifdef CONFIG_IOS
+#include "sse_fast.h"
+#endif
+
 #define SHIFT 0
 #include "ops_sse.h"
 

@@ -173,8 +173,22 @@ static TCGv_i32 fpstt;
 
 typedef struct TCGv_fp_d *TCGv_fp;
 
+#ifdef CONFIG_IOS
+/* Why a block ends in a block lookup (exec stats lookup_kind[]) */
+enum {
+    IOS_JUMP_OTHER,
+    IOS_JUMP_DIRECT,
+    IOS_JUMP_RET,
+    IOS_JUMP_INDIRECT,
+    IOS_JUMP_FAR,
+};
+#endif
+
 typedef struct DisasContext {
     DisasContextBase base;
+#ifdef CONFIG_IOS
+    int ios_jump_kind;
+#endif
 
     target_ulong pc;       /* pc = eip + cs_base */
     target_ulong cs_base;  /* base of CS segment */
@@ -2653,6 +2667,9 @@ static void gen_movl_seg(DisasContext *s, X86Seg seg_reg, TCGv src, bool inhibit
 
 static void gen_far_call(DisasContext *s)
 {
+#ifdef CONFIG_IOS
+    s->ios_jump_kind = IOS_JUMP_FAR;
+#endif
     TCGv_i32 new_cs = tcg_temp_new_i32();
     tcg_gen_trunc_tl_i32(new_cs, s->T1);
     if (PE(s) && !VM86(s)) {
@@ -2671,6 +2688,9 @@ static void gen_far_call(DisasContext *s)
 
 static void gen_far_jmp(DisasContext *s)
 {
+#ifdef CONFIG_IOS
+    s->ios_jump_kind = IOS_JUMP_FAR;
+#endif
     if (PE(s) && !VM86(s)) {
         TCGv_i32 new_cs = tcg_temp_new_i32();
         tcg_gen_trunc_tl_i32(new_cs, s->T1);
@@ -2903,7 +2923,20 @@ gen_eob(DisasContext *s, int mode)
     } else if (mode == DISAS_JUMP &&
                /* give irqs a chance to happen */
                !inhibit_reset) {
+#ifdef CONFIG_IOS
+        /* Block lookup without the generic helper's indirect calls */
+        if (tb_cflags(s->base.tb) & CF_NO_GOTO_PTR) {
+            tcg_gen_exit_tb(NULL, 0);
+        } else {
+            TCGv_ptr ptr = tcg_temp_new_ptr();
+
+            gen_helper_ios_lookup_tb_ptr(ptr, tcg_env,
+                                         tcg_constant_i32(s->ios_jump_kind));
+            tcg_gen_goto_ptr_ios(ptr);
+        }
+#else
         tcg_gen_lookup_and_goto_ptr();
+#endif
     } else {
         tcg_gen_exit_tb(NULL, 0);
     }
@@ -2934,6 +2967,10 @@ static void gen_jmp_rel(DisasContext *s, MemOp ot, int diff, int tb_num)
     }
     new_eip &= mask;
 
+#ifdef CONFIG_IOS
+    bool ios_xpage = false;
+#endif
+
     if (tb_cflags(s->base.tb) & CF_PCREL) {
         tcg_gen_addi_tl(cpu_eip, cpu_eip, new_pc - s->pc_save);
         /*
@@ -2943,6 +2980,14 @@ static void gen_jmp_rel(DisasContext *s, MemOp ot, int diff, int tb_num)
          */
         if (!use_goto_tb || !translator_is_same_page(&s->base, new_pc)) {
             tcg_gen_andi_tl(cpu_eip, cpu_eip, mask);
+#ifdef CONFIG_IOS
+            /*
+             * Another page: chain anyway; the link is removed when that
+             * page's mapping is flushed (tb_ios_xpage_flush).
+             */
+            ios_xpage = use_goto_tb && tb_ios_xpage_enabled &&
+                        !(tb_cflags(s->base.tb) & CF_NO_GOTO_TB);
+#endif
             use_goto_tb = false;
         }
     } else if (!CODE64(s)) {
@@ -2969,7 +3014,16 @@ static void gen_jmp_rel(DisasContext *s, MemOp ot, int diff, int tb_num)
     }
 #endif
 
-    if (use_goto_tb && translator_use_goto_tb(&s->base, new_pc)) {
+#ifdef CONFIG_IOS
+    if (ios_xpage) {
+        s->base.tb->ios_xpage_jmp |= 1 << tb_num;
+        use_goto_tb = true;
+    } else
+#endif
+    {
+        use_goto_tb = use_goto_tb && translator_use_goto_tb(&s->base, new_pc);
+    }
+    if (use_goto_tb) {
         /* jump to same page: we can use a direct jump */
         tcg_gen_goto_tb(tb_num);
         if (!(tb_cflags(s->base.tb) & CF_PCREL)) {
@@ -2982,6 +3036,9 @@ static void gen_jmp_rel(DisasContext *s, MemOp ot, int diff, int tb_num)
             tcg_gen_movi_tl(cpu_eip, new_eip);
         }
         if (s->jmp_opt) {
+#ifdef CONFIG_IOS
+            s->ios_jump_kind = IOS_JUMP_DIRECT;
+#endif
             gen_eob(s, DISAS_JUMP);   /* jump to another page */
         } else {
             gen_eob(s, DISAS_EOB_ONLY);  /* exit to main loop */
@@ -4392,6 +4449,9 @@ static void i386_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cpu)
     dc->cs_base = dc->base.tb->cs_base;
     dc->pc_save = dc->base.pc_next;
     dc->flags = flags;
+#ifdef CONFIG_IOS
+    dc->ios_jump_kind = IOS_JUMP_OTHER;
+#endif
 #ifndef CONFIG_USER_ONLY
     dc->cpl = cpl;
     dc->iopl = iopl;

@@ -471,6 +471,9 @@ static inline TranslationBlock *tb_lookup(CPUState *cpu, TCGTBCPUState s)
 
     jc->array[hash].pc = s.pc;
     qatomic_set(&jc->array[hash].tb, tb);
+#ifdef CONFIG_IOS
+    tb_jc_ios_note_page(s.pc);
+#endif
 
 hit:
     /*
@@ -624,6 +627,39 @@ const void *HELPER(lookup_tb_ptr)(CPUArchState *env)
 
     return tb->tc.ptr;
 }
+
+#ifdef CONFIG_IOS
+const void *tb_ios_lookup_ptr(CPUState *cpu, vaddr pc, uint64_t cs_base,
+                              uint32_t flags, unsigned kind)
+{
+    TranslationBlock *tb;
+
+    if (unlikely(xemu_ios_exec_stats_on)) {
+        xemu_ios_exec_stats.lookup_kind[kind < 5 ? kind : 0]++;
+    }
+    /* Anything that curr_cflags() or the generic helper would handle */
+    if (unlikely(cpu->singlestep_enabled || qatomic_read(&one_insn_per_tb) ||
+                 qemu_loglevel_mask(CPU_LOG_TB_NOCHAIN | CPU_LOG_TB_CPU |
+                                    CPU_LOG_EXEC) ||
+                 !QTAILQ_EMPTY(&cpu->breakpoints))) {
+        return HELPER(lookup_tb_ptr)(cpu_env(cpu));
+    }
+
+    cpu->neg.can_do_io = true;
+    XEMU_IOS_EXEC_STAT(lookup_helper);
+
+    TCGTBCPUState s = {
+        .pc = pc, .flags = flags, .cflags = cpu->tcg_cflags,
+        .cs_base = cs_base,
+    };
+    tb = tb_lookup(cpu, s);
+    if (tb == NULL) {
+        XEMU_IOS_EXEC_STAT(lookup_helper_miss);
+        return tcg_code_gen_epilogue;
+    }
+    return tb->tc.ptr;
+}
+#endif
 
 /* Return the current PC from CPU, which may be cached in TB. */
 static vaddr log_pc(CPUState *cpu, const TranslationBlock *tb)
@@ -1232,6 +1268,9 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
                 jc = cpu->tb_jmp_cache;
                 jc->array[h].pc = s.pc;
                 qatomic_set(&jc->array[h].tb, tb);
+#ifdef CONFIG_IOS
+                tb_jc_ios_note_page(s.pc);
+#endif
             }
 
 #ifndef CONFIG_USER_ONLY
@@ -1247,6 +1286,11 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
 #endif
             /* See if we can patch the calling TB. */
             if (last_tb) {
+#ifdef CONFIG_IOS
+                if (unlikely(last_tb->ios_xpage_jmp & (1 << tb_exit))) {
+                    tb_ios_xpage_mark(s.pc);
+                }
+#endif
                 tb_add_jump(last_tb, tb_exit, tb);
             }
 
@@ -1450,5 +1494,17 @@ void xemu_ios_exec_stats_report(double seconds)
             st.jc_miss / seconds, st.ht_miss / seconds,
             st.tlb_flush / seconds, st.jc_flush / seconds, st.jc_scan / seconds,
             st.tlb_reset_dirty / seconds, st.cc_all / seconds, ops);
+    fprintf(stderr,
+            "xemu_ios: exec: lookups by kind: direct=%.0f/s ret=%.0f/s "
+            "indirect=%.0f/s far=%.0f/s other=%.0f/s | tlb_flush_page=%.0f/s "
+            "jc_page_clear=%.0f/s jc_page_scan=%.0f/s | cross-page: links=%.0f/s new_pages=%.0f/s "
+            "unlink_all=%.0f/s unlinked=%.0f/s\n",
+            st.lookup_kind[1] / seconds, st.lookup_kind[2] / seconds,
+            st.lookup_kind[3] / seconds, st.lookup_kind[4] / seconds,
+            st.lookup_kind[0] / seconds, st.tlb_flush_page / seconds,
+            st.jc_page_clear / seconds, st.jc_page_scan / seconds,
+            st.xpage_links / seconds,
+            st.xpage_pages / seconds, st.xpage_unlink_all / seconds,
+            st.xpage_unlinked / seconds);
 }
 #endif

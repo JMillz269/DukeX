@@ -511,10 +511,20 @@ void glue(helper_pshufhw, SUFFIX)(Reg *d, Reg *s, int order)
 
 #endif
 
+#ifdef CONFIG_IOS
+/* Plain values on the host FPU, the rest in softfloat (sse_fast.h) */
+#define FPU_ADD(size, a, b) sse_fast_add ## size(a, b, &env->sse_status)
+#define FPU_SUB(size, a, b) sse_fast_sub ## size(a, b, &env->sse_status)
+#define FPU_MUL(size, a, b) sse_fast_mul ## size(a, b, &env->sse_status)
+#define FPU_DIV(size, a, b) sse_fast_div ## size(a, b, &env->sse_status)
+#define FPU_SQRT(size, a) sse_fast_sqrt ## size(a, &env->sse_status)
+#else
 #define FPU_ADD(size, a, b) float ## size ## _add(a, b, &env->sse_status)
 #define FPU_SUB(size, a, b) float ## size ## _sub(a, b, &env->sse_status)
 #define FPU_MUL(size, a, b) float ## size ## _mul(a, b, &env->sse_status)
 #define FPU_DIV(size, a, b) float ## size ## _div(a, b, &env->sse_status)
+#define FPU_SQRT(size, a) float ## size ## _sqrt(a, &env->sse_status)
+#endif
 
 /* Note that the choice of comparison op here is important to get the
  * special cases right: for min and max Intel specifies that (-0,0),
@@ -536,7 +546,7 @@ void glue(helper_sqrtps, SUFFIX)(CPUX86State *env, Reg *d, Reg *s)
 {
     int i;
     for (i = 0; i < 2 << SHIFT; i++) {
-        d->ZMM_S(i) = float32_sqrt(s->ZMM_S(i), &env->sse_status);
+        d->ZMM_S(i) = FPU_SQRT(32, s->ZMM_S(i));
     }
 }
 
@@ -544,7 +554,7 @@ void glue(helper_sqrtpd, SUFFIX)(CPUX86State *env, Reg *d, Reg *s)
 {
     int i;
     for (i = 0; i < 1 << SHIFT; i++) {
-        d->ZMM_D(i) = float64_sqrt(s->ZMM_D(i), &env->sse_status);
+        d->ZMM_D(i) = FPU_SQRT(64, s->ZMM_D(i));
     }
 }
 
@@ -552,7 +562,7 @@ void glue(helper_sqrtpd, SUFFIX)(CPUX86State *env, Reg *d, Reg *s)
 void helper_sqrtss(CPUX86State *env, Reg *d, Reg *v, Reg *s)
 {
     int i;
-    d->ZMM_S(0) = float32_sqrt(s->ZMM_S(0), &env->sse_status);
+    d->ZMM_S(0) = FPU_SQRT(32, s->ZMM_S(0));
     for (i = 1; i < 2 << SHIFT; i++) {
         d->ZMM_L(i) = v->ZMM_L(i);
     }
@@ -561,7 +571,7 @@ void helper_sqrtss(CPUX86State *env, Reg *d, Reg *v, Reg *s)
 void helper_sqrtsd(CPUX86State *env, Reg *d, Reg *v, Reg *s)
 {
     int i;
-    d->ZMM_D(0) = float64_sqrt(s->ZMM_D(0), &env->sse_status);
+    d->ZMM_D(0) = FPU_SQRT(64, s->ZMM_D(0));
     for (i = 1; i < 1 << SHIFT; i++) {
         d->ZMM_Q(i) = v->ZMM_Q(i);
     }

@@ -162,6 +162,49 @@ static void tb_jmp_cache_clear_page(CPUState *cpu, vaddr page_addr)
     }
 }
 
+/*
+ * Drop jump cache entries for blocks starting in @npages pages from @first,
+ * whatever the hash. One pass over the cache.
+ */
+static void tb_jmp_cache_clear_pages(CPUState *cpu, vaddr first,
+                                     vaddr npages)
+{
+    CPUJumpCache *jc = cpu->tb_jmp_cache;
+
+    if (unlikely(!jc)) {
+        return;
+    }
+#ifdef CONFIG_IOS
+    XEMU_IOS_EXEC_STAT(jc_page_clear);
+    if (likely(tb_jmp_cache_ios_mixed)) {
+        bool any = false;
+
+        for (vaddr p = 0; p < npages; p++) {
+            uint32_t i = tb_jc_ios_page_index(first + p * TARGET_PAGE_SIZE);
+
+            if (test_bit(i, tb_jc_ios_pages)) {
+                clear_bit(i, tb_jc_ios_pages);
+                any = true;
+            }
+        }
+        if (!any) {
+            return;
+        }
+        XEMU_IOS_EXEC_STAT(jc_page_scan);
+        for (int i = 0; i < TB_JMP_CACHE_SIZE; i++) {
+            if (qatomic_read(&jc->array[i].tb) &&
+                ((jc->array[i].pc - first) >> TARGET_PAGE_BITS) < npages) {
+                qatomic_set(&jc->array[i].tb, NULL);
+            }
+        }
+        return;
+    }
+#endif
+    for (vaddr i = 0; i < npages; i++) {
+        tb_jmp_cache_clear_page(cpu, first + i * TARGET_PAGE_SIZE);
+    }
+}
+
 /**
  * tlb_mmu_resize_locked() - perform TLB resize bookkeeping; resize if necessary
  * @desc: The CPUTLBDesc portion of the TLB
@@ -393,6 +436,9 @@ static void tlb_flush_by_mmuidx_async_work(CPUState *cpu, run_on_cpu_data data)
     qemu_spin_unlock(&cpu->neg.tlb.c.lock);
 
     tcg_flush_jmp_cache(cpu);
+#ifdef CONFIG_IOS
+    tb_ios_xpage_flush_all();
+#endif
 
     if (to_clean == ALL_MMUIDX_BITS) {
         qatomic_set(&cpu->neg.tlb.c.full_flush_count,
@@ -551,8 +597,11 @@ static void tlb_flush_page_by_mmuidx_async_0(CPUState *cpu,
      * Discard jump cache entries for any tb which might potentially
      * overlap the flushed page, which includes the previous.
      */
-    tb_jmp_cache_clear_page(cpu, addr - TARGET_PAGE_SIZE);
-    tb_jmp_cache_clear_page(cpu, addr);
+    tb_jmp_cache_clear_pages(cpu, addr - TARGET_PAGE_SIZE, 2);
+#ifdef CONFIG_IOS
+    XEMU_IOS_EXEC_STAT(tlb_flush_page);
+    tb_ios_xpage_flush(addr, 1);
+#endif
 }
 
 /**
@@ -743,6 +792,9 @@ static void tlb_flush_range_by_mmuidx_async_0(CPUState *cpu,
      */
     if (d.len >= (TARGET_PAGE_SIZE * TB_JMP_CACHE_SIZE)) {
         tcg_flush_jmp_cache(cpu);
+#ifdef CONFIG_IOS
+        tb_ios_xpage_flush_all();
+#endif
         return;
     }
 
@@ -750,11 +802,12 @@ static void tlb_flush_range_by_mmuidx_async_0(CPUState *cpu,
      * Discard jump cache entries for any tb which might potentially
      * overlap the flushed pages, which includes the previous.
      */
-    d.addr -= TARGET_PAGE_SIZE;
-    for (vaddr i = 0, n = d.len / TARGET_PAGE_SIZE + 1; i < n; i++) {
-        tb_jmp_cache_clear_page(cpu, d.addr);
-        d.addr += TARGET_PAGE_SIZE;
-    }
+#ifdef CONFIG_IOS
+    XEMU_IOS_EXEC_STAT(tlb_flush_page);
+    tb_ios_xpage_flush(d.addr, (d.len + TARGET_PAGE_SIZE - 1) / TARGET_PAGE_SIZE);
+#endif
+    tb_jmp_cache_clear_pages(cpu, d.addr - TARGET_PAGE_SIZE,
+                             d.len / TARGET_PAGE_SIZE + 1);
 }
 
 static void tlb_flush_range_by_mmuidx_async_1(CPUState *cpu,

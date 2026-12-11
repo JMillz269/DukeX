@@ -141,6 +141,21 @@ final class EmulatorFileStore: ObservableObject {
             UserDefaults.standard.set(fastX87Enabled, forKey: Self.fastX87EnabledKey)
         }
     }
+    @Published var fastSSEEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(fastSSEEnabled, forKey: Self.fastSSEEnabledKey)
+        }
+    }
+    @Published var crossPageChainEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(crossPageChainEnabled, forKey: Self.crossPageChainEnabledKey)
+        }
+    }
+    @Published var jumpCacheHashEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(jumpCacheHashEnabled, forKey: Self.jumpCacheHashEnabledKey)
+        }
+    }
     @Published var gpuMipTargetsEnabled: Bool {
         didSet {
             UserDefaults.standard.set(gpuMipTargetsEnabled, forKey: Self.gpuMipTargetsEnabledKey)
@@ -274,6 +289,9 @@ final class EmulatorFileStore: ObservableObject {
     static let presentOnChangeEnabledKey = "DukeXPresentOnChangeEnabled"
     static let gpuMipTargetsEnabledKey = "DukeXGPUMipTargetsEnabled"
     static let fastX87EnabledKey = "DukeXFastX87Enabled"
+    static let fastSSEEnabledKey = "DukeXFastSSEEnabled"
+    static let crossPageChainEnabledKey = "DukeXCrossPageChainEnabled"
+    static let jumpCacheHashEnabledKey = "DukeXJumpCacheHashEnabled"
     static let hardFPUEnabledKey = "DukeXHardFPUEnabled"
     static let metalQueriesEnabledKey = "DukeXMetalQueriesEnabled"
     static let asyncShadersEnabledKey = "DukeXAsyncShadersEnabled"
@@ -445,6 +463,9 @@ final class EmulatorFileStore: ObservableObject {
         presentOnChangeEnabled = UserDefaults.standard.object(forKey: Self.presentOnChangeEnabledKey) as? Bool ?? true
         gpuMipTargetsEnabled = UserDefaults.standard.object(forKey: Self.gpuMipTargetsEnabledKey) as? Bool ?? true
         fastX87Enabled = UserDefaults.standard.object(forKey: Self.fastX87EnabledKey) as? Bool ?? true
+        fastSSEEnabled = UserDefaults.standard.object(forKey: Self.fastSSEEnabledKey) as? Bool ?? true
+        crossPageChainEnabled = UserDefaults.standard.object(forKey: Self.crossPageChainEnabledKey) as? Bool ?? true
+        jumpCacheHashEnabled = UserDefaults.standard.object(forKey: Self.jumpCacheHashEnabledKey) as? Bool ?? true
         hardFPUEnabled = UserDefaults.standard.object(forKey: Self.hardFPUEnabledKey) as? Bool ?? true
         metalQueriesEnabled = UserDefaults.standard.object(forKey: Self.metalQueriesEnabledKey) as? Bool ?? true
         asyncShadersEnabled = UserDefaults.standard.object(forKey: Self.asyncShadersEnabledKey) as? Bool ?? true

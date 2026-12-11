@@ -43,9 +43,51 @@ static inline unsigned int tb_jmp_cache_hash_page(vaddr pc)
     return (tmp >> (TARGET_PAGE_BITS - TB_JMP_PAGE_BITS)) & TB_JMP_PAGE_MASK;
 }
 
+#ifdef CONFIG_IOS
+/*
+ * The upstream hash keeps a page's blocks in one 1/128th of the cache so a
+ * page flush can clear them quickly, but then a page holds only 128 slots
+ * (indexed by the low address bits) shared with every other page of that
+ * bucket. Morrowind missed ~800k lookups/s that way (log d5012d0f) with
+ * 16K entries. A multiplicative hash spreads blocks over the whole cache;
+ * page flushes scan it instead (tb_jmp_cache_clear_pages). Chosen once at
+ * startup: XEMU_IOS_JC_HASH=0 keeps the upstream layout.
+ */
+extern bool tb_jmp_cache_ios_mixed;
+
+/*
+ * Pages (4K, 32-bit space) that may have jump cache entries, so a flush of
+ * a page that never held code skips the scan.
+ */
+#define TB_JC_IOS_PAGES (1u << 20)
+extern unsigned long tb_jc_ios_pages[];
+
+static inline uint32_t tb_jc_ios_page_index(vaddr addr)
+{
+    return (addr >> TARGET_PAGE_BITS) & (TB_JC_IOS_PAGES - 1);
+}
+
+static inline void tb_jc_ios_note_page(vaddr pc)
+{
+    uint32_t i = tb_jc_ios_page_index(pc);
+    unsigned long bit = 1UL << (i % (sizeof(unsigned long) * 8));
+    unsigned long *w = &tb_jc_ios_pages[i / (sizeof(unsigned long) * 8)];
+
+    if (!(*w & bit)) {
+        *w |= bit;
+    }
+}
+#endif
+
 static inline unsigned int tb_jmp_cache_hash_func(vaddr pc)
 {
     vaddr tmp;
+#ifdef CONFIG_IOS
+    if (likely(tb_jmp_cache_ios_mixed)) {
+        uint32_t x = (uint32_t)pc ^ (uint32_t)((uint64_t)pc >> 32);
+        return (x * 0x9e3779b1u) >> (32 - TB_JMP_CACHE_BITS);
+    }
+#endif
     tmp = pc ^ (pc >> (TARGET_PAGE_BITS - TB_JMP_PAGE_BITS));
     return (((tmp >> (TARGET_PAGE_BITS - TB_JMP_PAGE_BITS)) & TB_JMP_PAGE_MASK)
            | (tmp & TB_JMP_ADDR_MASK));

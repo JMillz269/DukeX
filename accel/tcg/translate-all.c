@@ -351,6 +351,9 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
 
  restart_translate:
     trace_translate_block(tb, s.pc, tb->tc.ptr);
+#ifdef CONFIG_IOS
+    tb->ios_xpage_jmp = 0;
+#endif
 
     gen_code_size = setjmp_gen_code(env, tb, s.pc, host_pc, &max_insns, &ti);
     if (unlikely(gen_code_size < 0)) {
@@ -698,4 +701,7 @@ void tcg_flush_jmp_cache(CPUState *cpu)
     for (int i = 0; i < TB_JMP_CACHE_SIZE; i++) {
         qatomic_set(&jc->array[i].tb, NULL);
     }
+#ifdef CONFIG_IOS
+    memset(tb_jc_ios_pages, 0, TB_JC_IOS_PAGES / 8);
+#endif
 }

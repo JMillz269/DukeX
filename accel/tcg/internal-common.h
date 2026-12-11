@@ -142,4 +142,14 @@ void tb_set_jmp_target(TranslationBlock *tb, int n, uintptr_t addr);
 
 void tcg_get_stats(AccelState *accel, GString *buf);
 
+#ifdef CONFIG_IOS
+/* Reads the XEMU_IOS_* options below; called once from tcg_init_machine */
+void tb_ios_options_init(void);
+/* Before linking a cross-page jump into the block at @pc */
+void tb_ios_xpage_mark(vaddr pc);
+/* The mapping of @npages pages from @addr (or of everything) may change */
+void tb_ios_xpage_flush(vaddr addr, vaddr npages);
+void tb_ios_xpage_flush_all(void);
+#endif
+
 #endif
