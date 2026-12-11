@@ -258,6 +258,7 @@ typedef struct MtlDraw {
     bool wireframe;
     float blend_color[4];
     unsigned int stencil_ref;
+    float depth_slope; /* Polygon offset slope factor (depth bias) */
 
     /* Ring offsets */
     uint16_t attributes; /* Which vertex buffers are set */

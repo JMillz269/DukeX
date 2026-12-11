@@ -758,7 +758,7 @@ void pgraph_glsl_gen_vsh_prog(uint16_t version, const uint32_t *tokens,
         "  oPos.w = clampAwayZeroInf(oPos.w);\n"
         "  vec4 vtxPos = oPos;\n"
         "  oPos.xy = (2.0f * oPos.xy - surfaceSize) / surfaceSize;\n"
-        "  oPos.z = oPos.z / clipRange.y;\n"
+        "  oPos.z = oPos.z / clipRange.y + depthBias;\n"
 
         /* Undo perspective divide by w.
          * Note that games may also have vertex shaders that do

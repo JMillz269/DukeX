@@ -105,4 +105,18 @@ typedef struct PGRAPHState PGRAPHState;
 void pgraph_glsl_set_clip_range_uniform_value(PGRAPHState *pg,
                                               float clipRange[4]);
 
+/*
+ * Whether polygon offset applies to the current primitive; if so, its
+ * constant bias (in depth buffer units) and slope factor.
+ */
+bool pgraph_glsl_get_polygon_offset(PGRAPHState *pg, float *bias,
+                                    float *factor);
+
+/*
+ * iOS: depth comes from the rasterizer instead of the pixel shader
+ * (XEMU_IOS_DISABLE_SHADER_DEPTH), so the pixel shader's polygon offset must
+ * be applied elsewhere.
+ */
+bool pgraph_glsl_host_depth_only(void);
+
 #endif

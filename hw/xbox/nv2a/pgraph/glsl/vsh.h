@@ -80,6 +80,7 @@ void pgraph_glsl_set_vsh_state(PGRAPHState *pg, VshState *state);
 #define VSH_UNIFORM_DECL_X(S, DECL)                          \
     DECL(S, c, vec4, NV2A_VERTEXSHADER_CONSTANTS)            \
     DECL(S, clipRange, vec4, 1)                              \
+    DECL(S, depthBias, float, 1)                             \
     DECL(S, fogParam, vec2, 1)                               \
     DECL(S, inlineValue, vec4, NV2A_VERTEXSHADER_ATTRIBUTES) \
     DECL(S, lightInfiniteDirection, vec3, NV2A_MAX_LIGHTS)   \

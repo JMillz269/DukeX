@@ -140,6 +140,7 @@ typedef struct MtlStats {
     int64_t pipeline_us;
     unsigned int drawn, no_target, no_shader, bad_vertices;
     unsigned int counted_draws, reports, report_clears, report_waits;
+    unsigned int offset_draws;
     uint64_t vertex_bytes;
     int64_t draw_us;
 } MtlStats;

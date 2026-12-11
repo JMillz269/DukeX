@@ -491,6 +491,22 @@ void pgraph_glsl_set_vsh_uniform_values(PGRAPHState *pg, const VshState *state,
         pgraph_glsl_set_clip_range_uniform_value(pg, values->clipRange[0]);
     }
 
+    if (locs[VshUniform_depthBias] != -1) {
+        /*
+         * Normally the pixel shader adds the polygon offset to the depth it
+         * writes. When depth comes from the rasterizer, add the constant part
+         * here (the slope part is the renderer's depth bias). Exact for depth
+         * that is linear in screen space.
+         */
+        float bias, factor, clip_range[4];
+        values->depthBias[0] = 0.0f;
+        if (pgraph_glsl_host_depth_only() &&
+            pgraph_glsl_get_polygon_offset(pg, &bias, &factor)) {
+            pgraph_glsl_set_clip_range_uniform_value(pg, clip_range);
+            values->depthBias[0] = bias / clip_range[1];
+        }
+    }
+
     if (locs[VshUniform_fogParam] != -1) {
         uint32_t param_0 = pgraph_reg_r(pg, NV_PGRAPH_FOGPARAM0);
         uint32_t param_1 = pgraph_reg_r(pg, NV_PGRAPH_FOGPARAM1);

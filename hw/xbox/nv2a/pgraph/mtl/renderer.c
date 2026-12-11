@@ -57,11 +57,12 @@ static void pgraph_mtl_log_stats(PGRAPHMtlState *r)
     fprintf(stderr,
             "xemu_ios: metal: draw: drawn=%u no_target=%u no_shader=%u "
             "bad_vertices=%u cpu=%.1f%% vertex_data=%.1fMiB "
-            "counted=%u reports=%u report_clears=%u report_waits=%u\n",
+            "counted=%u reports=%u report_clears=%u report_waits=%u "
+            "polygon_offset=%u\n",
             s->drawn, s->no_target, s->no_shader, s->bad_vertices,
             100.0 * s->draw_us / elapsed,
             s->vertex_bytes / (1024.0 * 1024.0), s->counted_draws,
-            s->reports, s->report_clears, s->report_waits);
+            s->reports, s->report_clears, s->report_waits, s->offset_draws);
     fprintf(stderr,
             "xemu_ios: metal: shaders: new_states=%u vsh=%u psh=%u "
             "failed=%u build=%.0fms pipelines=%u failed=%u "

@@ -140,6 +140,7 @@ struct MtlBackend {
     id<MTLRenderCommandEncoder> pass;
     id<MTLTexture> pass_color, pass_depth;
     id<MTLRenderPipelineState> pass_pipeline;
+    float pass_depth_slope;
 
     /*
      * Occlusion query slots. The open pass counts into slot pass_query (-1:
@@ -1112,6 +1113,7 @@ static bool begin_pass(MtlBackend *backend, const MtlDraw *draw)
     backend->pass = [pass retain];
     backend->pass_color = [color retain];
     backend->pass_depth = [depth retain];
+    backend->pass_depth_slope = 0.0f;
     /* Hardware clamps depth instead of clipping */
     [pass setDepthClipMode:MTLDepthClipModeClamp];
     return true;
@@ -1132,6 +1134,12 @@ void mtl_draw(MtlBackend *backend, const MtlDraw *draw)
         if (draw->depth) {
             [pass setDepthStencilState:draw->depth_state->state];
             [pass setStencilReferenceValue:draw->stencil_ref];
+            if (backend->pass_depth_slope != draw->depth_slope) {
+                backend->pass_depth_slope = draw->depth_slope;
+                [pass setDepthBias:0.0f
+                        slopeScale:draw->depth_slope
+                             clamp:0.0f];
+            }
         }
         bool counting = backend->pass_query >= 0 &&
                         backend->pass_segment == draw->query;

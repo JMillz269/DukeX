@@ -59,6 +59,7 @@ typedef struct PshState {
     float border_inv_real_size[4][3];
 
     bool shadow_map[4];
+    bool shadow_linear[4]; /* Shadow map with linear filtering */
     enum PshShadowDepthFunc shadow_depth_func;
 
     bool alpha_test;
@@ -103,6 +104,8 @@ typedef struct GenPshGlslOptions {
     bool use_host_depth_interpolation;
     bool use_host_depth_for_perspective;
     bool use_host_depth_with_guest_offset;
+    /* Filter linear shadow map lookups as the hardware does (2x2 PCF) */
+    bool shadow_pcf;
     int ubo_binding;
     int tex_binding;
 } GenPshGlslOptions;

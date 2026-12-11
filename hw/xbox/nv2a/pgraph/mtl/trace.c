@@ -12,7 +12,7 @@
 
 #include "renderer.h"
 
-#define TRACE_FRAMES 2
+#define TRACE_FRAMES 4
 #define TRACE_MAX_LINES 700
 #define TRACE_INTERVAL_US (30 * G_USEC_PER_SEC)
 /* Frames with fewer draws are menus or loading screens */
@@ -164,6 +164,11 @@ void pgraph_mtl_trace_flip(NV2AState *d)
                 "display start %08x\n", trace->frames, draws,
                 (unsigned)d->pcrtc.start);
         trace->active = false;
+        if (draws < TRACE_MIN_DRAWS) {
+            /* A loading screen or menu after all: try another frame soon */
+            trace->frames--;
+            trace->next_us = now + G_USEC_PER_SEC;
+        }
         return;
     }
 

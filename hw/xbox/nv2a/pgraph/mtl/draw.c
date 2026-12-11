@@ -723,6 +723,24 @@ static DrawResult draw_current(NV2AState *d)
     }
     pgraph_argb_pack32_to_rgba_float(pgraph_reg_r(pg, NV_PGRAPH_BLENDCOLOR),
                                      out.blend_color);
+
+    /*
+     * Polygon offset: the vertex shader adds the constant part (depth comes
+     * from the rasterizer on iOS), Metal's depth bias the slope part.
+     */
+    float offset_bias, offset_factor;
+    if (depth && pgraph_glsl_get_polygon_offset(pg, &offset_bias,
+                                                &offset_factor)) {
+        r->stats.offset_draws++;
+        if (pgraph_glsl_host_depth_only()) {
+            out.depth_slope = offset_factor;
+        }
+        pgraph_mtl_note(r, "polygon offset bias %g factor %g, %s depth",
+                        offset_bias, offset_factor,
+                        pg->surface_shape.zeta_format ==
+                                NV097_SET_SURFACE_FORMAT_ZETA_Z24S8 ?
+                            "Z24S8" : "Z16");
+    }
     memcpy(out.samplers, program->psh->layout.samplers, sizeof(out.samplers));
 
     /* Everything that may wait for the GPU comes before the reservation */

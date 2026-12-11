@@ -191,8 +191,14 @@ static void build_program(PGRAPHMtlState *r, MtlProgram *program)
     };
     MString *vsh_code = pgraph_glsl_gen_vsh(&program->state.vsh, vsh_opts);
 
+    static int shadow_pcf = -1;
+    if (shadow_pcf < 0) {
+        const char *env = getenv("XEMU_IOS_SHADOW_PCF");
+        shadow_pcf = !env || strcmp(env, "0");
+    }
     GenPshGlslOptions psh_opts = {
         .vulkan = true,
+        .shadow_pcf = shadow_pcf,
         .ubo_binding = MTL_FRAGMENT_UNIFORM_INDEX,
         .tex_binding = MTL_FIRST_TEXTURE_INDEX,
     };

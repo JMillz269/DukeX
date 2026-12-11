@@ -66,6 +66,48 @@ MString *pgraph_glsl_get_vtx_header(MString *out, bool location, bool smooth,
     return out;
 }
 
+bool pgraph_glsl_get_polygon_offset(PGRAPHState *pg, float *bias,
+                                    float *factor)
+{
+    *bias = 0.0f;
+    *factor = 0.0f;
+    if (pg->primitive_mode < PRIM_TYPE_TRIANGLES) {
+        return false;
+    }
+
+    uint32_t raster = pgraph_reg_r(pg, NV_PGRAPH_SETUPRASTER);
+    uint32_t polygon_mode =
+        GET_MASK(raster, NV_PGRAPH_SETUPRASTER_FRONTFACEMODE);
+    if (!((polygon_mode == NV_PGRAPH_SETUPRASTER_FRONTFACEMODE_FILL &&
+           (raster & NV_PGRAPH_SETUPRASTER_POFFSETFILLENABLE)) ||
+          (polygon_mode == NV_PGRAPH_SETUPRASTER_FRONTFACEMODE_LINE &&
+           (raster & NV_PGRAPH_SETUPRASTER_POFFSETLINEENABLE)) ||
+          (polygon_mode == NV_PGRAPH_SETUPRASTER_FRONTFACEMODE_POINT &&
+           (raster & NV_PGRAPH_SETUPRASTER_POFFSETPOINTENABLE)))) {
+        return false;
+    }
+
+    uint32_t bias_u32 = pgraph_reg_r(pg, NV_PGRAPH_ZOFFSETBIAS);
+    uint32_t factor_u32 = pgraph_reg_r(pg, NV_PGRAPH_ZOFFSETFACTOR);
+    *bias = *(float *)&bias_u32;
+    *factor = *(float *)&factor_u32;
+    return true;
+}
+
+bool pgraph_glsl_host_depth_only(void)
+{
+#ifdef CONFIG_IOS
+    static int cached = -1;
+    if (cached < 0) {
+        const char *env = getenv("XEMU_IOS_DISABLE_SHADER_DEPTH");
+        cached = env && env[0] && strcmp(env, "0") != 0;
+    }
+    return cached;
+#else
+    return false;
+#endif
+}
+
 void pgraph_glsl_set_clip_range_uniform_value(PGRAPHState *pg, float clipRange[4])
 {
     float zmax;

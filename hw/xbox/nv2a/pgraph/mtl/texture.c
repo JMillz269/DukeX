@@ -837,6 +837,18 @@ static void look_up(NV2AState *d, int i, MtlTextureSlot *slot)
     if (depth && (!surface || depth->write_seq > surface->write_seq)) {
         int pack = depth_pack_for(depth, &s, swizzle);
         if (pack >= 0) {
+            if (pack != MTL_DEPTH_PACK_BYTES) {
+                uint32_t filter =
+                    pgraph_reg_r(pg, NV_PGRAPH_TEXFILTER0 + i * 4);
+                pgraph_mtl_note(
+                    r, "shadow map %08x %ux%u format 0x%x %s, filter min %u "
+                    "mag %u, depth func %u", (unsigned)addr, s.width,
+                    s.height, s.color_format, depth->z24s8 ? "Z24S8" : "Z16",
+                    GET_MASK(filter, NV_PGRAPH_TEXFILTER0_MIN),
+                    GET_MASK(filter, NV_PGRAPH_TEXFILTER0_MAG),
+                    GET_MASK(pgraph_reg_r(pg, NV_PGRAPH_SHADOWCTL),
+                             NV_PGRAPH_SHADOWCTL_SHADOW_ZFUNC));
+            }
             slot->depth = depth;
             slot->depth_pack = pack;
             memcpy(slot->swizzle, swizzle, sizeof(slot->swizzle));

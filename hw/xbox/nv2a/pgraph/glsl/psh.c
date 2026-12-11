@@ -220,6 +220,11 @@ void pgraph_glsl_set_psh_state(PGRAPHState *pg, PshState *state)
 
         uint32_t filter = pgraph_reg_r(pg, NV_PGRAPH_TEXFILTER0 + i * 4);
         unsigned int min_filter = GET_MASK(filter, NV_PGRAPH_TEXFILTER0_MIN);
+        if (f.depth) {
+            unsigned int mag_filter =
+                GET_MASK(filter, NV_PGRAPH_TEXFILTER0_MAG);
+            state->shadow_linear[i] = mag_filter == 2 || mag_filter == 4;
+        }
         enum ConvolutionFilter kernel = CONVOLUTION_FILTER_DISABLED;
         /* FIXME: We do not distinguish between min and mag when
          * performing convolution. Just use it if specified for min (common AA
@@ -745,6 +750,66 @@ static void psh_append_shadowmap(const struct PixelShader *ps, int i, bool compa
     const char *comparison = shadow_comparison_map[ps->state->shadow_depth_func];
 
     bool extract_msb_24b = ps->state->tex_x8y24[i] && ps->opts.vulkan;
+
+    if (compare_z && ps->opts.shadow_pcf && ps->state->shadow_linear[i]) {
+        /*
+         * With linear filtering the hardware compares the four nearest
+         * texels and blends the results (percentage-closer filtering).
+         * Filtering the depths and comparing once instead gives hard,
+         * jagged edges and wrong results where depth changes sharply.
+         */
+        mstring_append_fmt(
+            vars,
+            "ivec2 t%d_size = textureSize(texSamp%d, 0);\n"
+            "vec2 t%d_st = %s(pT%d.xy) / pT%d.w * vec2(t%d_size) - 0.5;\n"
+            "ivec2 t%d_p = ivec2(floor(t%d_st));\n"
+            "vec2 t%d_f = t%d_st - floor(t%d_st);\n",
+            i, i,
+            i, tex_remap, i, i, i,
+            i, i,
+            i, i, i);
+        for (int k = 0; k < 4; k++) {
+            if (extract_msb_24b) {
+                mstring_append_fmt(
+                    vars,
+                    "uvec4 t%d_raw%d = texelFetch(texSamp%d, clamp(t%d_p + "
+                    "ivec2(%d, %d), ivec2(0), t%d_size - 1), 0);\n"
+                    "vec4 t%d_d%d = vec4(float(t%d_raw%d.x >> 8) / 0xFFFFFF, "
+                    "1.0, 0.0, 0.0);\n",
+                    i, k, i, i, k & 1, k >> 1, i,
+                    i, k, i, k);
+            } else {
+                mstring_append_fmt(
+                    vars,
+                    "vec4 t%d_d%d = texelFetch(texSamp%d, clamp(t%d_p + "
+                    "ivec2(%d, %d), ivec2(0), t%d_size - 1), 0);\n",
+                    i, k, i, i, k & 1, k >> 1, i);
+            }
+        }
+        mstring_append_fmt(
+            vars,
+            "float t%d_max_depth;\n"
+            "if (t%d_d0.y > 0) {\n"
+            "  t%d_max_depth = 0xFFFFFF;\n"
+            "} else {\n"
+            "  t%d_max_depth = t%d_d0.z > 0 ? 511.9375 : 0xFFFF;\n"
+            "}\n"
+            "pT%d.z = clamp(pT%d.z / pT%d.w, 0, t%d_max_depth);\n",
+            i, i, i, i, i, i, i, i, i);
+        for (int k = 0; k < 4; k++) {
+            mstring_append_fmt(
+                vars,
+                "float t%d_c%d = t%d_d%d.x * t%d_max_depth %s pT%d.z ? "
+                "1.0 : 0.0;\n",
+                i, k, i, k, i, comparison, i);
+        }
+        mstring_append_fmt(
+            vars,
+            "vec4 t%d = vec4(mix(mix(t%d_c0, t%d_c1, t%d_f.x), "
+            "mix(t%d_c2, t%d_c3, t%d_f.x), t%d_f.y));\n",
+            i, i, i, i, i, i, i, i);
+        return;
+    }
 
     mstring_append_fmt(
         vars, "%svec4 t%d_depth%s = textureProj(texSamp%d, %s(pT%d.xyw));\n",
