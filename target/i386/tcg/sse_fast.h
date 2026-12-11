@@ -355,6 +355,73 @@ SSE_FAST_OP(sub, 1, 64, float64_sub)
 SSE_FAST_OP(mul, 2, 64, float64_mul)
 SSE_FAST_OP(div, 3, 64, float64_div)
 
+/*
+ * A whole packed (or scalar) float32 add/sub/mul/div at once: the mode and
+ * rounding checks run once per instruction instead of once per lane, and the
+ * lanes are computed without branches. All lanes must be plain, with plain
+ * results; otherwise nothing is written or flagged and the caller takes the
+ * per-lane path. Results and flags are the per-lane path's (same arithmetic).
+ * @op is a constant after inlining: 0 add, 1 sub, 2 mul, 3 div.
+ */
+static inline QEMU_ALWAYS_INLINE bool sse_f32_lanes(int op, float32 *out,
+                                                    const float32 *a,
+                                                    const float32 *b, int n,
+                                                    float_status *s)
+{
+    if (!sse_fast_ok(s)) {
+        return false;
+    }
+
+    float32 r[8];
+    bool ok = true, inexact = false;
+
+    for (int i = 0; i < n; i++) {
+        double x = sse_f32_host(a[i]), y = sse_f32_host(b[i]), d;
+        bool exact;
+        float f;
+
+        ok &= sse_f32_plain(a[i]) & sse_f32_plain(b[i]);
+        switch (op) {
+        case 0:
+        case 1:
+            if (op == 1) {
+                y = -y;
+            }
+            d = x + y;
+            f = (float)d;
+            exact = (sse_two_sum_err(x, y, d) == 0) & ((double)f == d);
+            break;
+        case 2:
+            d = x * y;
+            f = (float)d;
+            exact = (double)f == d;
+            break;
+        default:
+            /* y == 0 gives inf or NaN, which the result check refuses */
+            d = x / y;
+            f = (float)d;
+            exact = (double)f * y == x;
+            break;
+        }
+        /* Same as sse_f32_result, without branches */
+        ok &= (d == 0) | ((fabs(d) > FLT_MIN) & (fabsf(f) <= FLT_MAX));
+        inexact |= !exact;
+        r[i] = sse_f32_guest(f);
+    }
+    if (!ok) {
+        return false;
+    }
+    if (inexact) {
+        s->float_exception_flags |= float_flag_inexact;
+    }
+    memcpy(out, r, n * sizeof(float32));
+    if (unlikely(sse_fast_mode & 2)) {
+        sse_fast_stats.fast += n - 1;
+        sse_fast_count(true);
+    }
+    return true;
+}
+
 static inline float32 sse_fast_sqrt32(float32 a, float_status *s)
 {
     float32 r;

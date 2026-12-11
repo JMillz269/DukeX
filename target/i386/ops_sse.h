@@ -535,10 +535,77 @@ void glue(helper_pshufhw, SUFFIX)(Reg *d, Reg *s, int order)
 #define FPU_MAX(size, a, b)                                     \
     (float ## size ## _lt(b, a, &env->sse_status) ? (a) : (b))
 
+#if defined(CONFIG_IOS) && !HOST_BIG_ENDIAN
+/*
+ * add/sub/mul/div ps and ss try the whole instruction at once first
+ * (sse_f32_lanes); pd and sd, and anything it refuses, go lane by lane.
+ * ZMM_S(0..n-1) are consecutive on a little-endian host.
+ */
+#define SSE_FAST_PS(name, F, OP)                                        \
+    void glue(helper_ ## name ## ps, SUFFIX)(CPUX86State *env,          \
+            Reg *d, Reg *v, Reg *s)                                     \
+    {                                                                   \
+        int i;                                                          \
+        if (sse_f32_lanes(OP, &d->ZMM_S(0), &v->ZMM_S(0), &s->ZMM_S(0), \
+                          2 << SHIFT, &env->sse_status)) {              \
+            return;                                                     \
+        }                                                               \
+        for (i = 0; i < 2 << SHIFT; i++) {                              \
+            d->ZMM_S(i) = F(32, v->ZMM_S(i), s->ZMM_S(i));              \
+        }                                                               \
+    }                                                                   \
+                                                                        \
+    void glue(helper_ ## name ## pd, SUFFIX)(CPUX86State *env,          \
+            Reg *d, Reg *v, Reg *s)                                     \
+    {                                                                   \
+        int i;                                                          \
+        for (i = 0; i < 1 << SHIFT; i++) {                              \
+            d->ZMM_D(i) = F(64, v->ZMM_D(i), s->ZMM_D(i));              \
+        }                                                               \
+    }
+
+#if SHIFT == 1
+#define SSE_FAST_S(name, F, OP)                                         \
+    SSE_FAST_PS(name, F, OP)                                            \
+                                                                        \
+    void helper_ ## name ## ss(CPUX86State *env, Reg *d, Reg *v, Reg *s)\
+    {                                                                   \
+        int i;                                                          \
+        float32 r;                                                      \
+        if (!sse_f32_lanes(OP, &r, &v->ZMM_S(0), &s->ZMM_S(0), 1,       \
+                           &env->sse_status)) {                         \
+            r = F(32, v->ZMM_S(0), s->ZMM_S(0));                        \
+        }                                                               \
+        d->ZMM_S(0) = r;                                                \
+        for (i = 1; i < 2 << SHIFT; i++) {                              \
+            d->ZMM_L(i) = v->ZMM_L(i);                                  \
+        }                                                               \
+    }                                                                   \
+                                                                        \
+    void helper_ ## name ## sd(CPUX86State *env, Reg *d, Reg *v, Reg *s)\
+    {                                                                   \
+        int i;                                                          \
+        d->ZMM_D(0) = F(64, v->ZMM_D(0), s->ZMM_D(0));                  \
+        for (i = 1; i < 1 << SHIFT; i++) {                              \
+            d->ZMM_Q(i) = v->ZMM_Q(i);                                  \
+        }                                                               \
+    }
+#else
+#define SSE_FAST_S(name, F, OP) SSE_FAST_PS(name, F, OP)
+#endif
+
+SSE_FAST_S(add, FPU_ADD, 0)
+SSE_FAST_S(sub, FPU_SUB, 1)
+SSE_FAST_S(mul, FPU_MUL, 2)
+SSE_FAST_S(div, FPU_DIV, 3)
+#undef SSE_FAST_PS
+#undef SSE_FAST_S
+#else
 SSE_HELPER_S(add, FPU_ADD)
 SSE_HELPER_S(sub, FPU_SUB)
 SSE_HELPER_S(mul, FPU_MUL)
 SSE_HELPER_S(div, FPU_DIV)
+#endif
 SSE_HELPER_S(min, FPU_MIN)
 SSE_HELPER_S(max, FPU_MAX)
 
