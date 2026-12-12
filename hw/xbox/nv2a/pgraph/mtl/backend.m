@@ -236,6 +236,8 @@ typedef struct GpuProf {
 
 struct MtlBackend {
     struct GpuProf *prof;
+    unsigned int submit_draws, draws_since_submit, submits;
+    bool defer_submit;
     CAMetalLayer *layer;
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
@@ -733,6 +735,8 @@ void mtl_backend_flush(MtlBackend *backend)
             }];
             prof_commit(backend, backend->commands);
             [backend->commands commit];
+            backend->draws_since_submit = 0;
+            backend->submits++;
             [backend->last_commands release];
             backend->last_commands = backend->commands;
             backend->commands = nil;
@@ -907,6 +911,7 @@ MtlBackend *mtl_backend_create(void *metal_layer, void *vram, size_t vram_size,
         }
 
         backend->queue = [backend->device newCommandQueue];
+        backend->submit_draws = 256;
         backend->prof = prof_create(backend->device);
         backend->vram = [backend->device
             newBufferWithBytesNoCopy:vram
@@ -1558,7 +1563,13 @@ static bool begin_pass(MtlBackend *backend, const MtlDraw *draw)
         backend->pass_depth == depth) {
         return true;
     }
-    end_pass(backend);
+    if (backend->defer_submit &&
+        backend->draws_since_submit >= backend->submit_draws) {
+        /* The batch waited for this pass break */
+        mtl_backend_flush(backend);
+    } else {
+        end_pass(backend);
+    }
 
     MTLRenderPassDescriptor *desc =
         [MTLRenderPassDescriptor renderPassDescriptor];
@@ -1600,6 +1611,39 @@ static bool begin_pass(MtlBackend *backend, const MtlDraw *draw)
     /* Hardware clamps depth instead of clipping */
     [pass setDepthClipMode:MTLDepthClipModeClamp];
     return true;
+}
+
+void mtl_backend_set_submit(MtlBackend *backend, unsigned int draws,
+                            bool defer)
+{
+    backend->submit_draws = MAX(draws, 1);
+    backend->defer_submit = defer;
+}
+
+unsigned int mtl_backend_take_submits(MtlBackend *backend)
+{
+    unsigned int submits = backend->submits;
+    backend->submits = 0;
+    return submits;
+}
+
+bool mtl_backend_pass_targets(MtlBackend *backend, const MtlImage *color,
+                              const MtlImage *depth)
+{
+    return backend->pass && color && depth &&
+           backend->pass_color == color->texture &&
+           backend->pass_depth == depth->texture;
+}
+
+/* After each draw: submit a full batch, or leave it for the pass break */
+static void count_draw(MtlBackend *backend)
+{
+    unsigned int n = ++backend->draws_since_submit;
+
+    if (n >= backend->submit_draws &&
+        (!backend->defer_submit || n >= backend->submit_draws * 8)) {
+        mtl_backend_flush(backend);
+    }
 }
 
 void mtl_draw(MtlBackend *backend, const MtlDraw *draw)
@@ -1711,6 +1755,7 @@ void mtl_draw(MtlBackend *backend, const MtlDraw *draw)
                      vertexStart:draw->vertex_start
                      vertexCount:draw->vertex_count];
         }
+        count_draw(backend);
     }
 }
 

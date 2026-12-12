@@ -15,7 +15,6 @@
 #include "qemu/fast-hash.h"
 
 #define MAX_VERTICES (1 << 22)
-#define DRAWS_PER_SUBMIT 256
 
 /* Where one attribute's data comes from, starting at the lowest vertex used */
 typedef struct Source {
@@ -707,6 +706,23 @@ static DrawResult draw_current(NV2AState *d)
                                  &color, &depth, &width, &height)) {
         return DRAW_NO_TARGET;
     }
+
+    /*
+     * A draw without depth or stencil test into the color target of the open
+     * pass keeps that pass's depth buffer attached (tests off, no writes).
+     * Dropping it would end the pass and start two more, each storing and
+     * reloading the whole color and depth buffers from memory.
+     */
+    bool kept_depth = false;
+    if (depth) {
+        r->pass_depth = r->bound_depth;
+    } else if (color && r->keep_pass_depth && r->pass_depth &&
+               mtl_backend_pass_targets(r->backend, color->image,
+                                        r->pass_depth->image)) {
+        depth = r->pass_depth->image;
+        kept_depth = true;
+        r->stats.kept_depth_draws++;
+    }
     if (!scissor_rect(pg, &out, width, height)) {
         return DRAW_NOTHING;
     }
@@ -733,9 +749,10 @@ static DrawResult draw_current(NV2AState *d)
         return DRAW_NO_SHADER;
     }
     if (depth) {
+        /* No test is enabled when the depth buffer was only kept */
         out.depth_state = get_depth_state(
-            pg, pg->surface_shape.zeta_format ==
-                    NV097_SET_SURFACE_FORMAT_ZETA_Z24S8);
+            pg, !kept_depth && pg->surface_shape.zeta_format ==
+                                   NV097_SET_SURFACE_FORMAT_ZETA_Z24S8);
         if (!out.depth_state) {
             return DRAW_NO_TARGET;
         }
@@ -750,7 +767,8 @@ static DrawResult draw_current(NV2AState *d)
      * from the rasterizer on iOS), Metal's depth bias the slope part.
      */
     float offset_bias, offset_factor;
-    if (depth && pgraph_glsl_get_polygon_offset(pg, &offset_bias,
+    if (depth && !kept_depth &&
+        pgraph_glsl_get_polygon_offset(pg, &offset_bias,
                                                 &offset_factor)) {
         r->stats.offset_draws++;
         if (pgraph_glsl_host_depth_only()) {
@@ -862,11 +880,7 @@ static DrawResult draw_current(NV2AState *d)
                         (control_0 & NV_PGRAPH_CONTROL_0_ZWRITEENABLE));
     pgraph_mtl_mark_drawn(d, color, color_write, depth_write);
 
-    /* Let the GPU start while the rest of the frame is still being built */
-    if (++r->unsubmitted_draws >= DRAWS_PER_SUBMIT) {
-        mtl_backend_flush(r->backend);
-        r->unsubmitted_draws = 0;
-    }
+    /* The backend submits batches of draws (mtl_backend_set_submit) */
     return DRAW_DONE;
 }
 

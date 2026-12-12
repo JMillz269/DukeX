@@ -155,6 +155,7 @@ typedef struct MtlStats {
     unsigned int composite_textures, composite_copies;
     unsigned int depth_packs;
     unsigned int depth_downloads; /* Depth buffers written back */
+    unsigned int kept_depth_draws; /* Drew in the open pass with depth kept */
     unsigned int depth_textures, unsupported_textures, missing_textures;
     uint64_t texture_upload_bytes;
     int64_t texture_us;
@@ -258,7 +259,9 @@ struct PGRAPHMtlState {
     MtlCompiler *compiler; /* NULL: everything is built on this thread */
     GHashTable *depth_states;
     PrimRewriteBuf rewrite_buf;
-    unsigned int unsubmitted_draws;
+    /* Depth buffer of the last draw that used one (keep_pass_depth) */
+    MtlDepthSurface *pass_depth;
+    bool keep_pass_depth;
 
     uint64_t guest_flips;
     MtlStats stats;

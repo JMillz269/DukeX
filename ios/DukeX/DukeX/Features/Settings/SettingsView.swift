@@ -125,6 +125,20 @@ struct SettingsView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 
+                Toggle(isOn: $store.metalKeepDepthEnabled) {
+                    Label("Metal: Keep Depth Between Draws", systemImage: "square.stack.3d.down.right")
+                }
+                .disabled(!store.metalRendererEnabled)
+
+                Toggle(isOn: $store.metalDeferSubmitEnabled) {
+                    Label("Metal: Submit at Pass Breaks", systemImage: "tray.and.arrow.up")
+                }
+                .disabled(!store.metalRendererEnabled)
+
+                Text("Both cut GPU memory traffic (less heat). Keep Depth: draws without depth testing stay in the current render pass instead of splitting it. Submit at Pass Breaks: batches of draws are sent to the GPU when a render pass ends, not in the middle of one. Off: the old behavior. Changes apply on the next launch.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
                 Toggle(isOn: $store.metalQueriesEnabled) {
                     Label("Metal: Occlusion Queries", systemImage: "eye")
                 }

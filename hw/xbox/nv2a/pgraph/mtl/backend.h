@@ -311,6 +311,19 @@ void mtl_backend_flush(MtlBackend *backend);
  * (sum of each command buffer's GPU start to end).
  */
 uint64_t mtl_backend_take_gpu_ns(MtlBackend *backend);
+
+/*
+ * Draws are submitted to the GPU in batches of @draws. With @defer the
+ * submit waits for the open render pass to end (up to 8 batches), since
+ * ending a pass early stores and reloads its whole targets.
+ */
+void mtl_backend_set_submit(MtlBackend *backend, unsigned int draws,
+                            bool defer);
+/* Command buffers submitted since the last call */
+unsigned int mtl_backend_take_submits(MtlBackend *backend);
+/* Whether a draw pass into exactly these targets is open */
+bool mtl_backend_pass_targets(MtlBackend *backend, const MtlImage *color,
+                              const MtlImage *depth);
 /*
  * With the profiler on: print GPU time per render pass kind and for the most
  * expensive pass shapes since the last call, then reset.

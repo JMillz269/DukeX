@@ -526,6 +526,9 @@ static void remove_depth_surface(NV2AState *d, MtlDepthSurface *surface)
     PGRAPHMtlState *r = d->pgraph.mtl_renderer_state;
     bool queued = false;
 
+    if (r->pass_depth == surface) {
+        r->pass_depth = NULL;
+    }
     if (surface->draw_dirty) {
         r->stats.evict_downloads++;
         queued = !surface->swizzled;

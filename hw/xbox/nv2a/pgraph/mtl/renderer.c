@@ -73,13 +73,15 @@ static void pgraph_mtl_log_stats(PGRAPHMtlState *r)
             "xemu_ios: metal: draw: drawn=%u no_target=%u no_shader=%u "
             "bad_vertices=%u cpu=%.1f%% vertex_data=%.1fMiB "
             "counted=%u reports=%u (immediate=%u) report_clears=%u report_waits=%u "
-            "polygon_offset=%u cylindrical_wrap=%u\n",
+            "polygon_offset=%u cylindrical_wrap=%u kept_depth=%u "
+            "submits=%u\n",
             s->drawn, s->no_target, s->no_shader, s->bad_vertices,
             100.0 * s->draw_us / elapsed,
             s->vertex_bytes / (1024.0 * 1024.0), s->counted_draws,
             s->reports, s->reports_immediate, s->report_clears,
             s->report_waits, s->offset_draws,
-            s->wrap_draws);
+            s->wrap_draws, s->kept_depth_draws,
+            mtl_backend_take_submits(r->backend));
     fprintf(stderr,
             "xemu_ios: metal: shaders: new_states=%u vsh=%u psh=%u "
             "failed=%u build=%.0fms pipelines=%u failed=%u "
@@ -723,7 +725,6 @@ static void pgraph_mtl_flip_stall(NV2AState *d)
 
     int64_t start = g_get_monotonic_time();
     pgraph_mtl_end_frame(d);
-    r->unsubmitted_draws = 0;
     r->stats.flip_wait_us += g_get_monotonic_time() - start;
 
     /* Without frame ahead the GPU is idle now, so this costs nothing */
@@ -862,6 +863,13 @@ static void pgraph_mtl_init(NV2AState *d, Error **errp)
     r->queries = !queries || strcmp(queries, "0");
     const char *depth_writeback = getenv("XEMU_IOS_DEPTH_WRITEBACK");
     r->depth_writeback = !depth_writeback || strcmp(depth_writeback, "0");
+    const char *keep_depth = getenv("XEMU_IOS_METAL_KEEP_DEPTH");
+    r->keep_pass_depth = !keep_depth || strcmp(keep_depth, "0");
+    const char *defer = getenv("XEMU_IOS_METAL_DEFER_SUBMIT");
+    bool defer_submit = !defer || strcmp(defer, "0");
+    mtl_backend_set_submit(backend, 256, defer_submit);
+    fprintf(stderr, "xemu_ios: metal: passes: keep_depth=%d defer_submit=%d\n",
+            r->keep_pass_depth, defer_submit);
     pg->mtl_renderer_state = r;
     /* No resolution scaling yet; the shader generators need the factor */
     pg->surface_scale_factor = 1;
