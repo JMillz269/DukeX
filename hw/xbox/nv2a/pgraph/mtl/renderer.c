@@ -935,6 +935,15 @@ static void pgraph_mtl_init(NV2AState *d, Error **errp)
     const char *defer = getenv("XEMU_IOS_METAL_DEFER_SUBMIT");
     bool defer_submit = defer && !strcmp(defer, "1");
     mtl_backend_set_submit(backend, 256, defer_submit);
+    /* Frame pacing: minimum time on screen per frame, in ms (0 = off) */
+    const char *pacing = getenv("XEMU_IOS_METAL_PRESENT_PACING_MS");
+    double pacing_ms = pacing ? strtod(pacing, NULL) : 1000.0 / 60.0;
+    if (!(pacing_ms >= 0.0) || pacing_ms > 100.0) {
+        pacing_ms = 1000.0 / 60.0;
+    }
+    mtl_backend_set_present_min_duration(backend, pacing_ms / 1000.0);
+    fprintf(stderr, "xemu_ios: metal: present pacing: min %.2f ms per frame\n",
+            pacing_ms);
     const char *async_drawable = getenv("XEMU_IOS_METAL_ASYNC_DRAWABLE");
     /*
      * Off by default: skipping presents gave uneven frame timing (log

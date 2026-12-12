@@ -252,6 +252,8 @@ struct MtlBackend {
     pthread_mutex_t gpu_lock;
     double gpu_last_end;
     bool fold_clears;
+    /* Shortest time a presented frame stays on screen (0: as iOS likes) */
+    double present_min_duration;
     unsigned int submit_draws, draws_since_submit, submits;
     bool defer_submit;
     CAMetalLayer *layer;
@@ -1418,6 +1420,11 @@ static void resolve_clear(MtlBackend *backend, MtlImage *image)
     }
 }
 
+void mtl_backend_set_present_min_duration(MtlBackend *backend, double seconds)
+{
+    backend->present_min_duration = seconds > 0.0 ? seconds : 0.0;
+}
+
 void mtl_backend_set_fold_clears(MtlBackend *backend, bool fold)
 {
     backend->fold_clears = fold;
@@ -2472,7 +2479,18 @@ bool mtl_backend_present_drawable(MtlBackend *backend, void *handle,
         [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
             note_presented(backend, shown.presentedTime);
         }];
-        [commands presentDrawable:drawable];
+        if (backend->present_min_duration > 0.0) {
+            /*
+             * While the screen is touched iOS runs the display at 120 Hz,
+             * and frames made at ~60/s land on its 8.3 ms ticks unevenly
+             * (shown for 1, 2, 3 or 4 ticks: log e0a8ad12). Ask for each to
+             * stay up at least one 60 Hz refresh, so they are shown evenly.
+             */
+            [commands presentDrawable:drawable
+                 afterMinimumDuration:backend->present_min_duration];
+        } else {
+            [commands presentDrawable:drawable];
+        }
         [drawable release];
 
         /*

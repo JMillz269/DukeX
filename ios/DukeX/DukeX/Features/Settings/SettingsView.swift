@@ -169,6 +169,15 @@ struct SettingsView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 
+                Toggle(isOn: $store.metalEvenPacingEnabled) {
+                    Label("Metal: Even Frame Pacing", systemImage: "waveform.path")
+                }
+                .disabled(!store.metalRendererEnabled)
+
+                Text("On: each frame stays on screen for at least one 60 Hz refresh. While you touch the screen iOS runs it at 120 Hz, and without this frames are shown for uneven lengths of time, which looks like stutter. Changes apply on the next launch.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
                 Toggle(isOn: $store.metalAsyncDrawableEnabled) {
                     Label("Metal: Don't Wait for the Screen", systemImage: "rectangle.stack")
                 }

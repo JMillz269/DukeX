@@ -124,6 +124,11 @@ final class EmulatorFileStore: ObservableObject {
             UserDefaults.standard.set(metalRelaxedMathEnabled, forKey: Self.metalRelaxedMathEnabledKey)
         }
     }
+    @Published var metalEvenPacingEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(metalEvenPacingEnabled, forKey: Self.metalEvenPacingEnabledKey)
+        }
+    }
     @Published var metalAsyncDrawableEnabled: Bool {
         didSet {
             UserDefaults.standard.set(metalAsyncDrawableEnabled, forKey: Self.metalAsyncDrawableEnabledKey)
@@ -389,6 +394,7 @@ final class EmulatorFileStore: ObservableObject {
     static let metalDeferSubmitEnabledKey = "DukeXMetalDeferSubmitEnabled2"
     static let metalFoldClearsEnabledKey = "DukeXMetalFoldClearsEnabled"
     static let metalAsyncDrawableEnabledKey = "DukeXMetalAsyncDrawableEnabled2"
+    static let metalEvenPacingEnabledKey = "DukeXMetalEvenPacingEnabled"
     static let metalRelaxedMathEnabledKey = "DukeXMetalRelaxedMathEnabled"
     static let asyncShadersEnabledKey = "DukeXAsyncShadersEnabled"
     static let depthWritebackEnabledKey = "DukeXDepthWritebackEnabled"
@@ -579,6 +585,7 @@ final class EmulatorFileStore: ObservableObject {
         metalDeferSubmitEnabled = UserDefaults.standard.object(forKey: Self.metalDeferSubmitEnabledKey) as? Bool ?? false
         metalFoldClearsEnabled = UserDefaults.standard.object(forKey: Self.metalFoldClearsEnabledKey) as? Bool ?? true
         metalAsyncDrawableEnabled = UserDefaults.standard.object(forKey: Self.metalAsyncDrawableEnabledKey) as? Bool ?? false
+        metalEvenPacingEnabled = UserDefaults.standard.object(forKey: Self.metalEvenPacingEnabledKey) as? Bool ?? true
         metalRelaxedMathEnabled = UserDefaults.standard.object(forKey: Self.metalRelaxedMathEnabledKey) as? Bool ?? true
         asyncShadersEnabled = UserDefaults.standard.object(forKey: Self.asyncShadersEnabledKey) as? Bool ?? true
         depthWritebackEnabled = UserDefaults.standard.object(forKey: Self.depthWritebackEnabledKey) as? Bool ?? true

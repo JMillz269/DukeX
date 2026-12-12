@@ -337,6 +337,8 @@ void mtl_backend_set_submit(MtlBackend *backend, unsigned int draws,
  * of a pass of their own.
  */
 void mtl_backend_set_fold_clears(MtlBackend *backend, bool fold);
+/* Each presented frame stays on screen at least this long (0 = no minimum) */
+void mtl_backend_set_present_min_duration(MtlBackend *backend, double seconds);
 /* Command buffers submitted since the last call */
 unsigned int mtl_backend_take_submits(MtlBackend *backend);
 /* Whether a draw pass into exactly these targets is open */
