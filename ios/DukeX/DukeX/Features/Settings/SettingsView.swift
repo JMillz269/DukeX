@@ -196,6 +196,14 @@ struct SettingsView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 
+                Toggle(isOn: $store.audioDSPEnabled) {
+                    Label("Audio: Real-time DSP", systemImage: "waveform.badge.plus")
+                }
+
+                Text("xemu's \"Real-time DSP processing\": emulates the Xbox audio chip's effects processor, which games use for reverb, echo and environment effects. Off (xemu's default): only the dry voice mix is played, so effect tails are missing. On: more accurate sound, but it costs noticeable CPU (more heat). Games with their own config file ignore this. Changes apply on the next launch.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
                 Toggle(isOn: $store.audioQuietVoiceLockEnabled) {
                     Label("Audio: Quiet Voice Lock", systemImage: "speaker.wave.2")
                 }

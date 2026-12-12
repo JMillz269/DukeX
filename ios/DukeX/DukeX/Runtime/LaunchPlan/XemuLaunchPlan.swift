@@ -54,6 +54,9 @@ struct XemuLaunchPlan: Identifiable {
         let renderer = UserDefaults.standard.bool(forKey: EmulatorFileStore.metalRendererEnabledKey)
             ? "METAL"
             : "VULKAN"
+        // xemu's "Real-time DSP processing": runs the audio chip's effects
+        // processor (reverb, environmental effects); off by default as in xemu
+        let useDSP = UserDefaults.standard.bool(forKey: EmulatorFileStore.audioDSPEnabledKey)
         if customConfigURL == nil {
             let toml = """
             [general]
@@ -71,6 +74,9 @@ struct XemuLaunchPlan: Identifiable {
 
             [perf]
             cache_shaders = true
+
+            [audio]
+            use_dsp = \(useDSP ? "true" : "false")
 
             [input]
             auto_bind = true
