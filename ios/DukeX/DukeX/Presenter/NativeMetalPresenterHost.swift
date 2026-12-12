@@ -45,24 +45,7 @@ final class NativeMetalPresenterHost {
     private var presenterLayoutConstraints: [NSLayoutConstraint] = []
     private var manicSkinLayoutConstraints: [NSLayoutConstraint] = []
     private var exitOverlayLayoutConstraints: [NSLayoutConstraint] = []
-    private var activePresenterViewportFrame: CGRect? {
-        didSet {
-            // A reset of the viewport (teardown, external display) also
-            // returns the core to drawing over the whole layer.
-            if activePresenterViewportFrame == nil {
-                XemuDisplayFramingBridge.shared.setDisplayRegion(nil)
-            }
-        }
-    }
-    /* The presenter view fills the container, whatever the viewport */
-    private var presenterConstraintsFillContainer = false
-
-    /* Setting "Display: Full-Screen Game Layer" (default on) */
-    private static var fullScreenGameLayerEnabled: Bool {
-        UserDefaults.standard.object(
-            forKey: EmulatorFileStore.displayFullScreenLayerEnabledKey
-        ) as? Bool ?? true
-    }
+    private var activePresenterViewportFrame: CGRect?
     private var geometryDisplayLink: CADisplayLink?
     private var lastLoggedGeometry: CGSize = .zero
     private var isSyncingGeometry = false
@@ -2000,57 +1983,10 @@ final class NativeMetalPresenterHost {
         }
 
         let normalizedFrame = isUsingExternalGameplayDisplay ? nil : viewport?.roundedForLayout
-
-        /*
-         * Full-screen game layer (default): the layer keeps covering the
-         * whole screen and the core draws the game into the skin's screen
-         * area. A layer sized to that area made iOS composite it and hold on
-         * to its drawables, so the renderer waited up to 1.6 s per 5 s for
-         * one (logs 676d8bac, f2f15a32, ba5ef0db; controller runs: ~10 ms).
-         */
-        if Self.fullScreenGameLayerEnabled {
-            let bounds = rootView.bounds
-            var region: CGRect?
-            if let normalizedFrame,
-               normalizedFrame.width > 1,
-               normalizedFrame.height > 1,
-               bounds.width > 1,
-               bounds.height > 1 {
-                region = CGRect(
-                    x: normalizedFrame.minX / bounds.width,
-                    y: normalizedFrame.minY / bounds.height,
-                    width: normalizedFrame.width / bounds.width,
-                    height: normalizedFrame.height / bounds.height
-                )
-            }
-            if presenterLayoutConstraints.isEmpty || !presenterConstraintsFillContainer {
-                NSLayoutConstraint.deactivate(presenterLayoutConstraints)
-                presenterLayoutConstraints = [
-                    presenterView.leadingAnchor.constraint(equalTo: rootView.leadingAnchor),
-                    presenterView.trailingAnchor.constraint(equalTo: rootView.trailingAnchor),
-                    presenterView.topAnchor.constraint(equalTo: rootView.topAnchor),
-                    presenterView.bottomAnchor.constraint(equalTo: rootView.bottomAnchor),
-                ]
-                presenterConstraintsFillContainer = true
-                NSLayoutConstraint.activate(presenterLayoutConstraints)
-                rootView.setNeedsLayout()
-                presenterView.setNeedsLayout()
-            }
-            activePresenterViewportFrame = region == nil ? nil : normalizedFrame
-            XemuDisplayFramingBridge.shared.setDisplayRegion(region)
-            NativeMetalDiagnostics.log(
-                "VIEWPORT_APPLY",
-                "viewport=\(NativeMetalDiagnostics.rect(normalizedFrame ?? .zero)) full=1 region=\(NativeMetalDiagnostics.rect(region ?? .zero)) external=\(isUsingExternalGameplayDisplay ? 1 : 0)"
-            )
-            return
-        }
-        XemuDisplayFramingBridge.shared.setDisplayRegion(nil)
-
         if presenterLayoutConstraints.isEmpty == false {
             if let activePresenterViewportFrame,
                let normalizedFrame,
-               activePresenterViewportFrame.isSameFrame(as: normalizedFrame),
-               !presenterConstraintsFillContainer {
+               activePresenterViewportFrame.isSameFrame(as: normalizedFrame) {
                 return
             }
             if activePresenterViewportFrame == nil, normalizedFrame == nil {
@@ -2068,7 +2004,6 @@ final class NativeMetalPresenterHost {
                 presenterView.widthAnchor.constraint(equalToConstant: normalizedFrame.width),
                 presenterView.heightAnchor.constraint(equalToConstant: normalizedFrame.height),
             ]
-            presenterConstraintsFillContainer = false
             activePresenterViewportFrame = normalizedFrame
         } else {
             presenterLayoutConstraints = [
@@ -2077,7 +2012,6 @@ final class NativeMetalPresenterHost {
                 presenterView.topAnchor.constraint(equalTo: rootView.topAnchor),
                 presenterView.bottomAnchor.constraint(equalTo: rootView.bottomAnchor),
             ]
-            presenterConstraintsFillContainer = true
             activePresenterViewportFrame = nil
         }
 

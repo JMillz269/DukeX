@@ -164,11 +164,6 @@ final class EmulatorFileStore: ObservableObject {
             UserDefaults.standard.set(audioDSPEnabled, forKey: Self.audioDSPEnabledKey)
         }
     }
-    @Published var displayFullScreenLayerEnabled: Bool {
-        didSet {
-            UserDefaults.standard.set(displayFullScreenLayerEnabled, forKey: Self.displayFullScreenLayerEnabledKey)
-        }
-    }
     @Published var audioSampleClockEnabled: Bool {
         didSet {
             UserDefaults.standard.set(audioSampleClockEnabled, forKey: Self.audioSampleClockEnabledKey)
@@ -360,7 +355,6 @@ final class EmulatorFileStore: ObservableObject {
     static let audioFastRamEnabledKey = "DukeXAudioFastRamEnabled"
     static let audioQuietVoiceLockEnabledKey = "DukeXAudioQuietVoiceLockEnabled"
     static let audioSampleClockEnabledKey = "DukeXAudioSampleClockEnabled"
-    static let displayFullScreenLayerEnabledKey = "DukeXDisplayFullScreenLayerEnabled"
     static let audioDSPEnabledKey = "DukeXAudioDSPEnabled"
     static let spinYieldEnabledKey = "DukeXSpinYieldEnabled"
     static let presentOnChangeEnabledKey = "DukeXPresentOnChangeEnabled"
@@ -549,7 +543,6 @@ final class EmulatorFileStore: ObservableObject {
         audioFastRamEnabled = UserDefaults.standard.object(forKey: Self.audioFastRamEnabledKey) as? Bool ?? true
         audioQuietVoiceLockEnabled = UserDefaults.standard.object(forKey: Self.audioQuietVoiceLockEnabledKey) as? Bool ?? true
         audioSampleClockEnabled = UserDefaults.standard.object(forKey: Self.audioSampleClockEnabledKey) as? Bool ?? true
-        displayFullScreenLayerEnabled = UserDefaults.standard.object(forKey: Self.displayFullScreenLayerEnabledKey) as? Bool ?? true
         audioDSPEnabled = UserDefaults.standard.bool(forKey: Self.audioDSPEnabledKey)
         spinYieldEnabled = UserDefaults.standard.object(forKey: Self.spinYieldEnabledKey) as? Bool ?? true
         presentOnChangeEnabled = UserDefaults.standard.object(forKey: Self.presentOnChangeEnabledKey) as? Bool ?? true

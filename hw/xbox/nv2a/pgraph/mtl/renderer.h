@@ -290,7 +290,6 @@ struct PGRAPHMtlState {
         hwaddr addr;
         unsigned int width, height;
         float aspect;
-        double region[4]; /* xemu_ios_display_region fractions, or 0s */
         double drawable_width, drawable_height;
         int64_t time_us;
     } last_present;

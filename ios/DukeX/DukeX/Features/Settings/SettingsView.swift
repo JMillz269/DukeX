@@ -84,14 +84,6 @@ struct SettingsView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 
-                Toggle(isOn: $store.displayFullScreenLayerEnabled) {
-                    Label("Full-Screen Game Layer", systemImage: "rectangle.inset.filled")
-                }
-
-                Text("On: with on-screen controls, the game layer still covers the whole screen and the game is drawn into the controls' screen area. This lets iOS show frames sooner. Off: the layer is shrunk to that area (the old behavior). Applies the next time the screen layout changes, such as on rotation.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-
                 Toggle(isOn: $store.metalHUDEnabled) {
                     Label("Metal HUD", systemImage: "gauge.with.dots.needle.67percent")
                 }

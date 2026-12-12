@@ -375,18 +375,6 @@ static bool present_on_change(void)
  * screen already had. Skip those: the screen keeps showing the last image,
  * so what is visible is the same, with less GPU and display work.
  */
-/*
- * Where in the drawable the game goes, as fractions of its size (the app's
- * touch skin screen area); all 0 for the whole drawable.
- */
-static void display_region(double region[4])
-{
-    if (!xemu_ios_display_region(1.0, 1.0, &region[0], &region[1],
-                                 &region[2], &region[3])) {
-        region[0] = region[1] = region[2] = region[3] = 0.0;
-    }
-}
-
 static bool present_would_repeat(NV2AState *d, PGRAPHMtlState *r)
 {
     VGADisplayParams params;
@@ -414,10 +402,7 @@ static bool present_would_repeat(NV2AState *d, PGRAPHMtlState *r)
         return false;
     }
     mtl_backend_layer_drawable_size(r->backend, &dw, &dh);
-    double region[4];
-    display_region(region);
     return surface == r->last_present.surface &&
-           !memcmp(region, r->last_present.region, sizeof(region)) &&
            surface->write_seq == r->last_present.write_seq &&
            addr == r->last_present.addr &&
            surface->width == r->last_present.width &&
@@ -515,12 +500,9 @@ static void pgraph_mtl_present(NV2AState *d)
                      height, from_vram ? "memory" : "target");
 
     float aspect = display_aspect(width, height);
-    double region[4];
-    display_region(region);
     MtlOverlay overlay;
     bool with_video = video_overlay(d, image, &overlay);
     if (mtl_backend_present_drawable(r->backend, drawable, image, aspect,
-                                     region[2] > 0.0 ? region : NULL,
                                      with_video ? &overlay : NULL,
                                      &wait_for_gpu)) {
         r->stats.presents++;
@@ -535,7 +517,6 @@ static void pgraph_mtl_present(NV2AState *d)
         r->last_present.width = width;
         r->last_present.height = height;
         r->last_present.aspect = aspect;
-        memcpy(r->last_present.region, region, sizeof(region));
         mtl_backend_layer_drawable_size(r->backend,
                                         &r->last_present.drawable_width,
                                         &r->last_present.drawable_height);
