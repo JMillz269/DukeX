@@ -50,6 +50,14 @@ final class ManicSkinTouchControlsView: UIView {
     /* Layer ids in the renderer: 0 background, then one per item view */
     private var itemLayerIDs: [Int: Int32] = [:]
     private static let itemRestAlpha: Float = 0.94
+    /*
+     * The renderer shows a button's look as it is at each frame, so a tap
+     * shorter than a frame could show no press at all (UIKit's 0.08 s
+     * animation used to show one anyway). Keep the pressed look this long.
+     */
+    private static let minimumPressedLook: TimeInterval = 0.1
+    private var pressedLookSince: [Int: CFTimeInterval] = [:]
+    private var pendingReleaseLook: [Int: DispatchWorkItem] = [:]
     private var itemImageViews: [Int: UIImageView] = [:]
     private var resolvedRepresentation: ManicSkinResolvedRepresentation?
     private var lastLayoutSignature = ""
@@ -583,6 +591,29 @@ final class ManicSkinTouchControlsView: UIView {
         )
     }
 
+    /// Pressed look for the renderer, held at least minimumPressedLook.
+    private func sendPressedLook(_ itemID: Int, pressed: Bool) {
+        pendingReleaseLook.removeValue(forKey: itemID)?.cancel()
+        if pressed {
+            pressedLookSince[itemID] = CACurrentMediaTime()
+            sendItemState(itemID, alpha: 0.58, scale: 0.94)
+            return
+        }
+        let shownFor = CACurrentMediaTime() - (pressedLookSince[itemID] ?? 0)
+        pressedLookSince.removeValue(forKey: itemID)
+        let remaining = Self.minimumPressedLook - shownFor
+        guard remaining > 0 else {
+            sendItemState(itemID, alpha: 0.94, scale: 1)
+            return
+        }
+        let release = DispatchWorkItem { [weak self] in
+            self?.pendingReleaseLook.removeValue(forKey: itemID)
+            self?.sendItemState(itemID, alpha: 0.94, scale: 1)
+        }
+        pendingReleaseLook[itemID] = release
+        DispatchQueue.main.asyncAfter(deadline: .now() + remaining, execute: release)
+    }
+
     /// The pressed / thumbstick look of an item, for the renderer.
     private func sendItemState(_ itemID: Int, alpha: CGFloat, scale: CGFloat,
                                translation: CGPoint = .zero) {
@@ -976,7 +1007,7 @@ final class ManicSkinTouchControlsView: UIView {
             return
         }
 
-        sendItemState(itemID, alpha: pressed ? 0.58 : 0.94, scale: pressed ? 0.94 : 1)
+        sendPressedLook(itemID, pressed: pressed)
         UIView.animate(withDuration: 0.08) {
             imageView.alpha = pressed ? 0.58 : 0.94
             imageView.transform = pressed ? CGAffineTransform(scaleX: 0.94, y: 0.94) : .identity
