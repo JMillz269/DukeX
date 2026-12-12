@@ -84,6 +84,14 @@ struct SettingsView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 
+                Toggle(isOn: $store.displayRequest60HzEnabled) {
+                    Label("Hold 60 Hz Refresh", systemImage: "metronome")
+                }
+
+                Text("On: while a game runs, the app asks iOS to keep the screen at 60 Hz, so the adaptive refresh does not drop below the game's frame rate. Off: iOS chooses. Applies the next time a game starts.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
                 Toggle(isOn: $store.displayFullScreenLayerEnabled) {
                     Label("Full-Screen Game Layer", systemImage: "rectangle.inset.filled")
                 }

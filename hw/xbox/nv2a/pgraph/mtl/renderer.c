@@ -58,6 +58,15 @@ static void pgraph_mtl_log_stats(PGRAPHMtlState *r)
             s->no_drawable / seconds,
             100.0 * gpu_ns / 1000.0 / elapsed,
             s->flips ? gpu_ns / 1e6 / s->flips : 0.0);
+    MtlShownStats shown;
+    mtl_backend_take_shown_stats(r->backend, &shown);
+    fprintf(stderr,
+            "xemu_ios: metal: on-screen: shown=%.1f/s dropped=%.1f/s "
+            "gaps<12ms=%u 12-20=%u 20-28=%u 28-36=%u 36-60=%u 60+=%u "
+            "max=%.0fms\n",
+            shown.shown / seconds, shown.dropped / seconds, shown.gaps[0],
+            shown.gaps[1], shown.gaps[2], shown.gaps[3], shown.gaps[4],
+            shown.gaps[5], shown.max_gap_ms);
     mtl_backend_gpu_profile_report(r->backend, seconds);
     fprintf(stderr,
             "xemu_ios: metal: present_block=%.1f%% (avg %.2fms) "

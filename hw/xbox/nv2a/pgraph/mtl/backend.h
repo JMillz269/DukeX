@@ -314,6 +314,18 @@ void mtl_backend_flush(MtlBackend *backend);
 uint64_t mtl_backend_take_gpu_ns(MtlBackend *backend);
 
 /*
+ * Presents that reached the screen since the last call (from the drawables'
+ * presented handlers), those iOS dropped, and the gaps between shown ones:
+ * <12, 12-20, 20-28, 28-36, 36-60 and 60+ ms (one 60 Hz refresh is 16.7 ms).
+ */
+typedef struct MtlShownStats {
+    unsigned int shown, dropped;
+    unsigned int gaps[6];
+    double max_gap_ms;
+} MtlShownStats;
+void mtl_backend_take_shown_stats(MtlBackend *backend, MtlShownStats *out);
+
+/*
  * Draws are submitted to the GPU in batches of @draws. With @defer the
  * submit waits for the open render pass to end (up to 8 batches), since
  * ending a pass early stores and reloads its whole targets.

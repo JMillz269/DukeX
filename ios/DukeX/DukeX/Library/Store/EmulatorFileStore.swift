@@ -169,6 +169,11 @@ final class EmulatorFileStore: ObservableObject {
             UserDefaults.standard.set(audioDSPEnabled, forKey: Self.audioDSPEnabledKey)
         }
     }
+    @Published var displayRequest60HzEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(displayRequest60HzEnabled, forKey: Self.displayRequest60HzEnabledKey)
+        }
+    }
     @Published var displayFullScreenLayerEnabled: Bool {
         didSet {
             UserDefaults.standard.set(displayFullScreenLayerEnabled, forKey: Self.displayFullScreenLayerEnabledKey)
@@ -366,6 +371,7 @@ final class EmulatorFileStore: ObservableObject {
     static let audioQuietVoiceLockEnabledKey = "DukeXAudioQuietVoiceLockEnabled"
     static let audioSampleClockEnabledKey = "DukeXAudioSampleClockEnabled"
     static let displayFullScreenLayerEnabledKey = "DukeXDisplayFullScreenLayerEnabled"
+    static let displayRequest60HzEnabledKey = "DukeXDisplayRequest60HzEnabled"
     static let audioDSPEnabledKey = "DukeXAudioDSPEnabled"
     static let spinYieldEnabledKey = "DukeXSpinYieldEnabled"
     static let presentOnChangeEnabledKey = "DukeXPresentOnChangeEnabled"
@@ -556,6 +562,7 @@ final class EmulatorFileStore: ObservableObject {
         audioQuietVoiceLockEnabled = UserDefaults.standard.object(forKey: Self.audioQuietVoiceLockEnabledKey) as? Bool ?? true
         audioSampleClockEnabled = UserDefaults.standard.object(forKey: Self.audioSampleClockEnabledKey) as? Bool ?? true
         displayFullScreenLayerEnabled = UserDefaults.standard.object(forKey: Self.displayFullScreenLayerEnabledKey) as? Bool ?? true
+        displayRequest60HzEnabled = UserDefaults.standard.object(forKey: Self.displayRequest60HzEnabledKey) as? Bool ?? true
         audioDSPEnabled = UserDefaults.standard.bool(forKey: Self.audioDSPEnabledKey)
         spinYieldEnabled = UserDefaults.standard.object(forKey: Self.spinYieldEnabledKey) as? Bool ?? true
         presentOnChangeEnabled = UserDefaults.standard.object(forKey: Self.presentOnChangeEnabledKey) as? Bool ?? true

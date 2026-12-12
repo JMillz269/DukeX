@@ -266,6 +266,15 @@ struct MtlBackend {
     id<CAMetalDrawable> ready_drawable;
     bool drawable_fetching;
     uint64_t drawable_generation; /* Bumped when the layer changes */
+
+    /*
+     * What reached the screen, from each drawable's presented handler
+     * (called on a system thread): shown or dropped, and the gaps between
+     * shown ones. Guarded by shown_lock.
+     */
+    pthread_mutex_t shown_lock;
+    double last_shown_time;
+    MtlShownStats shown;
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
     id<MTLBuffer> vram;
@@ -791,6 +800,36 @@ void mtl_backend_wait(MtlBackend *backend)
     }
 }
 
+static void note_presented(MtlBackend *backend, double time)
+{
+    pthread_mutex_lock(&backend->shown_lock);
+    if (time <= 0.0) {
+        backend->shown.dropped++;
+    } else {
+        backend->shown.shown++;
+        if (backend->last_shown_time > 0.0) {
+            double gap_ms = (time - backend->last_shown_time) * 1000.0;
+            int bucket = gap_ms < 12.0 ? 0 : gap_ms < 20.0 ? 1 :
+                         gap_ms < 28.0 ? 2 : gap_ms < 36.0 ? 3 :
+                         gap_ms < 60.0 ? 4 : 5;
+            backend->shown.gaps[bucket]++;
+            if (gap_ms > backend->shown.max_gap_ms) {
+                backend->shown.max_gap_ms = gap_ms;
+            }
+        }
+        backend->last_shown_time = time;
+    }
+    pthread_mutex_unlock(&backend->shown_lock);
+}
+
+void mtl_backend_take_shown_stats(MtlBackend *backend, MtlShownStats *out)
+{
+    pthread_mutex_lock(&backend->shown_lock);
+    *out = backend->shown;
+    memset(&backend->shown, 0, sizeof(backend->shown));
+    pthread_mutex_unlock(&backend->shown_lock);
+}
+
 uint64_t mtl_backend_take_gpu_ns(MtlBackend *backend)
 {
     return __atomic_exchange_n(&backend->gpu_ns, 0, __ATOMIC_RELAXED);
@@ -935,6 +974,7 @@ MtlBackend *mtl_backend_create(void *metal_layer, void *vram, size_t vram_size,
         MtlBackend *backend = calloc(1, sizeof(*backend));
         pthread_mutex_init(&backend->gpu_lock, NULL);
         pthread_mutex_init(&backend->drawable_lock, NULL);
+        pthread_mutex_init(&backend->shown_lock, NULL);
         backend->drawable_queue = dispatch_queue_create(
             "xemu.metal.drawables",
             dispatch_queue_attr_make_with_qos_class(
@@ -2425,6 +2465,13 @@ bool mtl_backend_present_drawable(MtlBackend *backend, void *handle,
         }
 
         [encoder endEncoding];
+        /*
+         * presentedTime is 0 when the drawable never reached the screen.
+         * The backend lives until the app exits, so the handler may use it.
+         */
+        [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
+            note_presented(backend, shown.presentedTime);
+        }];
         [commands presentDrawable:drawable];
         [drawable release];
 
