@@ -171,8 +171,61 @@ static void voice_set_mask(MCPXAPUState *d, uint16_t voice_handle,
                 v | ((val << ctz32(mask)) & mask));
 }
 
-static void voice_off(MCPXAPUState *d, uint16_t v)
+enum {
+    VEND_GAME_OFF,   /* the game sent VOICE_OFF */
+    VEND_BUFFER_END, /* played to EBO, not looping */
+    VEND_ENVELOPE,   /* envelope force-release finished */
+    VEND_STREAM_END, /* stream ran out of segments */
+    VEND_STREAM_STOP,/* stream without persist, envelope not in release */
+    VEND_RETRIGGER,  /* VOICE_ON while still playing */
+    VEND_REASONS
+};
+#ifdef CONFIG_IOS
+static const char *const vend_names[VEND_REASONS] = {
+    "game_off", "buffer_end", "envelope", "stream_end", "stream_stop",
+    "retrigger",
+};
+#endif
+#ifdef CONFIG_IOS
+/*
+ * Voice lifecycle trace (XEMU_IOS_VOICE_TRACE=1, or with the profiler on):
+ * why each voice stopped and how much of its buffer it played, to find
+ * sounds cut short (Hunter's gunshots). Every 5 s a summary by reason, and
+ * up to VTRACE_MAX_LINES lines for non-stream voices that ended early.
+ */
+#define VTRACE_MAX_LINES 400
+
+typedef struct VoiceTrace {
+    int64_t on_ns, release_ns;
+    uint64_t played; /* samples consumed from the buffer */
+    uint32_t ebo, fmt, pitch;
+    bool active;
+} VoiceTrace;
+
+static VoiceTrace vtrace[MCPX_HW_MAX_VOICES];
+static int vtrace_enabled = -1;
+static unsigned int vtrace_ends[VEND_REASONS], vtrace_short[VEND_REASONS];
+static unsigned int vtrace_lines;
+
+static bool vtrace_on(void)
 {
+    if (unlikely(vtrace_enabled < 0)) {
+        const char *v = getenv("XEMU_IOS_VOICE_TRACE");
+        const char *prof = getenv("XEMU_IOS_TCG_PROFILE");
+        vtrace_enabled = (v && v[0] == '1') || (prof && prof[0] == '1');
+    }
+    return vtrace_enabled;
+}
+
+static void vtrace_start(MCPXAPUState *d, uint16_t v);
+static void vtrace_end(MCPXAPUState *d, uint16_t v, int reason);
+#endif
+
+static void voice_off_reason(MCPXAPUState *d, uint16_t v, int reason)
+{
+#ifdef CONFIG_IOS
+    vtrace_end(d, v, reason);
+#endif
     voice_set_mask(d, v, NV_PAVS_VOICE_PAR_STATE,
                    NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE, 0);
 
@@ -185,6 +238,86 @@ static void voice_off(MCPXAPUState *d, uint16_t v)
         notifier += d->vp.ssl[v].ssl_index;
     }
     set_notify_status(d, v, notifier, NV1BA0_NOTIFICATION_STATUS_DONE_SUCCESS);
+}
+
+#ifdef CONFIG_IOS
+static void vtrace_start(MCPXAPUState *d, uint16_t v)
+{
+    if (!vtrace_on() || v >= MCPX_HW_MAX_VOICES) {
+        return;
+    }
+    VoiceTrace *t = &vtrace[v];
+    t->on_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    t->release_ns = 0;
+    t->played = 0;
+    t->ebo = voice_get_mask(d, v, NV_PAVS_VOICE_PAR_NEXT,
+                            NV_PAVS_VOICE_PAR_NEXT_EBO);
+    t->fmt = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT, 0xFFFFFFFF);
+    t->pitch = voice_get_mask(d, v, NV_PAVS_VOICE_TAR_PITCH_LINK,
+                              NV_PAVS_VOICE_TAR_PITCH_LINK_PITCH);
+    t->active = true;
+}
+
+static void vtrace_end(MCPXAPUState *d, uint16_t v, int reason)
+{
+    if (!vtrace_on() || v >= MCPX_HW_MAX_VOICES || !vtrace[v].active) {
+        return;
+    }
+    VoiceTrace *t = &vtrace[v];
+    t->active = false;
+    vtrace_ends[reason]++;
+
+    bool stream = GET_MASK(t->fmt, NV_PAVS_VOICE_CFG_FMT_DATA_TYPE);
+    bool loop = GET_MASK(t->fmt, NV_PAVS_VOICE_CFG_FMT_LOOP);
+    /* The EBO may have been set after VOICE_ON: read it again */
+    uint32_t ebo = MAX(t->ebo, voice_get_mask(d, v, NV_PAVS_VOICE_PAR_NEXT,
+                                              NV_PAVS_VOICE_PAR_NEXT_EBO));
+    uint64_t length = (uint64_t)ebo + 1;
+    if (stream || loop || reason == VEND_BUFFER_END ||
+        t->played * 10 >= length * 9) {
+        return;
+    }
+    vtrace_short[reason]++;
+    if (vtrace_lines >= VTRACE_MAX_LINES) {
+        return;
+    }
+    vtrace_lines++;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    fprintf(stderr,
+            "xemu_ios: voice: v=%u ended %s after %.0fms%s%.0fms played=%"
+            PRIu64 "/%" PRIu64 " (%.0f%%) cs=%u ss=%u spb=%u stereo=%u "
+            "pitch=0x%04x\n",
+            v, vend_names[reason], (now - t->on_ns) / 1e6,
+            t->release_ns ? " release_at=" : "",
+            t->release_ns ? (t->release_ns - t->on_ns) / 1e6 : 0.0,
+            t->played, length, 100.0 * t->played / length,
+            GET_MASK(t->fmt, NV_PAVS_VOICE_CFG_FMT_CONTAINER_SIZE),
+            GET_MASK(t->fmt, NV_PAVS_VOICE_CFG_FMT_SAMPLE_SIZE),
+            1 + GET_MASK(t->fmt, NV_PAVS_VOICE_CFG_FMT_SAMPLES_PER_BLOCK),
+            GET_MASK(t->fmt, NV_PAVS_VOICE_CFG_FMT_STEREO), t->pitch);
+}
+
+static void vtrace_log(void)
+{
+    if (!vtrace_on()) {
+        return;
+    }
+    char line[512];
+    int len = snprintf(line, sizeof(line),
+                       "xemu_ios: voice ends (5s, short = under 90%% of the "
+                       "buffer):");
+    for (int i = 0; i < VEND_REASONS; i++) {
+        len += snprintf(line + len, sizeof(line) - len, " %s=%u(short %u)",
+                        vend_names[i], vtrace_ends[i], vtrace_short[i]);
+        vtrace_ends[i] = vtrace_short[i] = 0;
+    }
+    fprintf(stderr, "%s\n", line);
+}
+#endif
+
+static void voice_off(MCPXAPUState *d, uint16_t v)
+{
+    voice_off_reason(d, v, VEND_GAME_OFF);
 }
 
 #ifdef CONFIG_IOS
@@ -268,6 +401,12 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
     case NV1BA0_PIO_VOICE_ON: {
         selected_handle = argument & NV1BA0_PIO_VOICE_ON_HANDLE;
         DPRINTF("VOICE %d ON\n", selected_handle);
+#ifdef CONFIG_IOS
+        if (voice_get_mask(d, selected_handle, NV_PAVS_VOICE_PAR_STATE,
+                           NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE)) {
+            vtrace_end(d, selected_handle, VEND_RETRIGGER);
+        }
+#endif
 
         bool locked = is_voice_locked(d, selected_handle);
         if (!locked) {
@@ -350,6 +489,9 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
         voice_reset_filters(d, selected_handle);
         voice_set_mask(d, selected_handle, NV_PAVS_VOICE_PAR_STATE,
                        NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE, 1);
+#ifdef CONFIG_IOS
+        vtrace_start(d, selected_handle);
+#endif
 
         if (!locked) {
             voice_lock(d, selected_handle, false);
@@ -359,6 +501,14 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
     }
     case NV1BA0_PIO_VOICE_RELEASE: {
         selected_handle = argument & NV1BA0_PIO_VOICE_ON_HANDLE;
+#ifdef CONFIG_IOS
+        if (vtrace_on() && selected_handle < MCPX_HW_MAX_VOICES &&
+            vtrace[selected_handle].active &&
+            !vtrace[selected_handle].release_ns) {
+            vtrace[selected_handle].release_ns =
+                qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+        }
+#endif
 
         // FIXME: What if already in release? Restart envelope?
         // FIXME: Should release count ascend or descend?
@@ -910,7 +1060,7 @@ static float voice_step_envelope(MCPXAPUState *d, uint16_t v, uint32_t reg_0,
     }
     case NV_PAVS_VOICE_PAR_STATE_EFCUR_FORCE_RELEASE:
         if (count_mask == NV_PAVS_VOICE_CUR_ECNT_EACOUNT) {
-            voice_off(d, v);
+            voice_off_reason(d, v, VEND_ENVELOPE);
         }
         return 0.0f;
     default:
@@ -1010,7 +1160,7 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
                 DPRINTF("Voice %d envelope not in release state (%d) and "
                         "persist is not set. Ending stream now!\n",
                         v, eacur);
-                voice_off(d, v);
+                voice_off_reason(d, v, VEND_STREAM_STOP);
                 return -1;
             }
         }
@@ -1031,7 +1181,7 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
             d->vp.ssl[v].ssl_seg = 0;
             if (!persist) {
                 d->vp.ssl[v].ssl_index = 0;
-                voice_off(d, v);
+                voice_off_reason(d, v, VEND_STREAM_END);
             } else {
                 set_notify_status(
                     d, v, MCPX_HW_NOTIFIER_SSLA_DONE + d->vp.ssl[v].ssl_index,
@@ -1195,12 +1345,25 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
                 cbo = lbo;
             } else {
                 cbo = ebo;
-                voice_off(d, v);
+#ifdef CONFIG_IOS
+                if (vtrace_on()) {
+                    vtrace[v].played += sample_count;
+                }
+#endif
+                voice_off_reason(d, v, VEND_BUFFER_END);
                 DPRINTF("end of buffer!\n");
+                voice_set_mask(d, v, NV_PAVS_VOICE_PAR_OFFSET,
+                               NV_PAVS_VOICE_PAR_OFFSET_CBO, cbo);
+                return sample_count;
             }
         }
     }
 
+#ifdef CONFIG_IOS
+    if (vtrace_on()) {
+        vtrace[v].played += sample_count;
+    }
+#endif
     voice_set_mask(d, v, NV_PAVS_VOICE_PAR_OFFSET,
                    NV_PAVS_VOICE_PAR_OFFSET_CBO, cbo);
     return sample_count;
@@ -2000,6 +2163,7 @@ static void vp_stats_frame(MCPXAPUState *d, int voices, int64_t dispatch_ns)
             calls ? 100.0 * (sum.lpf - last.lpf) / calls : 0.0,
             frames ? dispatch_total / 1e3 / frames : 0.0, vp_fast_ram);
 
+    vtrace_log();
     last = sum;
     window_start = now;
     frames = voices_total = 0;
