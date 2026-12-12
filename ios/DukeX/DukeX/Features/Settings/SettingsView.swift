@@ -204,6 +204,14 @@ struct SettingsView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 
+                Toggle(isOn: $store.audioSampleClockEnabled) {
+                    Label("Audio: Sample Clock Fix", systemImage: "waveform")
+                }
+
+                Text("On: the audio chip's sample counter counts real audio samples, as in current xemu. Fixes sound effects that stop early, like Hunter: The Reckoning's gunshots. Off: the old counter, which ran far too fast. Changes apply on the next launch.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
                 Toggle(isOn: $store.audioQuietVoiceLockEnabled) {
                     Label("Audio: Quiet Voice Lock", systemImage: "speaker.wave.2")
                 }

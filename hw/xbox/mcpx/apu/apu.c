@@ -46,6 +46,16 @@ static void update_irq(MCPXAPUState *d)
     }
 }
 
+static bool apu_sample_clock(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("XEMU_IOS_APU_SAMPLE_CLOCK");
+        on = !(v && v[0] == '0');
+    }
+    return on;
+}
+
 static uint64_t mcpx_apu_read(void *opaque, hwaddr addr, unsigned int size)
 {
     MCPXAPUState *d = opaque;
@@ -53,7 +63,18 @@ static uint64_t mcpx_apu_read(void *opaque, hwaddr addr, unsigned int size)
     uint64_t r = 0;
     switch (addr) {
     case NV_PAPU_XGSCNT:
-        r = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 100; //???
+        /*
+         * Global sample counter: samples the APU has produced. DirectSound
+         * times buffers with it. The old value (virtual ns / 100, ~208x too
+         * fast) made it think one-shot sounds had finished after a few ms
+         * and release them: Hunter's gunshots played 2-25%. Upstream xemu
+         * bff2145fc. XEMU_IOS_APU_SAMPLE_CLOCK=0 restores the old value.
+         */
+        if (apu_sample_clock()) {
+            r = (uint64_t)qatomic_read(&d->ep_frame_div) * NUM_SAMPLES_PER_FRAME;
+        } else {
+            r = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 100;
+        }
         break;
     default:
         if (addr < 0x20000) {

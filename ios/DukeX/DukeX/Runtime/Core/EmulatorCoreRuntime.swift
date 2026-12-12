@@ -765,6 +765,8 @@ final class EmulatorCoreRuntime: ObservableObject {
             UserDefaults.standard.object(forKey: EmulatorFileStore.audioFastRamEnabledKey) as? Bool ?? true
         let audioQuietVoiceLock =
             UserDefaults.standard.object(forKey: EmulatorFileStore.audioQuietVoiceLockEnabledKey) as? Bool ?? true
+        let audioSampleClock =
+            UserDefaults.standard.object(forKey: EmulatorFileStore.audioSampleClockEnabledKey) as? Bool ?? true
         let spinYield =
             UserDefaults.standard.object(forKey: EmulatorFileStore.spinYieldEnabledKey) as? Bool ?? true
         let hardFPU =
@@ -836,6 +838,7 @@ final class EmulatorCoreRuntime: ObservableObject {
             ("XEMU_IOS_AUDIO_FAST_RAM", audioFastRam ? "1" : "0"),
             // On (default) = the voice lock does not wake the APU thread
             ("XEMU_IOS_VOICE_LOCK_SIGNAL", audioQuietVoiceLock ? "0" : "1"),
+            ("XEMU_IOS_APU_SAMPLE_CLOCK", audioSampleClock ? "1" : "0"),
             ("XEMU_IOS_SPIN_YIELD", spinYield ? "1" : "0"),
             ("XEMU_IOS_PRESENT_UNLOCKED", presentUnlocked ? "1" : "0"),
             ("XEMU_IOS_PRESENT_ON_CHANGE", presentOnChange ? "1" : "0"),

@@ -164,6 +164,11 @@ final class EmulatorFileStore: ObservableObject {
             UserDefaults.standard.set(audioDSPEnabled, forKey: Self.audioDSPEnabledKey)
         }
     }
+    @Published var audioSampleClockEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(audioSampleClockEnabled, forKey: Self.audioSampleClockEnabledKey)
+        }
+    }
     @Published var audioQuietVoiceLockEnabled: Bool {
         didSet {
             UserDefaults.standard.set(audioQuietVoiceLockEnabled, forKey: Self.audioQuietVoiceLockEnabledKey)
@@ -349,6 +354,7 @@ final class EmulatorFileStore: ObservableObject {
     static let tcgProfileEnabledKey = "DukeXTCGProfileEnabled"
     static let audioFastRamEnabledKey = "DukeXAudioFastRamEnabled"
     static let audioQuietVoiceLockEnabledKey = "DukeXAudioQuietVoiceLockEnabled"
+    static let audioSampleClockEnabledKey = "DukeXAudioSampleClockEnabled"
     static let audioDSPEnabledKey = "DukeXAudioDSPEnabled"
     static let spinYieldEnabledKey = "DukeXSpinYieldEnabled"
     static let presentOnChangeEnabledKey = "DukeXPresentOnChangeEnabled"
@@ -536,6 +542,7 @@ final class EmulatorFileStore: ObservableObject {
         tcgProfileEnabled = UserDefaults.standard.bool(forKey: Self.tcgProfileEnabledKey)
         audioFastRamEnabled = UserDefaults.standard.object(forKey: Self.audioFastRamEnabledKey) as? Bool ?? true
         audioQuietVoiceLockEnabled = UserDefaults.standard.object(forKey: Self.audioQuietVoiceLockEnabledKey) as? Bool ?? true
+        audioSampleClockEnabled = UserDefaults.standard.object(forKey: Self.audioSampleClockEnabledKey) as? Bool ?? true
         audioDSPEnabled = UserDefaults.standard.bool(forKey: Self.audioDSPEnabledKey)
         spinYieldEnabled = UserDefaults.standard.object(forKey: Self.spinYieldEnabledKey) as? Bool ?? true
         presentOnChangeEnabled = UserDefaults.standard.object(forKey: Self.presentOnChangeEnabledKey) as? Bool ?? true
