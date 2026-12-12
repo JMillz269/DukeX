@@ -244,6 +244,13 @@ typedef struct GpuProf {
 
 struct MtlBackend {
     struct GpuProf *prof;
+    /*
+     * GPU busy time is the union of command buffer GPU spans: they overlap
+     * (the next one starts while this one finishes), so a plain sum counted
+     * time twice and read over 100%.
+     */
+    pthread_mutex_t gpu_lock;
+    double gpu_last_end;
     bool fold_clears;
     unsigned int submit_draws, draws_since_submit, submits;
     bool defer_submit;
@@ -735,10 +742,14 @@ void mtl_backend_flush(MtlBackend *backend)
         if (backend->commands) {
             MtlBackend *owner = backend;
             [backend->commands addCompletedHandler:^(id<MTLCommandBuffer> cb) {
-                double busy = cb.GPUEndTime - cb.GPUStartTime;
-                if (busy > 0) {
+                double start = cb.GPUStartTime, end = cb.GPUEndTime;
+                pthread_mutex_lock(&owner->gpu_lock);
+                start = MAX(start, owner->gpu_last_end);
+                owner->gpu_last_end = MAX(owner->gpu_last_end, end);
+                pthread_mutex_unlock(&owner->gpu_lock);
+                if (end > start) {
                     __atomic_fetch_add(&owner->gpu_ns,
-                                       (uint64_t)(busy * 1e9),
+                                       (uint64_t)((end - start) * 1e9),
                                        __ATOMIC_RELAXED);
                 }
             }];
@@ -911,6 +922,7 @@ MtlBackend *mtl_backend_create(void *metal_layer, void *vram, size_t vram_size,
         }
 
         MtlBackend *backend = calloc(1, sizeof(*backend));
+        pthread_mutex_init(&backend->gpu_lock, NULL);
         backend->layer = [layer retain];
         /* Only ever rendered to: lets the drawable stay compressed */
         layer.framebufferOnly = YES;

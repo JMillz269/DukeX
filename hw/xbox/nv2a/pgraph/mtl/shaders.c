@@ -56,8 +56,19 @@ typedef struct CompileJob {
     char *error;
 } CompileJob;
 
+#define MAX_COMPILER_THREADS 4
+
+/*
+ * Background shader and pipeline builds. Several threads take jobs from one
+ * queue: a new area can bring dozens of new shaders at once, and their
+ * draws are skipped until each is built, so building them one at a time
+ * made models drop out for seconds (log 196d4b77). Jobs are independent;
+ * glslang (after its process init), SPIRV-Cross contexts and MTLDevice
+ * compiles are all thread-safe.
+ */
 struct MtlCompiler {
-    QemuThread thread;
+    QemuThread threads[MAX_COMPILER_THREADS];
+    int num_threads;
     GAsyncQueue *jobs;
     GAsyncQueue *done;
 };
@@ -104,12 +115,24 @@ void pgraph_mtl_init_shaders(PGRAPHState *pg)
         MtlCompiler *compiler = g_new0(MtlCompiler, 1);
         compiler->jobs = g_async_queue_new();
         compiler->done = g_async_queue_new();
-        qemu_thread_create(&compiler->thread, "mtl_compiler", compiler_thread,
-                           compiler, QEMU_THREAD_JOINABLE);
+        const char *threads = getenv("XEMU_IOS_SHADER_THREADS");
+        compiler->num_threads = threads ? atoi(threads) : 3;
+        compiler->num_threads =
+            MAX(1, MIN(compiler->num_threads, MAX_COMPILER_THREADS));
+        for (int i = 0; i < compiler->num_threads; i++) {
+            qemu_thread_create(&compiler->threads[i], "mtl_compiler",
+                               compiler_thread, compiler,
+                               QEMU_THREAD_JOINABLE);
+        }
         r->compiler = compiler;
     }
-    fprintf(stderr, "xemu_ios: metal: shader builds %s\n",
-            r->compiler ? "on a background thread" : "on the PFIFO thread");
+    if (r->compiler) {
+        fprintf(stderr, "xemu_ios: metal: shader builds on %d background "
+                "thread(s)\n", r->compiler->num_threads);
+    } else {
+        fprintf(stderr, "xemu_ios: metal: shader builds on the PFIFO "
+                "thread\n");
+    }
 }
 
 void pgraph_mtl_finalize_shaders(PGRAPHState *pg)
@@ -299,11 +322,15 @@ void pgraph_mtl_stop_compiler(PGRAPHState *pg)
     if (!compiler) {
         return;
     }
-    /* Queued work finishes first: the stop job is last in line */
-    CompileJob *stop = g_new0(CompileJob, 1);
-    stop->kind = JOB_STOP;
-    g_async_queue_push(compiler->jobs, stop);
-    qemu_thread_join(&compiler->thread);
+    /* Queued work finishes first: the stop jobs are last in line */
+    for (int i = 0; i < compiler->num_threads; i++) {
+        CompileJob *stop = g_new0(CompileJob, 1);
+        stop->kind = JOB_STOP;
+        g_async_queue_push(compiler->jobs, stop);
+    }
+    for (int i = 0; i < compiler->num_threads; i++) {
+        qemu_thread_join(&compiler->threads[i]);
+    }
 
     pgraph_mtl_collect_compiled(r);
     r->compiler = NULL;
