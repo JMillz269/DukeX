@@ -254,6 +254,18 @@ struct MtlBackend {
     bool fold_clears;
     /* Present at this CACurrentMediaTime (0: as soon as rendered); one use */
     double present_at;
+
+    /*
+     * Late presents: the frame is copied into one of these on the GPU, and
+     * only once that copy is done is a drawable taken and drawn into, on
+     * drawable_queue. A drawable is then held for the short present pass
+     * plus the time iOS keeps it, not for the whole frame's GPU work too.
+     */
+    id<MTLTexture> late_textures[3];
+    unsigned int late_next;
+    uint64_t late_seq;     /* Latest late present queued (atomic) */
+    unsigned int late_skipped, late_presented; /* atomic */
+    bool (*tick_source)(double now, double min_ahead, double *tick);
     unsigned int submit_draws, draws_since_submit, submits;
     bool defer_submit;
     CAMetalLayer *layer;
@@ -1094,6 +1106,9 @@ void mtl_backend_destroy(MtlBackend *backend)
     }
     for (int i = 0; i <= MTL_SAMPLER_CUBE; i++) {
         [backend->dummy_textures[i] release];
+    }
+    for (int i = 0; i < 3; i++) {
+        [backend->late_textures[i] release];
     }
     [backend->dummy_sampler release];
     [backend->ring release];
@@ -2503,6 +2518,171 @@ bool mtl_backend_present_drawable(MtlBackend *backend, void *handle,
          * renderer does (the caller does it). With frame ahead, only the end
          * of a guest frame waits.
          */
+        mtl_backend_flush(backend);
+        *wait_for_gpu = !backend->frame_ahead;
+        return true;
+    }
+}
+
+void mtl_backend_set_tick_source(MtlBackend *backend,
+                                 bool (*source)(double now, double min_ahead,
+                                                double *tick))
+{
+    backend->tick_source = source;
+}
+
+void mtl_backend_take_late_stats(MtlBackend *backend, unsigned int *presented,
+                                 unsigned int *skipped)
+{
+    *presented = __atomic_exchange_n(&backend->late_presented, 0,
+                                     __ATOMIC_RELAXED);
+    *skipped = __atomic_exchange_n(&backend->late_skipped, 0,
+                                   __ATOMIC_RELAXED);
+}
+
+static void count_gpu_time(MtlBackend *owner, id<MTLCommandBuffer> cb)
+{
+    double start = cb.GPUStartTime, end = cb.GPUEndTime;
+    pthread_mutex_lock(&owner->gpu_lock);
+    start = MAX(start, owner->gpu_last_end);
+    owner->gpu_last_end = MAX(owner->gpu_last_end, end);
+    pthread_mutex_unlock(&owner->gpu_lock);
+    if (end > start) {
+        __atomic_fetch_add(&owner->gpu_ns, (uint64_t)((end - start) * 1e9),
+                           __ATOMIC_RELAXED);
+    }
+}
+
+/* On drawable_queue, once the frame's copy has finished on the GPU */
+static void late_present_now(MtlBackend *backend, id<MTLTexture> frame,
+                             float aspect, const double *region,
+                             uint64_t seq)
+{
+    @autoreleasepool {
+        /* A newer frame is on its way: show that one instead */
+        if (__atomic_load_n(&backend->late_seq, __ATOMIC_RELAXED) != seq) {
+            __atomic_fetch_add(&backend->late_skipped, 1, __ATOMIC_RELAXED);
+            return;
+        }
+
+        pthread_mutex_lock(&backend->drawable_lock);
+        CAMetalLayer *layer = [backend->layer retain];
+        pthread_mutex_unlock(&backend->drawable_lock);
+        /* May wait for iOS to hand one back: this queue, not the GPU thread */
+        id<CAMetalDrawable> drawable = layer ? [layer nextDrawable] : nil;
+        [layer release];
+        if (!drawable) {
+            __atomic_fetch_add(&backend->late_skipped, 1, __ATOMIC_RELAXED);
+            return;
+        }
+
+        id<MTLTexture> target = drawable.texture;
+        MTLRenderPassDescriptor *pass =
+            [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = target;
+        pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+
+        id<MTLCommandBuffer> commands = [backend->queue commandBuffer];
+        id<MTLRenderCommandEncoder> encoder =
+            [commands renderCommandEncoderWithDescriptor:pass];
+        if (frame) {
+            [encoder setViewport:fit_viewport(target.width, target.height,
+                                              aspect, region)];
+            [encoder setRenderPipelineState:backend->display_pipeline];
+            [encoder setFragmentTexture:frame atIndex:0];
+            [encoder drawPrimitives:MTLPrimitiveTypeTriangle
+                        vertexStart:0
+                        vertexCount:3];
+        }
+        [encoder endEncoding];
+
+        [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
+            note_presented(backend, shown.presentedTime);
+        }];
+        double tick;
+        if (backend->tick_source &&
+            backend->tick_source(CACurrentMediaTime(), 0.002, &tick)) {
+            [commands presentDrawable:drawable atTime:tick];
+        } else {
+            [commands presentDrawable:drawable];
+        }
+        MtlBackend *owner = backend;
+        [commands addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+            count_gpu_time(owner, cb);
+        }];
+        [commands commit];
+        __atomic_fetch_add(&backend->late_presented, 1, __ATOMIC_RELAXED);
+    }
+}
+
+bool mtl_backend_present_late(MtlBackend *backend, MtlImage *image,
+                              float aspect, const double *region,
+                              bool *wait_for_gpu)
+{
+    *wait_for_gpu = false;
+
+    @autoreleasepool {
+        id<MTLTexture> frame = nil;
+        end_pass(backend);
+        id<MTLCommandBuffer> commands = open_commands(backend);
+
+        if (image) {
+            id<MTLTexture> source = image->texture;
+            unsigned int slot = backend->late_next;
+            backend->late_next = (slot + 1) % 3;
+            id<MTLTexture> copy = backend->late_textures[slot];
+            if (!copy || copy.width != source.width ||
+                copy.height != source.height ||
+                copy.pixelFormat != source.pixelFormat) {
+                MTLTextureDescriptor *desc = [MTLTextureDescriptor
+                    texture2DDescriptorWithPixelFormat:source.pixelFormat
+                                                 width:source.width
+                                                height:source.height
+                                             mipmapped:NO];
+                desc.usage = MTLTextureUsageShaderRead;
+                desc.storageMode = MTLStorageModePrivate;
+                [copy release];
+                copy = [backend->device newTextureWithDescriptor:desc];
+                backend->late_textures[slot] = copy;
+            }
+            if (!copy) {
+                return false;
+            }
+            /* Ordered after the frame's draws, before anything later */
+            id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
+            [blit copyFromTexture:source
+                      sourceSlice:0
+                      sourceLevel:0
+                     sourceOrigin:MTLOriginMake(0, 0, 0)
+                       sourceSize:MTLSizeMake(source.width, source.height, 1)
+                        toTexture:copy
+                 destinationSlice:0
+                 destinationLevel:0
+                destinationOrigin:MTLOriginMake(0, 0, 0)];
+            [blit endEncoding];
+            frame = [copy retain];
+        }
+
+        uint64_t seq = __atomic_add_fetch(&backend->late_seq, 1,
+                                          __ATOMIC_RELAXED);
+        /* Blocks cannot capture arrays: a struct copy */
+        struct { double v[4]; } area = { { 0, 0, 0, 0 } };
+        bool has_region = region && region[2] > 0.0 && region[3] > 0.0;
+        if (has_region) {
+            memcpy(area.v, region, sizeof(area.v));
+        }
+        MtlBackend *owner = backend;
+        [commands addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+            dispatch_async(owner->drawable_queue, ^{
+                late_present_now(owner, frame, aspect,
+                                 has_region ? area.v : NULL, seq);
+                [frame release];
+            });
+        }];
+
+        /* The CPU still waits for the GPU as before (caller), unless ahead */
         mtl_backend_flush(backend);
         *wait_for_gpu = !backend->frame_ahead;
         return true;

@@ -222,6 +222,7 @@ struct PGRAPHMtlState {
     bool frame_ahead; /* CPU may run one frame ahead of the GPU */
     bool async_drawable; /* never wait in nextDrawable; skip instead */
     bool present_at_vsync; /* present on the app's display link ticks */
+    bool late_present; /* take the drawable after the frame's GPU work */
     bool depth_writeback; /* Depth buffers are written back to video memory */
 
     bool downloads_pending; /* The guest CPU is waiting for one */

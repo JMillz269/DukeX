@@ -337,6 +337,23 @@ void mtl_backend_set_submit(MtlBackend *backend, unsigned int draws,
  * of a pass of their own.
  */
 void mtl_backend_set_fold_clears(MtlBackend *backend, bool fold);
+/*
+ * Present without holding a drawable during the frame's GPU work: the frame
+ * is copied on the GPU, and when that is done a drawable is taken and drawn
+ * on another thread. Newer frames replace ones not shown yet. No video
+ * overlay (use mtl_backend_present_drawable for that). wait_for_gpu as for
+ * mtl_backend_present_drawable.
+ */
+bool mtl_backend_present_late(MtlBackend *backend, MtlImage *image,
+                              float aspect, const double *region,
+                              bool *wait_for_gpu);
+void mtl_backend_take_late_stats(MtlBackend *backend, unsigned int *presented,
+                                 unsigned int *skipped);
+/* Display ticks for paced late presents (NULL: present when drawn) */
+void mtl_backend_set_tick_source(MtlBackend *backend,
+                                 bool (*source)(double now, double min_ahead,
+                                                double *tick));
+
 /* CACurrentMediaTime(), the clock of display link and present times */
 double mtl_backend_media_time(void);
 /* The next present goes on screen at this media time (0 = when rendered) */

@@ -60,6 +60,14 @@ static void pgraph_mtl_log_stats(PGRAPHMtlState *r)
             s->flips ? gpu_ns / 1e6 / s->flips : 0.0);
     MtlShownStats shown;
     mtl_backend_take_shown_stats(r->backend, &shown);
+    unsigned int late_done, late_skipped;
+    mtl_backend_take_late_stats(r->backend, &late_done, &late_skipped);
+    if (r->late_present) {
+        fprintf(stderr,
+                "xemu_ios: metal: late present: presented=%.1f/s "
+                "replaced_or_failed=%.1f/s\n",
+                late_done / seconds, late_skipped / seconds);
+    }
     fprintf(stderr,
             "xemu_ios: metal: on-screen: shown=%.1f/s dropped=%.1f/s "
             "gaps<12ms=%u 12-20=%u 20-28=%u 28-36=%u 36-60=%u 60+=%u "
@@ -491,50 +499,63 @@ static void pgraph_mtl_present(NV2AState *d)
     }
 
     /*
+     * Late present (default): no drawable is taken here at all; the frame
+     * is copied on the GPU and presented from another thread once that is
+     * done. Video overlay frames use the direct path below.
+     */
+    bool video_maybe = (d->pvideo.regs[NV_PVIDEO_BUFFER] &
+                        NV_PVIDEO_BUFFER_0_USE) &&
+                       d->pvideo.regs[NV_PVIDEO_SIZE_IN] != 0xFFFFFFFF;
+    bool late = r->late_present && !video_maybe;
+
+    /*
      * Waiting for a free drawable can take most of a display refresh. The
      * guest CPU reads and writes PGRAPH registers (its vblank interrupt
      * handler does, 60 times a second), so do not hold pg->lock meanwhile.
      * Only this (PFIFO) thread uses the Metal backend and frees surfaces, so
      * nothing it relies on changes while the lock is dropped.
      */
-    if (unlock) {
-        NV2A_PG_RELEASE();
-        qemu_mutex_unlock(&pg->lock);
-    }
-    int64_t acquire_start = g_get_monotonic_time();
-    void *drawable = r->async_drawable ?
-                         mtl_backend_try_acquire_drawable(r->backend) :
-                         mtl_backend_acquire_drawable(r->backend);
-    r->stats.acquire_us += g_get_monotonic_time() - acquire_start;
-    if (unlock) {
-        qemu_mutex_lock(&pg->lock);
-        NV2A_PG_OWNER(3);
-    }
-
-    if (!drawable && r->async_drawable) {
-        /*
-         * iOS has not handed a drawable back yet (it holds them longer
-         * while it composites the layer under the touch skin). Skip this
-         * present rather than stall the GPU thread and the guest with it;
-         * the next request presents, as nothing counts as shown.
-         */
-        r->stats.no_drawable++;
-        r->last_present.valid = false;
-        /* Keep the CPU-waits-for-GPU point of a present (Neroli) */
-        if (!r->frame_ahead) {
-            if (unlock) {
-                NV2A_PG_RELEASE();
-                qemu_mutex_unlock(&pg->lock);
-            }
-            mtl_backend_wait(r->backend);
-            if (unlock) {
-                qemu_mutex_lock(&pg->lock);
-                NV2A_PG_OWNER(3);
-            }
+    void *drawable = NULL;
+    if (!late) {
+        if (unlock) {
+            NV2A_PG_RELEASE();
+            qemu_mutex_unlock(&pg->lock);
         }
-        r->stats.present_us += g_get_monotonic_time() - start;
-        pgraph_mtl_log_stats(r);
-        return;
+        int64_t acquire_start = g_get_monotonic_time();
+        drawable = r->async_drawable ?
+                             mtl_backend_try_acquire_drawable(r->backend) :
+                             mtl_backend_acquire_drawable(r->backend);
+        r->stats.acquire_us += g_get_monotonic_time() - acquire_start;
+        if (unlock) {
+            qemu_mutex_lock(&pg->lock);
+            NV2A_PG_OWNER(3);
+        }
+
+        if (!drawable && r->async_drawable) {
+            /*
+             * iOS has not handed a drawable back yet (it holds them longer
+             * while it composites the layer under the touch skin). Skip this
+             * present rather than stall the GPU thread and the guest with it;
+             * the next request presents, as nothing counts as shown.
+             */
+            r->stats.no_drawable++;
+            r->last_present.valid = false;
+            /* Keep the CPU-waits-for-GPU point of a present (Neroli) */
+            if (!r->frame_ahead) {
+                if (unlock) {
+                    NV2A_PG_RELEASE();
+                    qemu_mutex_unlock(&pg->lock);
+                }
+                mtl_backend_wait(r->backend);
+                if (unlock) {
+                    qemu_mutex_lock(&pg->lock);
+                    NV2A_PG_OWNER(3);
+                }
+            }
+            r->stats.present_us += g_get_monotonic_time() - start;
+            pgraph_mtl_log_stats(r);
+            return;
+        }
     }
 
     MtlSurface *surface = pgraph_mtl_surface_get_within(
@@ -559,7 +580,7 @@ static void pgraph_mtl_present(NV2AState *d)
     display_region(region);
     MtlOverlay overlay;
     bool with_video = video_overlay(d, image, &overlay);
-    if (r->present_at_vsync && drawable) {
+    if (r->present_at_vsync && drawable && !late) {
         /*
          * At the first tick at least 4 ms away: the frame's GPU work is
          * mostly queued already (shown a tick later if it is not done).
@@ -571,10 +592,18 @@ static void pgraph_mtl_present(NV2AState *d)
             r->stats.paced_presents++;
         }
     }
-    if (mtl_backend_present_drawable(r->backend, drawable, image, aspect,
-                                     region[2] > 0.0 ? region : NULL,
-                                     with_video ? &overlay : NULL,
-                                     &wait_for_gpu)) {
+    bool presented;
+    if (late) {
+        presented = mtl_backend_present_late(r->backend, image, aspect,
+                                             region[2] > 0.0 ? region : NULL,
+                                             &wait_for_gpu);
+    } else {
+        presented = mtl_backend_present_drawable(
+            r->backend, drawable, image, aspect,
+            region[2] > 0.0 ? region : NULL, with_video ? &overlay : NULL,
+            &wait_for_gpu);
+    }
+    if (presented) {
         r->stats.presents++;
         r->stats.vram_presents += from_vram;
         r->stats.blank_presents += image == NULL;
@@ -949,7 +978,16 @@ static void pgraph_mtl_init(NV2AState *d, Error **errp)
     mtl_backend_set_submit(backend, 256, defer_submit);
     /* Frame pacing: present on the app's 60 Hz display link ticks */
     const char *pacing = getenv("XEMU_IOS_METAL_PRESENT_AT_VSYNC");
-    r->present_at_vsync = !pacing || strcmp(pacing, "0");
+    /* Off by default: in log c0de70f9 it did not even frames out */
+    r->present_at_vsync = pacing && !strcmp(pacing, "1");
+    mtl_backend_set_tick_source(backend, r->present_at_vsync ?
+                                             xemu_ios_next_display_tick :
+                                             NULL);
+    const char *late_present = getenv("XEMU_IOS_METAL_LATE_PRESENT");
+    r->late_present = !late_present || strcmp(late_present, "0");
+    fprintf(stderr, "xemu_ios: metal: late present: %s\n",
+            r->late_present ? "on (drawable taken after the frame's GPU work)"
+                            : "off");
     fprintf(stderr, "xemu_ios: metal: present pacing: %s\n",
             r->present_at_vsync ? "at 60 Hz display ticks" : "when rendered");
     const char *async_drawable = getenv("XEMU_IOS_METAL_ASYNC_DRAWABLE");

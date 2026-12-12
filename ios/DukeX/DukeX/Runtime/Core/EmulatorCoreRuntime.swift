@@ -750,7 +750,9 @@ final class EmulatorCoreRuntime: ObservableObject {
         let metalFoldClears =
             UserDefaults.standard.object(forKey: EmulatorFileStore.metalFoldClearsEnabledKey) as? Bool ?? true
         let metalEvenPacing =
-            UserDefaults.standard.object(forKey: EmulatorFileStore.metalEvenPacingEnabledKey) as? Bool ?? true
+            UserDefaults.standard.object(forKey: EmulatorFileStore.metalEvenPacingEnabledKey) as? Bool ?? false
+        let metalLatePresent =
+            UserDefaults.standard.object(forKey: EmulatorFileStore.metalLatePresentEnabledKey) as? Bool ?? true
         let metalAsyncDrawable =
             UserDefaults.standard.object(forKey: EmulatorFileStore.metalAsyncDrawableEnabledKey) as? Bool ?? false
         let metalRelaxedMath =
@@ -835,6 +837,7 @@ final class EmulatorCoreRuntime: ObservableObject {
             ("XEMU_IOS_METAL_FOLD_CLEARS", metalFoldClears ? "1" : "0"),
             ("XEMU_IOS_METAL_ASYNC_DRAWABLE", metalAsyncDrawable ? "1" : "0"),
             ("XEMU_IOS_METAL_PRESENT_AT_VSYNC", metalEvenPacing ? "1" : "0"),
+            ("XEMU_IOS_METAL_LATE_PRESENT", metalLatePresent ? "1" : "0"),
             ("XEMU_IOS_METAL_RELAXED_MATH", metalRelaxedMath ? "1" : "0"),
             ("XEMU_IOS_DEPTH_WRITEBACK", depthWriteback ? "1" : "0"),
             ("XEMU_IOS_ASYNC_SHADERS", asyncShaders ? "1" : "0"),

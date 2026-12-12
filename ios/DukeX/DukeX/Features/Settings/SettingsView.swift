@@ -169,12 +169,21 @@ struct SettingsView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 
+                Toggle(isOn: $store.metalLatePresentEnabled) {
+                    Label("Metal: Present After the Frame", systemImage: "square.stack.3d.forward.dottedline")
+                }
+                .disabled(!store.metalRendererEnabled)
+
+                Text("On (default): the screen image is only taken from iOS once the frame has finished on the GPU, and drawn from another thread. Each one is then held for much less time, which matters when iOS combines the game with the on-screen controls. Off: the old way. Changes apply on the next launch.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
                 Toggle(isOn: $store.metalEvenPacingEnabled) {
                     Label("Metal: Even Frame Pacing", systemImage: "waveform.path")
                 }
                 .disabled(!store.metalRendererEnabled)
 
-                Text("On: each frame is presented on a 60 Hz display tick. While you touch the screen iOS runs it at 120 Hz, and without this frames are shown for uneven lengths of time, which looks like stutter. Needs Hold 60 Hz Refresh on. Changes apply on the next launch.")
+                Text("Off by default (it did not help). On: each frame is presented on a 60 Hz display tick; needs Hold 60 Hz Refresh on. Changes apply on the next launch.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 
