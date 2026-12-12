@@ -2201,10 +2201,22 @@ static float env_float(const char *name, float fallback, float min, float max)
     return value < min ? min : value > max ? max : value;
 }
 
-/* Same framing as the Vulkan presenter. An aspect of 0 stretches. */
+/*
+ * Same framing as the Vulkan presenter. An aspect of 0 stretches. With a
+ * region, the framing is done inside that part of the target, the same as
+ * it was when the layer itself was sized to it.
+ */
 static MTLViewport fit_viewport(double target_width, double target_height,
-                                float aspect)
+                                float aspect, const double *region)
 {
+    double origin_x = 0.0, origin_y = 0.0;
+    if (region && region[2] > 0.0 && region[3] > 0.0) {
+        origin_x = region[0] * target_width;
+        origin_y = region[1] * target_height;
+        target_width *= region[2];
+        target_height *= region[3];
+    }
+
     bool landscape = target_width >= target_height;
     float scale = env_float(landscape ? "XEMU_IOS_PRESENTER_LANDSCAPE_SCALE" :
                                         "XEMU_IOS_PRESENTER_PORTRAIT_SCALE",
@@ -2226,8 +2238,8 @@ static MTLViewport fit_viewport(double target_width, double target_height,
     }
 
     MTLViewport viewport = {
-        (target_width - width) * align_x,
-        (target_height - height) * align_y,
+        origin_x + (target_width - width) * align_x,
+        origin_y + (target_height - height) * align_y,
         width, height, 0.0, 1.0,
     };
     return viewport;
@@ -2279,6 +2291,7 @@ typedef struct OverlayParams {
 
 bool mtl_backend_present_drawable(MtlBackend *backend, void *handle,
                                   MtlImage *image, float aspect,
+                                  const double *region,
                                   const MtlOverlay *overlay,
                                   bool *wait_for_gpu)
 {
@@ -2306,7 +2319,7 @@ bool mtl_backend_present_drawable(MtlBackend *backend, void *handle,
 
         if (image) {
             [encoder setViewport:fit_viewport(target.width, target.height,
-                                              aspect)];
+                                              aspect, region)];
             if (overlay && overlay->video && backend->overlay_pipeline) {
                 OverlayParams params = {
                     .in_pos = { overlay->in_pos[0], overlay->in_pos[1] },
@@ -2354,7 +2367,7 @@ bool mtl_backend_present(MtlBackend *backend, MtlImage *image, float aspect)
     bool wait_for_gpu;
     bool ok = mtl_backend_present_drawable(
         backend, mtl_backend_acquire_drawable(backend), image, aspect, NULL,
-        &wait_for_gpu);
+        NULL, &wait_for_gpu);
     if (wait_for_gpu) {
         mtl_backend_wait(backend);
     }

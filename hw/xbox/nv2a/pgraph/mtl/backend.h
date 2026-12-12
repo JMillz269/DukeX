@@ -372,8 +372,13 @@ typedef struct MtlOverlay {
     float key_levels[3];   /* the frame's levels per channel, e.g. 31,63,31 */
 } MtlOverlay;
 
+/*
+ * region: x, y, width, height of the area to show the image in, as fractions
+ * of the drawable (from the top left), or NULL for the whole drawable.
+ */
 bool mtl_backend_present_drawable(MtlBackend *backend, void *drawable,
                                   MtlImage *image, float aspect,
+                                  const double *region,
                                   const MtlOverlay *overlay,
                                   bool *wait_for_gpu);
 
