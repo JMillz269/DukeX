@@ -56,6 +56,19 @@ void xemu_ios_set_display_fit(int mode);
  */
 float xemu_ios_display_aspect(unsigned int width, unsigned int height);
 
+/*
+ * Part of the drawable the game is shown in, as fractions of its size (from
+ * the top left), for a game area smaller than the screen such as a touch
+ * controller skin's screen. The layer stays full-screen so iOS can show it
+ * without compositing it into a smaller view. A width or height of 0 means
+ * the whole drawable. Called by the app at any time.
+ */
+void xemu_ios_set_display_region(float x, float y, float width, float height);
+/* The region in pixels of a target_width x target_height drawable, if set */
+bool xemu_ios_display_region(double target_width, double target_height,
+                             double *x, double *y, double *width,
+                             double *height);
+
 #ifdef __cplusplus
 }
 #endif

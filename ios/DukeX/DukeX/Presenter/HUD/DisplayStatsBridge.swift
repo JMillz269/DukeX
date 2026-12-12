@@ -1,4 +1,5 @@
 import Darwin
+import CoreGraphics
 import Foundation
 
 final class XemuDisplayStatsBridge {
@@ -48,6 +49,8 @@ final class XemuDisplayFramingBridge {
     static let shared = XemuDisplayFramingBridge()
 
     private typealias SetMode = @convention(c) (CInt) -> Void
+    private typealias SetRegion = @convention(c) (Float, Float, Float, Float) -> Void
+    private var setRegion: SetRegion?
     private var setAspect: SetMode?
     private var setFit: SetMode?
     private var setConsoleVideoMode: SetMode?
@@ -65,6 +68,43 @@ final class XemuDisplayFramingBridge {
         setConsoleVideoMode?(ConsoleVideoMode.current.coreValue)
     }
 
+    /*
+     * Where the game is drawn inside the full-screen layer, as fractions of
+     * the layer (top left origin); nil for the whole layer.
+     */
+    func setDisplayRegion(_ region: CGRect?) {
+        desiredRegion = region
+        pushRegion()
+    }
+
+    private var desiredRegion: CGRect?
+    private var regionRetryScheduled = false
+
+    /* The presenter lays out before the core is loaded: retry until it is. */
+    private func pushRegion() {
+        if setRegion == nil {
+            resolve()
+        }
+        guard let setRegion else {
+            // A core that is not loaded yet starts with the whole layer
+            if desiredRegion != nil, !regionRetryScheduled {
+                regionRetryScheduled = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                    self?.regionRetryScheduled = false
+                    self?.pushRegion()
+                }
+            }
+            return
+        }
+        let region = desiredRegion
+        if let region, region.width > 0, region.height > 0 {
+            setRegion(Float(region.minX), Float(region.minY),
+                      Float(region.width), Float(region.height))
+        } else {
+            setRegion(0, 0, 0, 0)
+        }
+    }
+
     private func resolve() {
         guard let frameworksURL = Bundle.main.privateFrameworksURL else {
             return
@@ -80,6 +120,9 @@ final class XemuDisplayFramingBridge {
 
         setAspect = unsafeBitCast(aspectSymbol, to: SetMode.self)
         setFit = unsafeBitCast(fitSymbol, to: SetMode.self)
+        if let regionSymbol = dlsym(handle, "xemu_ios_set_display_region") {
+            setRegion = unsafeBitCast(regionSymbol, to: SetRegion.self)
+        }
         if let videoModeSymbol = dlsym(handle, "xemu_ios_set_console_video_mode") {
             setConsoleVideoMode = unsafeBitCast(videoModeSymbol, to: SetMode.self)
         }

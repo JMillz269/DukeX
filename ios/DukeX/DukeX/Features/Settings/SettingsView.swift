@@ -84,6 +84,14 @@ struct SettingsView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 
+                Toggle(isOn: $store.displayFullScreenLayerEnabled) {
+                    Label("Full-Screen Game Layer", systemImage: "rectangle.inset.filled")
+                }
+
+                Text("On: with on-screen controls, the game layer still covers the whole screen and the game is drawn into the controls' screen area. This lets iOS show frames sooner. Off: the layer is shrunk to that area (the old behavior). Applies the next time the screen layout changes, such as on rotation.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
                 Toggle(isOn: $store.metalHUDEnabled) {
                     Label("Metal HUD", systemImage: "gauge.with.dots.needle.67percent")
                 }
@@ -158,7 +166,7 @@ struct SettingsView: View {
                 }
                 .disabled(!store.metalRendererEnabled)
 
-                Text("On: the next screen image is fetched ahead of time, and if iOS has none free yet that screen update is skipped instead of stalling the emulator (this happened with on-screen controls). Off: wait for each one. Changes apply on the next launch.")
+                Text("Off (default): wait for iOS to hand back each screen image. On: fetch it ahead of time and skip that screen update if none is free yet; the game never waits, but skipped updates can look like stutter. Changes apply on the next launch.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 

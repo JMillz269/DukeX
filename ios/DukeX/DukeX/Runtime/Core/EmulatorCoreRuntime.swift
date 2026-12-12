@@ -750,7 +750,7 @@ final class EmulatorCoreRuntime: ObservableObject {
         let metalFoldClears =
             UserDefaults.standard.object(forKey: EmulatorFileStore.metalFoldClearsEnabledKey) as? Bool ?? true
         let metalAsyncDrawable =
-            UserDefaults.standard.object(forKey: EmulatorFileStore.metalAsyncDrawableEnabledKey) as? Bool ?? true
+            UserDefaults.standard.object(forKey: EmulatorFileStore.metalAsyncDrawableEnabledKey) as? Bool ?? false
         let metalRelaxedMath =
             UserDefaults.standard.object(forKey: EmulatorFileStore.metalRelaxedMathEnabledKey) as? Bool ?? true
         let asyncShaders =

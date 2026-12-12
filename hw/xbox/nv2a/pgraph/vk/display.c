@@ -1168,7 +1168,14 @@ static float ios_presenter_aspect_ratio(PGRAPHVkDisplayState *d)
 
 static VkRect2D ios_presenter_fit_rect(PGRAPHVkDisplayState *d)
 {
-    const bool landscape = d->swapchain_extent.width >= d->swapchain_extent.height;
+    /* The app's touch skin screen area, if any; framing is done inside it */
+    double area_x = 0.0, area_y = 0.0;
+    double area_w = d->swapchain_extent.width;
+    double area_h = d->swapchain_extent.height;
+    xemu_ios_display_region(d->swapchain_extent.width,
+                            d->swapchain_extent.height, &area_x, &area_y,
+                            &area_w, &area_h);
+    const bool landscape = area_w >= area_h;
     const float scale = landscape ?
         ios_presenter_env_float("XEMU_IOS_PRESENTER_LANDSCAPE_SCALE",
                                 0.96f, 0.1f, 1.0f) :
@@ -1185,8 +1192,8 @@ static VkRect2D ios_presenter_fit_rect(PGRAPHVkDisplayState *d)
         ios_presenter_env_float("XEMU_IOS_PRESENTER_PORTRAIT_ALIGN_Y",
                                 0.5f, 0.0f, 1.0f);
     const float src_aspect = ios_presenter_aspect_ratio(d);
-    const float max_width = (float)d->swapchain_extent.width * scale;
-    const float max_height = (float)d->swapchain_extent.height * scale;
+    const float max_width = (float)area_w * scale;
+    const float max_height = (float)area_h * scale;
     float fit_width = max_width;
     float fit_height = src_aspect > 0.0f ? max_width / src_aspect : max_height;
 
@@ -1197,8 +1204,8 @@ static VkRect2D ios_presenter_fit_rect(PGRAPHVkDisplayState *d)
 
     VkRect2D rect = {
         .offset = {
-            .x = (int32_t)(((float)d->swapchain_extent.width - fit_width) * align_x),
-            .y = (int32_t)(((float)d->swapchain_extent.height - fit_height) * align_y),
+            .x = (int32_t)(area_x + ((float)area_w - fit_width) * align_x),
+            .y = (int32_t)(area_y + ((float)area_h - fit_height) * align_y),
         },
         .extent = {
             .width = MAX(1, (uint32_t)lroundf(fit_width)),

@@ -169,6 +169,11 @@ final class EmulatorFileStore: ObservableObject {
             UserDefaults.standard.set(audioDSPEnabled, forKey: Self.audioDSPEnabledKey)
         }
     }
+    @Published var displayFullScreenLayerEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(displayFullScreenLayerEnabled, forKey: Self.displayFullScreenLayerEnabledKey)
+        }
+    }
     @Published var audioSampleClockEnabled: Bool {
         didSet {
             UserDefaults.standard.set(audioSampleClockEnabled, forKey: Self.audioSampleClockEnabledKey)
@@ -360,6 +365,7 @@ final class EmulatorFileStore: ObservableObject {
     static let audioFastRamEnabledKey = "DukeXAudioFastRamEnabled"
     static let audioQuietVoiceLockEnabledKey = "DukeXAudioQuietVoiceLockEnabled"
     static let audioSampleClockEnabledKey = "DukeXAudioSampleClockEnabled"
+    static let displayFullScreenLayerEnabledKey = "DukeXDisplayFullScreenLayerEnabled"
     static let audioDSPEnabledKey = "DukeXAudioDSPEnabled"
     static let spinYieldEnabledKey = "DukeXSpinYieldEnabled"
     static let presentOnChangeEnabledKey = "DukeXPresentOnChangeEnabled"
@@ -376,7 +382,7 @@ final class EmulatorFileStore: ObservableObject {
     // New key: the first version defaulted to on, and runs hotter
     static let metalDeferSubmitEnabledKey = "DukeXMetalDeferSubmitEnabled2"
     static let metalFoldClearsEnabledKey = "DukeXMetalFoldClearsEnabled"
-    static let metalAsyncDrawableEnabledKey = "DukeXMetalAsyncDrawableEnabled"
+    static let metalAsyncDrawableEnabledKey = "DukeXMetalAsyncDrawableEnabled2"
     static let metalRelaxedMathEnabledKey = "DukeXMetalRelaxedMathEnabled"
     static let asyncShadersEnabledKey = "DukeXAsyncShadersEnabled"
     static let depthWritebackEnabledKey = "DukeXDepthWritebackEnabled"
@@ -549,6 +555,7 @@ final class EmulatorFileStore: ObservableObject {
         audioFastRamEnabled = UserDefaults.standard.object(forKey: Self.audioFastRamEnabledKey) as? Bool ?? true
         audioQuietVoiceLockEnabled = UserDefaults.standard.object(forKey: Self.audioQuietVoiceLockEnabledKey) as? Bool ?? true
         audioSampleClockEnabled = UserDefaults.standard.object(forKey: Self.audioSampleClockEnabledKey) as? Bool ?? true
+        displayFullScreenLayerEnabled = UserDefaults.standard.object(forKey: Self.displayFullScreenLayerEnabledKey) as? Bool ?? true
         audioDSPEnabled = UserDefaults.standard.bool(forKey: Self.audioDSPEnabledKey)
         spinYieldEnabled = UserDefaults.standard.object(forKey: Self.spinYieldEnabledKey) as? Bool ?? true
         presentOnChangeEnabled = UserDefaults.standard.object(forKey: Self.presentOnChangeEnabledKey) as? Bool ?? true
@@ -564,7 +571,7 @@ final class EmulatorFileStore: ObservableObject {
         metalKeepDepthEnabled = UserDefaults.standard.object(forKey: Self.metalKeepDepthEnabledKey) as? Bool ?? true
         metalDeferSubmitEnabled = UserDefaults.standard.object(forKey: Self.metalDeferSubmitEnabledKey) as? Bool ?? false
         metalFoldClearsEnabled = UserDefaults.standard.object(forKey: Self.metalFoldClearsEnabledKey) as? Bool ?? true
-        metalAsyncDrawableEnabled = UserDefaults.standard.object(forKey: Self.metalAsyncDrawableEnabledKey) as? Bool ?? true
+        metalAsyncDrawableEnabled = UserDefaults.standard.object(forKey: Self.metalAsyncDrawableEnabledKey) as? Bool ?? false
         metalRelaxedMathEnabled = UserDefaults.standard.object(forKey: Self.metalRelaxedMathEnabledKey) as? Bool ?? true
         asyncShadersEnabled = UserDefaults.standard.object(forKey: Self.asyncShadersEnabledKey) as? Bool ?? true
         depthWritebackEnabled = UserDefaults.standard.object(forKey: Self.depthWritebackEnabledKey) as? Bool ?? true

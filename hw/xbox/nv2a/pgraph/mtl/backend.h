@@ -378,8 +378,13 @@ typedef struct MtlOverlay {
  */
 void *mtl_backend_try_acquire_drawable(MtlBackend *backend);
 
+/*
+ * region: x, y, width, height of the area to show the image in, as fractions
+ * of the drawable (from the top left), or NULL for the whole drawable.
+ */
 bool mtl_backend_present_drawable(MtlBackend *backend, void *drawable,
                                   MtlImage *image, float aspect,
+                                  const double *region,
                                   const MtlOverlay *overlay,
                                   bool *wait_for_gpu);
 

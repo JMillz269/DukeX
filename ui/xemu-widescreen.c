@@ -24,6 +24,7 @@
 
 #include "xemu-widescreen.h"
 
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -121,4 +122,59 @@ float xemu_ios_display_aspect(unsigned int width, unsigned int height)
         break;
     }
     return xemu_get_widescreen() ? 16.0f / 9.0f : 4.0f / 3.0f;
+}
+
+/*
+ * Game region within the drawable, in units of 1/65536 of its size. Position
+ * and size are separate atomics; a reader may pair an old position with a
+ * new size for one frame, which only shows for that frame.
+ */
+static uint64_t g_region_pos; /* x << 32 | y */
+static uint64_t g_region_size; /* w << 32 | h, 0 = the whole drawable */
+
+static uint32_t region_unit(float v)
+{
+    if (!(v > 0.0f)) {
+        return 0;
+    }
+    return v >= 1.0f ? 65536u : (uint32_t)(v * 65536.0f + 0.5f);
+}
+
+void xemu_ios_set_display_region(float x, float y, float width, float height)
+{
+    if (!(width > 0.0f) || !(height > 0.0f)) {
+        __atomic_store_n(&g_region_size, 0, __ATOMIC_RELAXED);
+        return;
+    }
+    uint64_t pos = (uint64_t)region_unit(x) << 32 | region_unit(y);
+    uint64_t size = (uint64_t)region_unit(width) << 32 | region_unit(height);
+    __atomic_store_n(&g_region_pos, pos, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_region_size, size, __ATOMIC_RELAXED);
+}
+
+bool xemu_ios_display_region(double target_width, double target_height,
+                             double *x, double *y, double *width,
+                             double *height)
+{
+    uint64_t size = __atomic_load_n(&g_region_size, __ATOMIC_RELAXED);
+    uint64_t pos = __atomic_load_n(&g_region_pos, __ATOMIC_RELAXED);
+    double w = (double)(uint32_t)(size >> 32) / 65536.0;
+    double h = (double)(uint32_t)size / 65536.0;
+    double px = (double)(uint32_t)(pos >> 32) / 65536.0;
+    double py = (double)(uint32_t)pos / 65536.0;
+
+    if (!size || w <= 0.0 || h <= 0.0) {
+        return false;
+    }
+    /* Keep it inside the drawable */
+    w = w > 1.0 ? 1.0 : w;
+    h = h > 1.0 ? 1.0 : h;
+    px = px + w > 1.0 ? 1.0 - w : px;
+    py = py + h > 1.0 ? 1.0 - h : py;
+
+    *x = px * target_width;
+    *y = py * target_height;
+    *width = w * target_width;
+    *height = h * target_height;
+    return true;
 }
