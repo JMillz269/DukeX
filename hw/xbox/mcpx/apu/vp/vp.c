@@ -199,6 +199,9 @@ typedef struct VoiceTrace {
     int64_t on_ns, release_ns;
     uint64_t played; /* samples consumed from the buffer */
     uint32_t ebo, fmt, pitch;
+    /* Amplitude envelope: VOICE_ON start state, config, and at release */
+    uint32_t on_arg, env0, enva, ea_rr;
+    uint32_t rel_state, rel_count, rel_cbo, rel_played;
     bool active;
 } VoiceTrace;
 
@@ -255,7 +258,32 @@ static void vtrace_start(MCPXAPUState *d, uint16_t v)
     t->fmt = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT, 0xFFFFFFFF);
     t->pitch = voice_get_mask(d, v, NV_PAVS_VOICE_TAR_PITCH_LINK,
                               NV_PAVS_VOICE_TAR_PITCH_LINK_PITCH);
+    t->env0 = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_ENV0, 0xFFFFFFFF);
+    t->enva = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_ENVA, 0xFFFFFFFF);
+    t->ea_rr = voice_get_mask(d, v, NV_PAVS_VOICE_TAR_LFO_ENV,
+                              NV_PAVS_VOICE_TAR_LFO_ENV_EA_RELEASERATE);
     t->active = true;
+}
+
+/* Before VOICE_RELEASE changes the envelope */
+static void vtrace_release(MCPXAPUState *d, uint16_t v)
+{
+    if (!vtrace_on() || v >= MCPX_HW_MAX_VOICES || !vtrace[v].active ||
+        vtrace[v].release_ns) {
+        return;
+    }
+    VoiceTrace *t = &vtrace[v];
+    t->release_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    t->rel_state = voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE,
+                                  NV_PAVS_VOICE_PAR_STATE_EACUR);
+    t->rel_count = voice_get_mask(d, v, NV_PAVS_VOICE_CUR_ECNT,
+                                  NV_PAVS_VOICE_CUR_ECNT_EACOUNT);
+    t->rel_cbo = voice_get_mask(d, v, NV_PAVS_VOICE_PAR_OFFSET,
+                                NV_PAVS_VOICE_PAR_OFFSET_CBO);
+    t->rel_played = t->played;
+    /* The release rate in effect now, possibly set after VOICE_ON */
+    t->ea_rr = voice_get_mask(d, v, NV_PAVS_VOICE_TAR_LFO_ENV,
+                              NV_PAVS_VOICE_TAR_LFO_ENV_EA_RELEASERATE);
 }
 
 static void vtrace_end(MCPXAPUState *d, uint16_t v, int reason)
@@ -286,15 +314,25 @@ static void vtrace_end(MCPXAPUState *d, uint16_t v, int reason)
     fprintf(stderr,
             "xemu_ios: voice: v=%u ended %s after %.0fms%s%.0fms played=%"
             PRIu64 "/%" PRIu64 " (%.0f%%) cs=%u ss=%u spb=%u stereo=%u "
-            "pitch=0x%04x\n",
+            "pitch=0x%04x | on_ea=%u delay=%u attack=%u hold=%u decay=%u "
+            "sustain=%u release=%u | at_release ea=%u count=%u cbo=%u "
+            "played=%u\n",
             v, vend_names[reason], (now - t->on_ns) / 1e6,
-            t->release_ns ? " release_at=" : "",
+            t->release_ns ? " release_at=" : " no_release=",
             t->release_ns ? (t->release_ns - t->on_ns) / 1e6 : 0.0,
             t->played, length, 100.0 * t->played / length,
             GET_MASK(t->fmt, NV_PAVS_VOICE_CFG_FMT_CONTAINER_SIZE),
             GET_MASK(t->fmt, NV_PAVS_VOICE_CFG_FMT_SAMPLE_SIZE),
             1 + GET_MASK(t->fmt, NV_PAVS_VOICE_CFG_FMT_SAMPLES_PER_BLOCK),
-            GET_MASK(t->fmt, NV_PAVS_VOICE_CFG_FMT_STEREO), t->pitch);
+            GET_MASK(t->fmt, NV_PAVS_VOICE_CFG_FMT_STEREO), t->pitch,
+            GET_MASK(t->on_arg, NV1BA0_PIO_VOICE_ON_ENVA),
+            GET_MASK(t->env0, NV_PAVS_VOICE_CFG_ENV0_EA_DELAYTIME),
+            GET_MASK(t->env0, NV_PAVS_VOICE_CFG_ENV0_EA_ATTACKRATE),
+            GET_MASK(t->enva, NV_PAVS_VOICE_CFG_ENVA_EA_HOLDTIME),
+            GET_MASK(t->enva, NV_PAVS_VOICE_CFG_ENVA_EA_DECAYRATE),
+            GET_MASK(t->enva, NV_PAVS_VOICE_CFG_ENVA_EA_SUSTAINLEVEL),
+            t->ea_rr, t->rel_state, t->rel_count, t->rel_cbo,
+            t->rel_played);
 }
 
 static void vtrace_log(void)
@@ -491,6 +529,9 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
                        NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE, 1);
 #ifdef CONFIG_IOS
         vtrace_start(d, selected_handle);
+        if (selected_handle < MCPX_HW_MAX_VOICES) {
+            vtrace[selected_handle].on_arg = argument;
+        }
 #endif
 
         if (!locked) {
@@ -502,12 +543,7 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
     case NV1BA0_PIO_VOICE_RELEASE: {
         selected_handle = argument & NV1BA0_PIO_VOICE_ON_HANDLE;
 #ifdef CONFIG_IOS
-        if (vtrace_on() && selected_handle < MCPX_HW_MAX_VOICES &&
-            vtrace[selected_handle].active &&
-            !vtrace[selected_handle].release_ns) {
-            vtrace[selected_handle].release_ns =
-                qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
-        }
+        vtrace_release(d, selected_handle);
 #endif
 
         // FIXME: What if already in release? Restart envelope?
