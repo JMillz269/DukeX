@@ -159,6 +159,11 @@ final class EmulatorFileStore: ObservableObject {
             UserDefaults.standard.set(tcgProfileEnabled, forKey: Self.tcgProfileEnabledKey)
         }
     }
+    @Published var audioQuietVoiceLockEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(audioQuietVoiceLockEnabled, forKey: Self.audioQuietVoiceLockEnabledKey)
+        }
+    }
     @Published var audioFastRamEnabled: Bool {
         didSet {
             UserDefaults.standard.set(audioFastRamEnabled, forKey: Self.audioFastRamEnabledKey)
@@ -338,6 +343,7 @@ final class EmulatorFileStore: ObservableObject {
     static let timerBusyWaitEnabledKey = "DukeXTimerBusyWaitEnabled"
     static let tcgProfileEnabledKey = "DukeXTCGProfileEnabled"
     static let audioFastRamEnabledKey = "DukeXAudioFastRamEnabled"
+    static let audioQuietVoiceLockEnabledKey = "DukeXAudioQuietVoiceLockEnabled"
     static let spinYieldEnabledKey = "DukeXSpinYieldEnabled"
     static let presentOnChangeEnabledKey = "DukeXPresentOnChangeEnabled"
     static let gpuMipTargetsEnabledKey = "DukeXGPUMipTargetsEnabled"
@@ -523,6 +529,7 @@ final class EmulatorFileStore: ObservableObject {
         timerBusyWaitEnabled = UserDefaults.standard.bool(forKey: Self.timerBusyWaitEnabledKey)
         tcgProfileEnabled = UserDefaults.standard.bool(forKey: Self.tcgProfileEnabledKey)
         audioFastRamEnabled = UserDefaults.standard.object(forKey: Self.audioFastRamEnabledKey) as? Bool ?? true
+        audioQuietVoiceLockEnabled = UserDefaults.standard.object(forKey: Self.audioQuietVoiceLockEnabledKey) as? Bool ?? true
         spinYieldEnabled = UserDefaults.standard.object(forKey: Self.spinYieldEnabledKey) as? Bool ?? true
         presentOnChangeEnabled = UserDefaults.standard.object(forKey: Self.presentOnChangeEnabledKey) as? Bool ?? true
         gpuMipTargetsEnabled = UserDefaults.standard.object(forKey: Self.gpuMipTargetsEnabledKey) as? Bool ?? true

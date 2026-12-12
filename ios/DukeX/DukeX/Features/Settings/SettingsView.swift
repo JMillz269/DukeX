@@ -196,6 +196,14 @@ struct SettingsView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 
+                Toggle(isOn: $store.audioQuietVoiceLockEnabled) {
+                    Label("Audio: Quiet Voice Lock", systemImage: "speaker.wave.2")
+                }
+
+                Text("On: when the game updates sound voices, the audio thread is not woken up each time (less CPU, as since December 10). Off: the old behavior, which wakes it every time. Turn off to compare if sounds cut off. Changes apply on the next launch.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
                 Toggle(isOn: $store.audioFastRamEnabled) {
                     Label("Audio: Fast Memory Reads", systemImage: "memorychip")
                 }
