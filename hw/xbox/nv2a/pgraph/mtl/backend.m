@@ -91,6 +91,13 @@ static NSString *const shader_source =
      "    uint z = z16_of(depth.read(uint2(in.position.xy)), is_float);\n"
      "    return float4(float(z) / 65535.0, 0, 0, 1);\n"
      "}\n"
+     /* On-screen controls: premultiplied artwork with an opacity */
+     "fragment float4 skin_fs(VSOut in [[stage_in]],\n"
+     "                        texture2d<float> image [[texture(0)]],\n"
+     "                        constant float &alpha [[buffer(0)]]) {\n"
+     "    constexpr sampler s(filter::linear, address::clamp_to_edge);\n"
+     "    return image.sample(s, in.uv) * alpha;\n"
+     "}\n"
      "fragment float4 display_fs(VSOut in [[stage_in]],\n"
      "                           texture2d<float> image [[texture(0)]]) {\n"
      "    constexpr sampler s(filter::linear, address::clamp_to_edge);\n"
@@ -294,6 +301,17 @@ struct MtlBackend {
     id<MTLBuffer> vram;
     id<MTLLibrary> library;
     id<MTLRenderPipelineState> display_pipeline;
+    id<MTLRenderPipelineState> skin_pipeline; /* blended, premultiplied */
+
+    /*
+     * On-screen controls drawn over the frame in the present pass, so iOS
+     * has nothing to composite over the layer. Guarded by skin_lock (the
+     * late present draws on drawable_queue).
+     */
+    pthread_mutex_t skin_lock;
+    id<MTLTexture> skin_textures[MTL_SKIN_MAX_QUADS];
+    MtlSkinQuad skin_quads[MTL_SKIN_MAX_QUADS];
+    unsigned int skin_count;
     id<MTLRenderPipelineState> overlay_pipeline;
     /* Created on first use */
     id<MTLRenderPipelineState> fill_pipelines[MTL_IMAGE_FORMAT_COUNT]
@@ -671,6 +689,121 @@ static MTLPixelFormat pixel_format(MtlImageFormat format)
     }
 }
 
+static id<MTLRenderPipelineState> new_skin_pipeline(MtlBackend *backend)
+{
+    id<MTLFunction> vs =
+        [backend->library newFunctionWithName:@"fullscreen_vs"];
+    id<MTLFunction> fs = [backend->library newFunctionWithName:@"skin_fs"];
+    if (!vs || !fs) {
+        [vs release];
+        [fs release];
+        return nil;
+    }
+
+    MTLRenderPipelineDescriptor *desc =
+        [[MTLRenderPipelineDescriptor alloc] init];
+    desc.vertexFunction = vs;
+    desc.fragmentFunction = fs;
+    MTLRenderPipelineColorAttachmentDescriptor *color = desc.colorAttachments[0];
+    color.pixelFormat = MTLPixelFormatBGRA8Unorm;
+    color.blendingEnabled = YES;
+    color.rgbBlendOperation = MTLBlendOperationAdd;
+    color.alphaBlendOperation = MTLBlendOperationAdd;
+    color.sourceRGBBlendFactor = MTLBlendFactorOne;
+    color.sourceAlphaBlendFactor = MTLBlendFactorOne;
+    color.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    color.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+
+    NSError *error = nil;
+    id<MTLRenderPipelineState> pipeline =
+        [backend->device newRenderPipelineStateWithDescriptor:desc
+                                                        error:&error];
+    if (!pipeline) {
+        fprintf(stderr, "xemu_ios: metal: skin pipeline failed: %s\n",
+                error.localizedDescription.UTF8String);
+    }
+    [desc release];
+    [vs release];
+    [fs release];
+    return pipeline;
+}
+
+void mtl_backend_skin_upload(MtlBackend *backend, unsigned int index,
+                             const void *pixels, unsigned int width,
+                             unsigned int height, unsigned int stride)
+{
+    if (index >= MTL_SKIN_MAX_QUADS) {
+        return;
+    }
+    @autoreleasepool {
+        id<MTLTexture> texture = nil;
+        if (pixels && width && height) {
+            MTLTextureDescriptor *desc = [MTLTextureDescriptor
+                texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                             width:width
+                                            height:height
+                                         mipmapped:NO];
+            desc.usage = MTLTextureUsageShaderRead;
+            desc.storageMode = MTLStorageModeShared;
+            texture = [backend->device newTextureWithDescriptor:desc];
+            [texture replaceRegion:MTLRegionMake2D(0, 0, width, height)
+                       mipmapLevel:0
+                         withBytes:pixels
+                       bytesPerRow:stride];
+        }
+        pthread_mutex_lock(&backend->skin_lock);
+        /* Command buffers keep their own references to textures in use */
+        [backend->skin_textures[index] release];
+        backend->skin_textures[index] = texture;
+        pthread_mutex_unlock(&backend->skin_lock);
+    }
+}
+
+void mtl_backend_set_skin_quads(MtlBackend *backend, const MtlSkinQuad *quads,
+                                unsigned int count)
+{
+    pthread_mutex_lock(&backend->skin_lock);
+    backend->skin_count = MIN(count, MTL_SKIN_MAX_QUADS);
+    memcpy(backend->skin_quads, quads,
+           backend->skin_count * sizeof(*quads));
+    pthread_mutex_unlock(&backend->skin_lock);
+}
+
+/* Draws the controls over what the encoder has drawn (present passes) */
+static void draw_skin(MtlBackend *backend, id<MTLRenderCommandEncoder> encoder,
+                      double target_width, double target_height)
+{
+    if (!backend->skin_pipeline) {
+        return;
+    }
+    pthread_mutex_lock(&backend->skin_lock);
+    bool pipeline_set = false;
+    for (unsigned int i = 0; i < backend->skin_count; i++) {
+        const MtlSkinQuad *q = &backend->skin_quads[i];
+        id<MTLTexture> texture = q->texture < MTL_SKIN_MAX_QUADS ?
+                                     backend->skin_textures[q->texture] : nil;
+        if (!texture || q->alpha <= 0.0f || q->w <= 0.0f || q->h <= 0.0f) {
+            continue;
+        }
+        if (!pipeline_set) {
+            [encoder setRenderPipelineState:backend->skin_pipeline];
+            pipeline_set = true;
+        }
+        MTLViewport viewport = {
+            q->x * target_width, q->y * target_height,
+            q->w * target_width, q->h * target_height, 0.0, 1.0,
+        };
+        float alpha = q->alpha;
+        [encoder setViewport:viewport];
+        [encoder setFragmentTexture:texture atIndex:0];
+        [encoder setFragmentBytes:&alpha length:sizeof(alpha) atIndex:0];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangle
+                    vertexStart:0
+                    vertexCount:3];
+    }
+    pthread_mutex_unlock(&backend->skin_lock);
+}
+
 static id<MTLRenderPipelineState> new_pipeline(MtlBackend *backend,
                                                NSString *fragment,
                                                MTLPixelFormat format,
@@ -989,6 +1122,7 @@ MtlBackend *mtl_backend_create(void *metal_layer, void *vram, size_t vram_size,
         pthread_mutex_init(&backend->gpu_lock, NULL);
         pthread_mutex_init(&backend->drawable_lock, NULL);
         pthread_mutex_init(&backend->shown_lock, NULL);
+        pthread_mutex_init(&backend->skin_lock, NULL);
         backend->drawable_queue = dispatch_queue_create(
             "xemu.metal.drawables",
             dispatch_queue_attr_make_with_qos_class(
@@ -1025,6 +1159,7 @@ MtlBackend *mtl_backend_create(void *metal_layer, void *vram, size_t vram_size,
             backend->display_pipeline = new_pipeline(
                 backend, @"display_fs", MTLPixelFormatBGRA8Unorm,
                 MTLColorWriteMaskAll);
+            backend->skin_pipeline = new_skin_pipeline(backend);
             /* Without it, presents just leave the video out */
             backend->overlay_pipeline = new_pipeline(
                 backend, @"display_overlay_fs", MTLPixelFormatBGRA8Unorm,
@@ -1110,6 +1245,10 @@ void mtl_backend_destroy(MtlBackend *backend)
     for (int i = 0; i < 3; i++) {
         [backend->late_textures[i] release];
     }
+    for (int i = 0; i < MTL_SKIN_MAX_QUADS; i++) {
+        [backend->skin_textures[i] release];
+    }
+    [backend->skin_pipeline release];
     [backend->dummy_sampler release];
     [backend->ring release];
     [backend->spare_ring release];
@@ -2490,6 +2629,7 @@ bool mtl_backend_present_drawable(MtlBackend *backend, void *handle,
                         vertexStart:0
                         vertexCount:3];
         }
+        draw_skin(backend, encoder, target.width, target.height);
 
         [encoder endEncoding];
         /*
@@ -2596,6 +2736,7 @@ static void late_present_now(MtlBackend *backend, id<MTLTexture> frame,
                         vertexStart:0
                         vertexCount:3];
         }
+        draw_skin(backend, encoder, target.width, target.height);
         [encoder endEncoding];
 
         [drawable addPresentedHandler:^(id<MTLDrawable> shown) {

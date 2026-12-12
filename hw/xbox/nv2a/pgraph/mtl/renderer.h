@@ -223,6 +223,11 @@ struct PGRAPHMtlState {
     bool async_drawable; /* never wait in nextDrawable; skip instead */
     bool present_at_vsync; /* present on the app's display link ticks */
     bool late_present; /* take the drawable after the frame's GPU work */
+    /* On-screen controls copied to the backend (sync_skin) */
+    uint64_t skin_image_gen;
+    MtlSkinQuad skin_quads[MTL_SKIN_MAX_QUADS];
+    unsigned int skin_quad_count;
+    bool skin_dirty;
     bool depth_writeback; /* Depth buffers are written back to video memory */
 
     bool downloads_pending; /* The guest CPU is waiting for one */

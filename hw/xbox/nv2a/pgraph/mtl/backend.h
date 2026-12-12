@@ -354,6 +354,23 @@ void mtl_backend_set_tick_source(MtlBackend *backend,
                                  bool (*source)(double now, double min_ahead,
                                                 double *tick));
 
+/*
+ * On-screen controls drawn over the frame by every present, in order.
+ * Rectangles are fractions of the drawable from the top left; texture is
+ * an index given to mtl_backend_skin_upload (premultiplied BGRA pixels).
+ */
+#define MTL_SKIN_MAX_QUADS 64
+typedef struct MtlSkinQuad {
+    float x, y, w, h;
+    float alpha;
+    unsigned int texture;
+} MtlSkinQuad;
+void mtl_backend_skin_upload(MtlBackend *backend, unsigned int index,
+                             const void *pixels, unsigned int width,
+                             unsigned int height, unsigned int stride);
+void mtl_backend_set_skin_quads(MtlBackend *backend, const MtlSkinQuad *quads,
+                                unsigned int count);
+
 /* CACurrentMediaTime(), the clock of display link and present times */
 double mtl_backend_media_time(void);
 /* The next present goes on screen at this media time (0 = when rendered) */

@@ -1,3 +1,5 @@
+import CoreGraphics
+import Darwin
 import CoreHaptics
 import GameController
 import QuartzCore
@@ -38,6 +40,16 @@ final class ManicSkinTouchControlsView: UIView {
             forKey: EmulatorFileStore.touchSkinArtworkEnabledKey
         ) as? Bool ?? true
     }
+
+    /*
+     * The renderer draws the artwork into the game frame ("Touch Controls:
+     * Draw in Game Image"); the image views then stay hidden and only hit
+     * testing happens here. Decided at each layout.
+     */
+    private var drawsInGameImage = false
+    /* Layer ids in the renderer: 0 background, then one per item view */
+    private var itemLayerIDs: [Int: Int32] = [:]
+    private static let itemRestAlpha: Float = 0.94
     private var itemImageViews: [Int: UIImageView] = [:]
     private var resolvedRepresentation: ManicSkinResolvedRepresentation?
     private var lastLayoutSignature = ""
@@ -467,6 +479,10 @@ final class ManicSkinTouchControlsView: UIView {
             self.resolvedRepresentation = nil
             backgroundImageView.image = nil
             clearItemViews()
+            if drawsInGameImage {
+                ManicSkinGameImageBridge.shared.reset()
+                drawsInGameImage = false
+            }
             notifyViewportChanged()
             NativeMetalDiagnostics.log("SKIN_REBUILD_RESULT", "resolved=0")
             return
@@ -484,6 +500,7 @@ final class ManicSkinTouchControlsView: UIView {
         }
 
         rebuildItemViews(for: resolvedRepresentation)
+        sendArtworkToRenderer()
         notifyViewportChanged()
         NativeMetalDiagnostics.log(
             "SKIN_REBUILD_RESULT",
@@ -526,6 +543,63 @@ final class ManicSkinTouchControlsView: UIView {
             )
             addSubview(imageView)
             itemImageViews[item.id] = imageView
+        }
+    }
+
+    /// Draw the artwork in the game frame, or show it with UIKit.
+    private func sendArtworkToRenderer() {
+        let bridge = ManicSkinGameImageBridge.shared
+        let inGame = Self.showsArtwork && ManicSkinGameImageBridge.isActive
+        let wasInGame = drawsInGameImage
+        drawsInGameImage = inGame
+        itemLayerIDs.removeAll()
+        guard inGame else {
+            if wasInGame {
+                bridge.reset()
+            }
+            return
+        }
+
+        bridge.begin()
+        backgroundImageView.isHidden = true
+        if let image = backgroundImageView.image {
+            bridge.setImage(id: 0, image: image, frame: backgroundImageView.frame,
+                            in: bounds, alpha: 1)
+        }
+        var nextID: Int32 = 1
+        for (itemID, imageView) in itemImageViews.sorted(by: { $0.key < $1.key }) {
+            imageView.isHidden = true
+            guard let image = imageView.image, nextID < 64 else {
+                continue
+            }
+            bridge.setImage(id: nextID, image: image, frame: imageView.frame,
+                            in: bounds, alpha: Self.itemRestAlpha)
+            itemLayerIDs[itemID] = nextID
+            nextID += 1
+        }
+        NativeMetalDiagnostics.log(
+            "SKIN_IN_GAME_IMAGE",
+            "layers=\(nextID) background=\(backgroundImageView.image == nil ? 0 : 1)"
+        )
+    }
+
+    /// The pressed / thumbstick look of an item, for the renderer.
+    private func sendItemState(_ itemID: Int, alpha: CGFloat, scale: CGFloat,
+                               translation: CGPoint = .zero) {
+        guard drawsInGameImage, let layerID = itemLayerIDs[itemID] else {
+            return
+        }
+        ManicSkinGameImageBridge.shared.setState(
+            id: layerID, alpha: Float(alpha), scale: Float(scale),
+            translation: translation, in: bounds
+        )
+    }
+
+    /// Called when the presenter goes away.
+    func stopDrawingInGameImage() {
+        if drawsInGameImage {
+            ManicSkinGameImageBridge.shared.reset()
+            drawsInGameImage = false
         }
     }
 
@@ -902,6 +976,7 @@ final class ManicSkinTouchControlsView: UIView {
             return
         }
 
+        sendItemState(itemID, alpha: pressed ? 0.58 : 0.94, scale: pressed ? 0.94 : 1)
         UIView.animate(withDuration: 0.08) {
             imageView.alpha = pressed ? 0.58 : 0.94
             imageView.transform = pressed ? CGAffineTransform(scaleX: 0.94, y: 0.94) : .identity
@@ -914,6 +989,8 @@ final class ManicSkinTouchControlsView: UIView {
         }
 
         let travel = thumbstickVisualTravel(for: item, radius: radius)
+        sendItemState(item.id, alpha: 0.74, scale: 1,
+                      translation: CGPoint(x: position.x * travel, y: -position.y * travel))
         imageView.alpha = 0.74
         imageView.transform = CGAffineTransform(
             translationX: position.x * travel,
@@ -943,6 +1020,7 @@ final class ManicSkinTouchControlsView: UIView {
             return
         }
 
+        sendItemState(itemID, alpha: 0.94, scale: 1)
         UIView.animate(withDuration: 0.12) {
             imageView.alpha = 0.94
             imageView.transform = .identity
@@ -1106,5 +1184,214 @@ private extension TouchHapticFeedbackLevel {
         case .high:
             return 0.95
         }
+    }
+}
+
+/// Hands the on-screen controls artwork to the Metal renderer, which draws
+/// it into the game frame. With the artwork drawn by iOS on top of the game
+/// layer, only ~45 frames a second reached the screen; drawn by us, ~60
+/// (log 804fd43e). The core may not be loaded yet when the skin is built,
+/// so everything sent is kept and sent again once it is.
+final class ManicSkinGameImageBridge {
+    static let shared = ManicSkinGameImageBridge()
+
+    private typealias SetEnabled = @convention(c) (CInt) -> Void
+    private typealias Clear = @convention(c) () -> Void
+    private typealias SetImage = @convention(c) (
+        CInt, UnsafeRawPointer, CInt, CInt, CInt, Float, Float, Float, Float
+    ) -> Void
+    private typealias SetState = @convention(c) (CInt, Float, Float, Float, Float) -> Void
+
+    private var setEnabledFn: SetEnabled?
+    private var clearFn: Clear?
+    private var setImageFn: SetImage?
+    private var setStateFn: SetState?
+
+    private struct Layer {
+        var pixels: Data
+        var width: Int
+        var height: Int
+        var stride: Int
+        var frame: CGRect // fractions of the screen
+        var alpha: Float = 1
+        var scale: Float = 1
+        var tx: Float = 0
+        var ty: Float = 0
+    }
+
+    private var layers: [Int32: Layer] = [:]
+    private var enabled = false
+    private var retryScheduled = false
+
+    /// Whether the controls are drawn by the renderer instead of UIKit.
+    static var isActive: Bool {
+        let defaults = UserDefaults.standard
+        let metal = defaults.bool(forKey: EmulatorFileStore.metalRendererEnabledKey)
+        let fullScreen = defaults.object(
+            forKey: EmulatorFileStore.displayFullScreenLayerEnabledKey
+        ) as? Bool ?? true
+        let inGame = defaults.object(
+            forKey: EmulatorFileStore.touchSkinInGameImageEnabledKey
+        ) as? Bool ?? true
+        return metal && fullScreen && inGame
+    }
+
+    func reset() {
+        layers.removeAll()
+        enabled = false
+        if resolveIfNeeded() {
+            clearFn?()
+            setEnabledFn?(0)
+        }
+    }
+
+    /// Starts a new set of artwork (after a skin layout).
+    func begin() {
+        layers.removeAll()
+        enabled = true
+        if resolveIfNeeded() {
+            clearFn?()
+            setEnabledFn?(1)
+        } else {
+            scheduleRetry()
+        }
+    }
+
+    func setImage(id: Int32, image: UIImage, frame: CGRect, in bounds: CGRect, alpha: Float) {
+        guard bounds.width > 1, bounds.height > 1,
+              let layer = Self.makeLayer(image: image, frame: frame, bounds: bounds) else {
+            return
+        }
+        var stored = layer
+        stored.alpha = alpha
+        layers[id] = stored
+        if resolveIfNeeded() {
+            push(id: id, layer: stored)
+        } else {
+            scheduleRetry()
+        }
+    }
+
+    func setState(id: Int32, alpha: Float, scale: Float, translation: CGPoint, in bounds: CGRect) {
+        guard var layer = layers[id], bounds.width > 1, bounds.height > 1 else {
+            return
+        }
+        layer.alpha = alpha
+        layer.scale = scale
+        layer.tx = Float(translation.x / bounds.width)
+        layer.ty = Float(translation.y / bounds.height)
+        layers[id] = layer
+        if resolveIfNeeded() {
+            setStateFn?(id, layer.alpha, layer.scale, layer.tx, layer.ty)
+        }
+    }
+
+    private func push(id: Int32, layer: Layer) {
+        layer.pixels.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else {
+                return
+            }
+            setImageFn?(id, base, CInt(layer.width), CInt(layer.height), CInt(layer.stride),
+                        Float(layer.frame.minX), Float(layer.frame.minY),
+                        Float(layer.frame.width), Float(layer.frame.height))
+        }
+        setStateFn?(id, layer.alpha, layer.scale, layer.tx, layer.ty)
+    }
+
+    private func pushAll() {
+        clearFn?()
+        for (id, layer) in layers {
+            push(id: id, layer: layer)
+        }
+        setEnabledFn?(enabled ? 1 : 0)
+    }
+
+    private func scheduleRetry() {
+        guard !retryScheduled else {
+            return
+        }
+        retryScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            guard let self else {
+                return
+            }
+            self.retryScheduled = false
+            guard self.enabled else {
+                return
+            }
+            if self.resolveIfNeeded() {
+                self.pushAll()
+            } else {
+                self.scheduleRetry()
+            }
+        }
+    }
+
+    @discardableResult
+    private func resolveIfNeeded() -> Bool {
+        if setImageFn != nil {
+            return true
+        }
+        guard let frameworksURL = Bundle.main.privateFrameworksURL else {
+            return false
+        }
+        // Only a core that is already loaded: never load it from here.
+        let coreURL = frameworksURL.appendingPathComponent("libxemu-ios-core.dylib")
+        guard let handle = dlopen(coreURL.path, RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD),
+              let enabledSymbol = dlsym(handle, "xemu_ios_skin_set_enabled"),
+              let clearSymbol = dlsym(handle, "xemu_ios_skin_clear"),
+              let imageSymbol = dlsym(handle, "xemu_ios_skin_set_image"),
+              let stateSymbol = dlsym(handle, "xemu_ios_skin_set_state") else {
+            return false
+        }
+        setEnabledFn = unsafeBitCast(enabledSymbol, to: SetEnabled.self)
+        clearFn = unsafeBitCast(clearSymbol, to: Clear.self)
+        setImageFn = unsafeBitCast(imageSymbol, to: SetImage.self)
+        setStateFn = unsafeBitCast(stateSymbol, to: SetState.self)
+        return true
+    }
+
+    /// Premultiplied BGRA pixels of the image at its own pixel size.
+    private static func makeLayer(image: UIImage, frame: CGRect, bounds: CGRect) -> Layer? {
+        let pixelWidth = max(1, Int((image.size.width * image.scale).rounded()))
+        let pixelHeight = max(1, Int((image.size.height * image.scale).rounded()))
+        guard pixelWidth <= 8192, pixelHeight <= 8192 else {
+            return nil
+        }
+        let stride = pixelWidth * 4
+        var data = Data(count: stride * pixelHeight)
+        let drawn: Bool = data.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress,
+                  let context = CGContext(
+                      data: base,
+                      width: pixelWidth,
+                      height: pixelHeight,
+                      bitsPerComponent: 8,
+                      bytesPerRow: stride,
+                      space: CGColorSpaceCreateDeviceRGB(),
+                      bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue |
+                          CGBitmapInfo.byteOrder32Little.rawValue
+                  ) else {
+                return false
+            }
+            // UIKit draws top-down: flip so row 0 is the top of the image
+            context.translateBy(x: 0, y: CGFloat(pixelHeight))
+            context.scaleBy(x: 1, y: -1)
+            UIGraphicsPushContext(context)
+            image.draw(in: CGRect(x: 0, y: 0, width: pixelWidth, height: pixelHeight))
+            UIGraphicsPopContext()
+            return true
+        }
+        guard drawn else {
+            return nil
+        }
+        let fraction = CGRect(
+            x: frame.minX / bounds.width,
+            y: frame.minY / bounds.height,
+            width: frame.width / bounds.width,
+            height: frame.height / bounds.height
+        )
+        return Layer(pixels: data, width: pixelWidth, height: pixelHeight,
+                     stride: stride, frame: fraction)
     }
 }

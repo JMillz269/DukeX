@@ -407,6 +407,57 @@ static void display_region(double region[4])
     }
 }
 
+/*
+ * Copy the app's on-screen controls (artwork and button states) to the
+ * backend, which draws them over the frame. Artwork is uploaded again only
+ * when the app changed it. Returns whether any are shown.
+ */
+static bool sync_skin(PGRAPHMtlState *r)
+{
+    bool enabled;
+    uint64_t gen;
+    const XemuSkinLayer *layers = xemu_ios_skin_lock(&enabled, &gen);
+    MtlSkinQuad quads[XEMU_SKIN_MAX_LAYERS];
+    unsigned int n = 0;
+
+    if (gen != r->skin_image_gen) {
+        for (int i = 0; i < XEMU_SKIN_MAX_LAYERS && i < MTL_SKIN_MAX_QUADS;
+             i++) {
+            const XemuSkinLayer *l = &layers[i];
+            mtl_backend_skin_upload(r->backend, i, l->used ? l->pixels : NULL,
+                                    l->width, l->height, l->stride);
+        }
+        r->skin_image_gen = gen;
+    }
+    for (int i = 0; enabled && i < XEMU_SKIN_MAX_LAYERS &&
+                    i < MTL_SKIN_MAX_QUADS; i++) {
+        const XemuSkinLayer *l = &layers[i];
+        if (!l->used || l->alpha <= 0.0f) {
+            continue;
+        }
+        float w = l->w * l->scale, h = l->h * l->scale;
+        quads[n++] = (MtlSkinQuad){
+            .x = l->x + (l->w - w) * 0.5f + l->tx,
+            .y = l->y + (l->h - h) * 0.5f + l->ty,
+            .w = w,
+            .h = h,
+            .alpha = l->alpha,
+            .texture = (unsigned int)i,
+        };
+    }
+    xemu_ios_skin_unlock();
+
+    mtl_backend_set_skin_quads(r->backend, quads, n);
+    bool changed = n != r->skin_quad_count ||
+                   memcmp(quads, r->skin_quads, n * sizeof(quads[0]));
+    if (changed) {
+        memcpy(r->skin_quads, quads, n * sizeof(quads[0]));
+        r->skin_quad_count = n;
+        r->skin_dirty = true;
+    }
+    return n > 0;
+}
+
 static bool present_would_repeat(NV2AState *d, PGRAPHMtlState *r)
 {
     VGADisplayParams params;
@@ -475,7 +526,10 @@ static void pgraph_mtl_present(NV2AState *d)
         xemu_ios_release_metal_layer(current_layer);
     }
 
-    if (present_would_repeat(d, r)) {
+    sync_skin(r);
+    bool skin_changed = r->skin_dirty;
+    r->skin_dirty = false;
+    if (!skin_changed && present_would_repeat(d, r)) {
         r->stats.skipped_presents++;
         /*
          * Keep the CPU-waits-for-GPU point of a present when frame ahead is

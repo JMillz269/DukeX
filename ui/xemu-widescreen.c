@@ -25,6 +25,7 @@
 #include "xemu-widescreen.h"
 
 #include <math.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -227,4 +228,94 @@ bool xemu_ios_next_display_tick(double now, double min_ahead, double *tick)
     double k = ceil((want - target) / period);
     *tick = target + k * period;
     return true;
+}
+
+/*
+ * On-screen controls artwork, drawn by the Metal renderer into the frame
+ * (see xemu-widescreen.h). Written by the app's main thread, read by the
+ * renderer under the same lock.
+ */
+static pthread_mutex_t g_skin_lock = PTHREAD_MUTEX_INITIALIZER;
+static XemuSkinLayer g_skin_layers[XEMU_SKIN_MAX_LAYERS];
+static uint64_t g_skin_image_gen = 1;
+static bool g_skin_enabled;
+
+void xemu_ios_skin_set_enabled(int enabled)
+{
+    pthread_mutex_lock(&g_skin_lock);
+    g_skin_enabled = enabled != 0;
+    pthread_mutex_unlock(&g_skin_lock);
+}
+
+void xemu_ios_skin_clear(void)
+{
+    pthread_mutex_lock(&g_skin_lock);
+    for (int i = 0; i < XEMU_SKIN_MAX_LAYERS; i++) {
+        free(g_skin_layers[i].pixels);
+        memset(&g_skin_layers[i], 0, sizeof(g_skin_layers[i]));
+    }
+    g_skin_image_gen++;
+    pthread_mutex_unlock(&g_skin_lock);
+}
+
+void xemu_ios_skin_set_image(int id, const void *pixels, int width,
+                             int height, int stride, float x, float y,
+                             float w, float h)
+{
+    if (id < 0 || id >= XEMU_SKIN_MAX_LAYERS || !pixels || width <= 0 ||
+        height <= 0 || stride < width * 4 || width > 8192 || height > 8192) {
+        return;
+    }
+    size_t size = (size_t)stride * height;
+    void *copy = malloc(size);
+    if (!copy) {
+        return;
+    }
+    memcpy(copy, pixels, size);
+
+    pthread_mutex_lock(&g_skin_lock);
+    XemuSkinLayer *layer = &g_skin_layers[id];
+    free(layer->pixels);
+    layer->used = true;
+    layer->pixels = copy;
+    layer->width = width;
+    layer->height = height;
+    layer->stride = stride;
+    layer->x = x;
+    layer->y = y;
+    layer->w = w;
+    layer->h = h;
+    layer->alpha = 1.0f;
+    layer->scale = 1.0f;
+    layer->tx = layer->ty = 0.0f;
+    g_skin_image_gen++;
+    pthread_mutex_unlock(&g_skin_lock);
+}
+
+void xemu_ios_skin_set_state(int id, float alpha, float scale, float tx,
+                             float ty)
+{
+    if (id < 0 || id >= XEMU_SKIN_MAX_LAYERS) {
+        return;
+    }
+    pthread_mutex_lock(&g_skin_lock);
+    XemuSkinLayer *layer = &g_skin_layers[id];
+    layer->alpha = alpha;
+    layer->scale = scale;
+    layer->tx = tx;
+    layer->ty = ty;
+    pthread_mutex_unlock(&g_skin_lock);
+}
+
+const XemuSkinLayer *xemu_ios_skin_lock(bool *enabled, uint64_t *image_gen)
+{
+    pthread_mutex_lock(&g_skin_lock);
+    *enabled = g_skin_enabled;
+    *image_gen = g_skin_image_gen;
+    return g_skin_layers;
+}
+
+void xemu_ios_skin_unlock(void)
+{
+    pthread_mutex_unlock(&g_skin_lock);
 }

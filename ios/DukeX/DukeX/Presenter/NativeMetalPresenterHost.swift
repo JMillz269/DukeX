@@ -3037,6 +3037,7 @@ final class NativeMetalPresenterHost {
         touchProbeGesture = nil
         exitOverlayView?.removeFromSuperview()
         exitOverlayView = nil
+        manicSkinControlsView?.stopDrawingInGameImage()
         manicSkinControlsView?.removeFromSuperview()
         manicSkinControlsView = nil
         presenterView?.removeFromSuperview()

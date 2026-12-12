@@ -84,6 +84,14 @@ struct SettingsView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 
+                Toggle(isOn: $store.touchSkinInGameImageEnabled) {
+                    Label("Touch Controls: Draw in Game Image", systemImage: "square.on.square")
+                }
+
+                Text("On (default, Metal renderer with Full-Screen Game Layer): the on-screen controls are drawn into the game's own image instead of on top of it. iOS then has nothing to combine over the game, which kept the screen at about 45 FPS. Off: drawn by iOS on top. Applies the next time the controls are laid out.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
                 Toggle(isOn: $store.touchSkinArtworkEnabled) {
                     Label("Touch Controls: Show Artwork", systemImage: "hand.tap")
                 }
