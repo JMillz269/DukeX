@@ -298,6 +298,12 @@ struct MtlBackend {
     MtlShownStats shown;
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
+    /*
+     * Late presents go on their own queue: on the main queue a present
+     * waited behind the next frame's draws (~10 ms), missed its refresh,
+     * and was replaced by a newer frame (log 98bf6e9a: 4-10/s).
+     */
+    id<MTLCommandQueue> present_queue;
     id<MTLBuffer> vram;
     id<MTLLibrary> library;
     id<MTLRenderPipelineState> display_pipeline;
@@ -1138,6 +1144,7 @@ MtlBackend *mtl_backend_create(void *metal_layer, void *vram, size_t vram_size,
         }
 
         backend->queue = [backend->device newCommandQueue];
+        backend->present_queue = [backend->device newCommandQueue];
         backend->submit_draws = 256;
         backend->prof = prof_create(backend->device);
         backend->vram = [backend->device
@@ -1256,6 +1263,7 @@ void mtl_backend_destroy(MtlBackend *backend)
     [backend->library release];
     [backend->vram release];
     [backend->queue release];
+    [backend->present_queue release];
     [backend->device release];
     [backend->layer release];
     free(backend);
@@ -2724,7 +2732,10 @@ static void late_present_now(MtlBackend *backend, id<MTLTexture> frame,
         pass.colorAttachments[0].storeAction = MTLStoreActionStore;
         pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
 
-        id<MTLCommandBuffer> commands = [backend->queue commandBuffer];
+        /* The frame copy is complete (this runs after its command buffer) */
+        id<MTLCommandQueue> queue =
+            backend->present_queue ? backend->present_queue : backend->queue;
+        id<MTLCommandBuffer> commands = [queue commandBuffer];
         id<MTLRenderCommandEncoder> encoder =
             [commands renderCommandEncoderWithDescriptor:pass];
         if (frame) {
