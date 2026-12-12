@@ -71,6 +71,60 @@ static void patch_alpha(uint8_t *dest, size_t width_pixels, size_t height,
     }
 }
 
+/* The blit replaces every byte of the surface (upstream 578094b834) */
+static bool surface_fully_overwritten(const MtlSurface *surface,
+                                      hwaddr dest_addr, size_t dest_pitch,
+                                      size_t row_bytes, size_t num_rows)
+{
+    if (surface->swizzled || !dest_pitch || surface->pitch != dest_pitch ||
+        surface->vram_addr < dest_addr) {
+        return false;
+    }
+
+    hwaddr offset = surface->vram_addr - dest_addr;
+    hwaddr first_row = offset / dest_pitch;
+    hwaddr first_col = offset % dest_pitch;
+    hwaddr surface_row_bytes = surface->width * surface->bytes_per_pixel;
+
+    return first_col + surface_row_bytes <= row_bytes &&
+           first_row + surface->height <= num_rows;
+}
+
+static void discard_overwritten_surfaces(NV2AState *d, hwaddr dest_addr,
+                                         size_t dest_pitch, size_t row_bytes,
+                                         size_t num_rows)
+{
+    MtlSurface *surface;
+
+    QTAILQ_FOREACH(surface, &d->pgraph.mtl_renderer_state->surfaces, entry) {
+        if (surface_fully_overwritten(surface, dest_addr, dest_pitch,
+                                      row_bytes, num_rows)) {
+            surface->download_pending = false;
+            surface->draw_dirty = false;
+        }
+    }
+}
+
+/* Video memory in the range is now newer than these targets */
+static unsigned int mark_surfaces_in_range_for_upload(NV2AState *d,
+                                                      hwaddr start,
+                                                      hwaddr len)
+{
+    PGRAPHMtlState *r = d->pgraph.mtl_renderer_state;
+    MtlSurface *surface;
+    unsigned int marked = 0;
+
+    QTAILQ_FOREACH(surface, &r->surfaces, entry) {
+        if (!(surface->vram_addr >= start + len ||
+              start >= surface->vram_addr + surface->size)) {
+            surface->upload_pending = true;
+            surface->write_seq = ++r->write_seq;
+            marked++;
+        }
+    }
+    return marked;
+}
+
 void pgraph_mtl_image_blit(NV2AState *d)
 {
     PGRAPHState *pg = &d->pgraph;
@@ -117,15 +171,13 @@ void pgraph_mtl_image_blit(NV2AState *d)
     /* This is done by the CPU, so no queued copy may still be using memory */
     pgraph_mtl_wait(d);
 
-    MtlSurface *surf_src = pgraph_mtl_surface_get(d, source_addr);
-    if (surf_src) {
-        pgraph_mtl_surface_download_if_dirty(d, surf_src);
-    }
-
     hwaddr source_offset = image_blit->in_y * context_surfaces->source_pitch +
                            image_blit->in_x * bytes_per_pixel;
+    source_addr += source_offset;
+
     hwaddr dest_offset = image_blit->out_y * context_surfaces->dest_pitch +
                          image_blit->out_x * bytes_per_pixel;
+    dest_addr += dest_offset;
 
     size_t max_row_pixels =
         MIN(context_surfaces->source_pitch, context_surfaces->dest_pitch) /
@@ -142,8 +194,7 @@ void pgraph_mtl_image_blit(NV2AState *d)
     size_t adjusted_height = image_blit->height;
     size_t leftover_bytes = 0;
 
-    hwaddr clipped_dest_size =
-        nv_clip_gpu_tile_blit(d, dest_addr + dest_offset, dest_size);
+    hwaddr clipped_dest_size = nv_clip_gpu_tile_blit(d, dest_addr, dest_size);
 
     if (clipped_dest_size < dest_size) {
         adjusted_height = clipped_dest_size / context_surfaces->dest_pitch;
@@ -152,21 +203,24 @@ void pgraph_mtl_image_blit(NV2AState *d)
         leftover_bytes = clipped_dest_size - consumed_bytes;
     }
 
-    MtlSurface *surf_dest = pgraph_mtl_surface_get(d, dest_addr);
-    if (surf_dest) {
-        if (adjusted_height < surf_dest->height ||
-            row_pixels < surf_dest->width) {
-            pgraph_mtl_surface_download_if_dirty(d, surf_dest);
-        } else {
-            // The blit will completely replace the surface so any pending
-            // download should be discarded.
-            surf_dest->download_pending = false;
-            surf_dest->draw_dirty = false;
-        }
-        surf_dest->upload_pending = true;
-        surf_dest->write_seq = ++pg->mtl_renderer_state->write_seq;
-        pg->draw_time++;
+    /*
+     * Every target the blit reads or writes is brought up to date first,
+     * not only one starting exactly at the address (upstream 578094b834).
+     */
+    size_t total_rows = adjusted_height + (leftover_bytes > 0 ? 1 : 0);
+    hwaddr source_size =
+        total_rows ? (total_rows - 1) * context_surfaces->source_pitch +
+                         (leftover_bytes ? leftover_bytes : row_bytes)
+                   : 0;
+    pgraph_mtl_download_surfaces_in_range(d, source_addr, source_size);
+
+    /* After the source download, so targets in both ranges are synced */
+    if (image_blit->operation == NV09F_SET_OPERATION_SRCCOPY) {
+        discard_overwritten_surfaces(d, dest_addr,
+                                     context_surfaces->dest_pitch, row_bytes,
+                                     adjusted_height);
     }
+    pgraph_mtl_download_surfaces_in_range(d, dest_addr, clipped_dest_size);
 
     pgraph_mtl_trace(pg->mtl_renderer_state,
                      "blit %08x pitch %u at %u,%u -> %08x pitch %u at %u,%u "
@@ -226,9 +280,14 @@ void pgraph_mtl_image_blit(NV2AState *d)
         }
     }
 
-    dest_addr += dest_offset;
     memory_region_set_client_dirty(d->vram, dest_addr, clipped_dest_size,
                                    DIRTY_MEMORY_VGA);
     memory_region_set_client_dirty(d->vram, dest_addr, clipped_dest_size,
                                    DIRTY_MEMORY_NV2A_TEX);
+    memory_region_set_client_dirty(d->vram, dest_addr, clipped_dest_size,
+                                   DIRTY_MEMORY_NV2A);
+
+    if (mark_surfaces_in_range_for_upload(d, dest_addr, clipped_dest_size)) {
+        pg->draw_time++;
+    }
 }

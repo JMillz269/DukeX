@@ -20,6 +20,7 @@
  */
 
 #include "hw/xbox/nv2a/nv2a_regs.h"
+#include "hw/xbox/nv2a/debug_gl.h"
 #include <hw/xbox/nv2a/nv2a_int.h>
 #include "debug.h"
 #include "renderer.h"
@@ -35,6 +36,8 @@ static void update_memory_buffer(NV2AState *d, hwaddr addr, hwaddr size,
     hwaddr end = TARGET_PAGE_ALIGN(addr + size);
     addr &= TARGET_PAGE_MASK;
     assert(end < memory_region_size(d->vram));
+
+    pgraph_gl_download_surfaces_in_range_if_dirty(pg, addr, end - addr);
 
     static hwaddr last_addr, last_end;
     if (quick && (addr >= last_addr) && (end <= last_end)) {
@@ -280,7 +283,7 @@ void pgraph_gl_init_buffers(NV2AState *d)
     glGenVertexArrays(1, &r->gl_vertex_array);
     glBindVertexArray(r->gl_vertex_array);
 
-    assert(glGetError() == GL_NO_ERROR);
+    ASSERT_NO_GL_ERROR();
 }
 
 void pgraph_gl_finalize_buffers(PGRAPHState *pg)

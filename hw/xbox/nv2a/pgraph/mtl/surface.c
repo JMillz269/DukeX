@@ -592,6 +592,9 @@ static bool color_format_info(unsigned int color_format,
         return true;
     case NV097_SET_SURFACE_FORMAT_COLOR_LE_X8R8G8B8_Z8R8G8B8:
     case NV097_SET_SURFACE_FORMAT_COLOR_LE_X8R8G8B8_O8R8G8B8:
+    /* Mapped like Vulkan (upstream 5c6c5501c7); the alpha bit is not forced */
+    case NV097_SET_SURFACE_FORMAT_COLOR_LE_X1A7R8G8B8_Z1A7R8G8B8:
+    case NV097_SET_SURFACE_FORMAT_COLOR_LE_X1A7R8G8B8_O1A7R8G8B8:
     case NV097_SET_SURFACE_FORMAT_COLOR_LE_A8R8G8B8:
         *format = MTL_IMAGE_BGRA8;
         *bpp = 4;

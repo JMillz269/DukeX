@@ -27,6 +27,14 @@
 
 DEF_UNIFORM_INFO_ARR(VshUniform, VSH_UNIFORM_DECL_X)
 
+static enum MaterialColorSource get_back_color_material_src(uint32_t csv0_c,
+                                                            uint32_t mask)
+{
+    unsigned int src = GET_MASK(csv0_c, mask);
+    assert(src <= MATERIAL_COLOR_SRC_SPECULAR);
+    return (enum MaterialColorSource)src;
+}
+
 static void set_fixed_function_vsh_state(PGRAPHState *pg,
                                          FixedFunctionVshState *state)
 {
@@ -64,8 +72,26 @@ static void set_fixed_function_vsh_state(PGRAPHState *pg,
         }
     }
 
+    state->texgen_infinite_viewer =
+        GET_MASK(pgraph_reg_r(pg, NV_PGRAPH_CSV0_D),
+                 NV_PGRAPH_CSV0_D_TEXGEN_REF) ==
+        NV_PGRAPH_CSV0_D_TEXGEN_REF_INFINITE_VIEWER;
+
     state->lighting =
         GET_MASK(pgraph_reg_r(pg, NV_PGRAPH_CSV0_C), NV_PGRAPH_CSV0_C_LIGHTING);
+    state->light_two_side = GET_MASK(pgraph_reg_r(pg, NV_PGRAPH_CSV0_C),
+                                     NV_PGRAPH_CSV0_C_LIGHT_TWO_SIDE_ENABLE);
+    if (state->lighting && state->light_two_side) {
+        uint32_t csv0_c = pgraph_reg_r(pg, NV_PGRAPH_CSV0_C);
+        state->back_emission_src =
+            get_back_color_material_src(csv0_c, NV_PGRAPH_CSV0_C_BACK_EMISSION);
+        state->back_ambient_src =
+            get_back_color_material_src(csv0_c, NV_PGRAPH_CSV0_C_BACK_AMBIENT);
+        state->back_diffuse_src =
+            get_back_color_material_src(csv0_c, NV_PGRAPH_CSV0_C_BACK_DIFFUSE);
+        state->back_specular_src =
+            get_back_color_material_src(csv0_c, NV_PGRAPH_CSV0_C_BACK_SPECULAR);
+    }
     if (state->lighting) {
         for (int i = 0; i < NV2A_MAX_LIGHTS; i++) {
             state->light[i] =
@@ -122,8 +148,6 @@ void pgraph_glsl_set_vsh_state(PGRAPHState *pg, VshState *vsh)
     vsh->ignore_specular_alpha =
         !GET_MASK(pgraph_reg_r(pg, NV_PGRAPH_CSV0_C),
                   NV_PGRAPH_CSV0_C_ALPHA_FROM_MATERIAL_SPECULAR);
-    vsh->specular_power = pg->specular_power;
-    vsh->specular_power_back = pg->specular_power_back;
 
     vsh->z_perspective = pgraph_reg_r(pg, NV_PGRAPH_CONTROL_0) &
                          NV_PGRAPH_CONTROL_0_Z_PERSPECTIVE_ENABLE;
@@ -301,6 +325,7 @@ MString *pgraph_glsl_gen_vsh(const VshState *state, GenVshGlslOptions opts)
     if (state->is_fixed_function) {
         pgraph_glsl_gen_vsh_ff(state, header, body);
     } else {
+        mstring_append(body, "  oFog = vshCarryFog;\n");
         pgraph_glsl_gen_vsh_prog(
             VSH_VERSION_XVS, (uint32_t *)state->programmable.program_data,
             state->programmable.program_length, header, body);
@@ -420,8 +445,8 @@ MString *pgraph_glsl_gen_vsh(const VshState *state, GenVshGlslOptions opts)
 
         if (state->ignore_specular_alpha) {
             mstring_append(body,
-                           "  vtxD1.w = 1.0;\n"
-                           "  vtxB1.w = 1.0;\n"
+                           "  vtxD1.a = 1.0;\n"
+                           "  vtxB1.a = 1.0;\n"
             );
         }
     } else {
@@ -521,10 +546,6 @@ void pgraph_glsl_set_vsh_uniform_values(PGRAPHState *pg, const VshState *state,
         memcpy(values->pointParams, pg->point_params, sizeof(pg->point_params));
     }
 
-    if (locs[VshUniform_material_alpha] != -1) {
-        values->material_alpha[0] = pg->material_alpha;
-    }
-
     if (locs[VshUniform_inlineValue] != -1) {
         pgraph_get_inline_values(pg, state->uniform_attrs, values->inlineValue,
                                  NULL);
@@ -537,6 +558,11 @@ void pgraph_glsl_set_vsh_uniform_values(PGRAPHState *pg, const VshState *state,
         float height = (float)pg->surface_binding_dim.height / aa_height;
         values->surfaceSize[0][0] = width;
         values->surfaceSize[0][1] = height;
+    }
+
+    if (locs[VshUniform_vshCarryFog] != -1) {
+        memcpy(values->vshCarryFog, pg->vsh_carry_fog,
+               sizeof(values->vshCarryFog));
     }
 
     if (state->is_fixed_function) {
@@ -591,8 +617,16 @@ void pgraph_glsl_set_vsh_uniform_values(PGRAPHState *pg, const VshState *state,
                    sizeof(pg->light_local_attenuation));
         }
 
-        if (locs[VshUniform_specularPower] != -1) {
-            values->specularPower[0] = pg->specular_power;
+        if (locs[VshUniform_specularParams] != -1) {
+            values->specularParams[0][0] = pg->specular_params[0];
+            values->specularParams[0][1] = pg->specular_params[1];
+            values->specularParams[0][2] = pg->specular_params[2];
+        }
+
+        if (locs[VshUniform_specularParamsBack] != -1) {
+            values->specularParamsBack[0][0] = pg->specular_params_back[0];
+            values->specularParamsBack[0][1] = pg->specular_params_back[1];
+            values->specularParamsBack[0][2] = pg->specular_params_back[2];
         }
     }
 }

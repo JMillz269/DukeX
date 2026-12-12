@@ -161,6 +161,10 @@ void pgraph_write(void *opaque, hwaddr addr, uint64_t val, unsigned int size)
         hwaddr context_address =
             PG_GET_MASK(NV_PGRAPH_CHANNEL_CTX_POINTER,
                      NV_PGRAPH_CHANNEL_CTX_POINTER_INST) << 4;
+        // See https://github.com/XboxDev/nxdk/blob/fc80bac41477b51d0be72dfad02a82157e4cd98c/lib/pbkit/pbkit.c#L1281
+        const hwaddr vsh_const_offset = 0x231C;
+        const hwaddr vsh_const_size =
+            NV2A_VERTEXSHADER_CONSTANTS * 4 * sizeof(uint32_t);
 
         if (val & NV_PGRAPH_CHANNEL_CTX_TRIGGER_READ_IN) {
 #if DEBUG_NV2A
@@ -179,9 +183,46 @@ void pgraph_write(void *opaque, hwaddr addr, uint64_t val, unsigned int size)
 
             pgraph_reg_w(pg, NV_PGRAPH_CTX_USER, context_user);
             // pgraph_set_context_user(d, context_user);
+
+            if (context_user & NV_PGRAPH_CTX_USER_CHANNEL_3D) {
+                assert(context_address + vsh_const_offset + vsh_const_size <=
+                       memory_region_size(&d->ramin));
+                const uint32_t *vsh_const_ptr =
+                    (const uint32_t *)(context_ptr + vsh_const_offset);
+                for (unsigned int i = 0; i < NV2A_VERTEXSHADER_CONSTANTS; ++i) {
+                    for (int j = 3; j >= 0; --j) {
+                        uint32_t c = ldl_le_p(vsh_const_ptr++);
+                        if (pg->vsh_constants[i][j] != c) {
+                            pg->vsh_constants[i][j] = c;
+                            pg->vsh_constants_dirty[i] = true;
+                        }
+                    }
+                }
+            }
         }
         if (val & NV_PGRAPH_CHANNEL_CTX_TRIGGER_WRITE_OUT) {
-            /* do stuff ... */
+            assert(context_address < memory_region_size(&d->ramin));
+
+            uint8_t *context_ptr = d->ramin_ptr + context_address;
+            uint32_t context_user = pgraph_reg_r(pg, NV_PGRAPH_CTX_USER);
+            stl_le_p((uint32_t *)context_ptr, context_user);
+
+            if (context_user & NV_PGRAPH_CTX_USER_CHANNEL_3D) {
+                assert(context_address + vsh_const_offset + vsh_const_size <=
+                       memory_region_size(&d->ramin));
+                uint32_t *vsh_const_ptr =
+                    (uint32_t *)(context_ptr + vsh_const_offset);
+                for (unsigned int i = 0; i < NV2A_VERTEXSHADER_CONSTANTS; ++i) {
+                    for (int j = 3; j >= 0; --j) {
+                        stl_le_p(vsh_const_ptr++, pg->vsh_constants[i][j]);
+                    }
+                }
+            }
+            memory_region_set_dirty(
+                &d->ramin, context_address,
+                (context_user & NV_PGRAPH_CTX_USER_CHANNEL_3D)
+                    ? vsh_const_offset + vsh_const_size
+                    : sizeof(context_user));
         }
 
         break;
@@ -249,14 +290,29 @@ void pgraph_init(NV2AState *d)
     qemu_mutex_init(&pg->renderer_lock);
     qemu_event_init(&pg->sync_complete, false);
     qemu_event_init(&pg->flush_complete, false);
-    qemu_cond_init(&pg->framebuffer_released);
     qemu_event_init(&pg->renderer_switch_complete, false);
     pg->renderer_switch_phase = PGRAPH_RENDERER_SWITCH_PHASE_IDLE;
 
     pg->frame_time = 0;
     pg->draw_time = 0;
 
-    pg->material_alpha = 0.0f;
+
+    {
+        const float pf_1_l = 0.0f;
+        const float pf_1_m = -0.494592f;
+        const float pf_1_n = 1.494592f;
+        for (int i = 0; i < NV2A_MAX_LIGHTS; i++) {
+            *(float *)&pg->ltctxa[NV_IGRAPH_XF_LTCTXA_L0_K + i * 2][0] = pf_1_l;
+            *(float *)&pg->ltctxa[NV_IGRAPH_XF_LTCTXA_L0_K + i * 2][1] = pf_1_m;
+            *(float *)&pg->ltctxa[NV_IGRAPH_XF_LTCTXA_L0_K + i * 2][2] = pf_1_n;
+        }
+        pg->specular_params[0] = pf_1_l;
+        pg->specular_params[1] = pf_1_m;
+        pg->specular_params[2] = pf_1_n;
+        pg->specular_params_back[0] = pf_1_l;
+        pg->specular_params_back[1] = pf_1_m;
+        pg->specular_params_back[2] = pf_1_n;
+    }
     PG_SET_MASK(NV_PGRAPH_CONTROL_3, NV_PGRAPH_CONTROL_3_SHADEMODE,
          NV_PGRAPH_CONTROL_3_SHADEMODE_SMOOTH);
     pg->primitive_mode = PRIM_TYPE_INVALID;
@@ -269,6 +325,7 @@ void pgraph_init(NV2AState *d)
     }
 
     pgraph_clear_dirty_reg_map(pg);
+    pgraph_vsh_carryover_reset(pg);
 }
 
 void pgraph_clear_dirty_reg_map(PGRAPHState *pg)
@@ -385,6 +442,8 @@ void pgraph_destroy(PGRAPHState *pg)
 {
     NV2AState *d = container_of(pg, NV2AState, pgraph);
 
+    pgraph_vsh_carryover_invalidate_cache(pg);
+
     if (pg->renderer->ops.finalize) {
        pg->renderer->ops.finalize(d);
     }
@@ -398,13 +457,26 @@ int nv2a_get_framebuffer_surface(void)
     PGRAPHState *pg = &d->pgraph;
     int s = 0;
 
-    qemu_mutex_lock(&pg->renderer_lock);
     assert(!pg->framebuffer_in_use);
-    pg->framebuffer_in_use = true;
+    while (true) {
+        qatomic_set_mb(&pg->framebuffer_in_use, true);
+        if (qatomic_read(&pg->renderer_switch_phase) ==
+            PGRAPH_RENDERER_SWITCH_PHASE_IDLE) {
+            break;
+        }
+        nv2a_release_framebuffer_surface();
+        qemu_event_wait(&pg->renderer_switch_complete);
+    }
+
+    qemu_mutex_lock(&pg->renderer_lock);
     if (pg->renderer->ops.get_framebuffer_surface) {
         s = pg->renderer->ops.get_framebuffer_surface(d);
     }
     qemu_mutex_unlock(&pg->renderer_lock);
+
+    if (!s) {
+        nv2a_release_framebuffer_surface();
+    }
 
     return s;
 }
@@ -413,10 +485,14 @@ void nv2a_release_framebuffer_surface(void)
 {
     NV2AState *d = g_nv2a;
     PGRAPHState *pg = &d->pgraph;
-    qemu_mutex_lock(&pg->renderer_lock);
-    pg->framebuffer_in_use = false;
-    qemu_cond_broadcast(&pg->framebuffer_released);
-    qemu_mutex_unlock(&pg->renderer_lock);
+
+    qatomic_set_mb(&pg->framebuffer_in_use, false);
+    if (qatomic_read(&pg->renderer_switch_phase) ==
+        PGRAPH_RENDERER_SWITCH_PHASE_REQUESTED) {
+        qemu_mutex_lock(&d->pfifo.lock);
+        pfifo_kick(d);
+        qemu_mutex_unlock(&d->pfifo.lock);
+    }
 }
 
 void nv2a_set_surface_scale_factor(unsigned int scale)
@@ -1076,15 +1152,17 @@ DEF_METHOD(NV097, SET_SURFACE_PITCH)
 DEF_METHOD(NV097, SET_SURFACE_COLOR_OFFSET)
 {
     d->pgraph.renderer->ops.surface_update(d, false, true, true);
-    pg->surface_color.buffer_dirty |= (pg->surface_color.offset != parameter);
-    pg->surface_color.offset = parameter;
+    hwaddr offset = parameter & 0x0FFFFFFF;
+    pg->surface_color.buffer_dirty |= (pg->surface_color.offset != offset);
+    pg->surface_color.offset = offset;
 }
 
 DEF_METHOD(NV097, SET_SURFACE_ZETA_OFFSET)
 {
     d->pgraph.renderer->ops.surface_update(d, false, true, true);
-    pg->surface_zeta.buffer_dirty |= (pg->surface_zeta.offset != parameter);
-    pg->surface_zeta.offset = parameter;
+    hwaddr offset = parameter & 0x0FFFFFFF;
+    pg->surface_zeta.buffer_dirty |= (pg->surface_zeta.offset != offset);
+    pg->surface_zeta.offset = offset;
 }
 
 DEF_METHOD_INC(NV097, SET_COMBINER_ALPHA_ICW)
@@ -1152,6 +1230,14 @@ DEF_METHOD(NV097, SET_COLOR_MATERIAL)
              (parameter >> 4) & 3);
     PG_SET_MASK(NV_PGRAPH_CSV0_C, NV_PGRAPH_CSV0_C_SPECULAR,
              (parameter >> 6) & 3);
+    PG_SET_MASK(NV_PGRAPH_CSV0_C, NV_PGRAPH_CSV0_C_BACK_EMISSION,
+                (parameter >> 8) & 3);
+    PG_SET_MASK(NV_PGRAPH_CSV0_C, NV_PGRAPH_CSV0_C_BACK_AMBIENT,
+                (parameter >> 10) & 3);
+    PG_SET_MASK(NV_PGRAPH_CSV0_C, NV_PGRAPH_CSV0_C_BACK_DIFFUSE,
+                (parameter >> 12) & 3);
+    PG_SET_MASK(NV_PGRAPH_CSV0_C, NV_PGRAPH_CSV0_C_BACK_SPECULAR,
+                (parameter >> 14) & 3);
 }
 
 DEF_METHOD(NV097, SET_FOG_MODE)
@@ -1692,7 +1778,8 @@ DEF_METHOD_INC(NV097, SET_MATERIAL_EMISSION)
 
 DEF_METHOD(NV097, SET_MATERIAL_ALPHA)
 {
-    pg->material_alpha = *(float*)&parameter;
+    pg->ltctxa[NV_IGRAPH_XF_LTCTXA_CM_COL][3] = parameter;
+    pg->ltctxa_dirty[NV_IGRAPH_XF_LTCTXA_CM_COL] = true;
 }
 
 DEF_METHOD(NV097, SET_SPECULAR_ENABLE)
@@ -1703,6 +1790,14 @@ DEF_METHOD(NV097, SET_SPECULAR_ENABLE)
 DEF_METHOD(NV097, SET_LIGHT_ENABLE_MASK)
 {
     PG_SET_MASK(NV_PGRAPH_CSV0_D, NV_PGRAPH_CSV0_D_LIGHTS, parameter);
+}
+
+DEF_METHOD(NV097, SET_LIGHT_TWO_SIDE_ENABLE)
+{
+    PG_SET_MASK(NV_PGRAPH_CSV0_C, NV_PGRAPH_CSV0_C_LIGHT_TWO_SIDE_ENABLE,
+                parameter);
+    PG_SET_MASK(NV_PGRAPH_SETUPRASTER,
+                NV_PGRAPH_SETUPRASTER_LIGHT_TWO_SIDE_ENABLE, parameter);
 }
 
 static unsigned int kelvin_map_texgen(uint32_t parameter, unsigned int channel)
@@ -1780,11 +1875,7 @@ DEF_METHOD_INC(NV097, SET_TEXTURE_MATRIX_ENABLE)
 
 DEF_METHOD(NV097, SET_POINT_SIZE)
 {
-    if (parameter > NV097_SET_POINT_SIZE_V_MAX) {
-        return;
-    }
-
-    pgraph_reg_w(pg, NV_PGRAPH_POINTSIZE, parameter);
+    pgraph_set_point_size(pg, parameter);
 }
 
 DEF_METHOD_INC(NV097, SET_PROJECTION_MATRIX)
@@ -1871,111 +1962,10 @@ DEF_METHOD_INC(NV097, SET_FOG_PLANE)
     pg->vsh_constants_dirty[NV_IGRAPH_XF_XFCTX_FOG] = true;
 }
 
-struct CurveCoefficients {
-  float a;
-  float b;
-  float c;
-};
-
-static const struct CurveCoefficients curve_coefficients[] = {
-  {1.000108475163, -9.838607076280, 54.829089549713},
-  {1.199164441703, -3.292603784852, 7.799987995214},
-  {8.653441252033, 29.189473787191, 43.586027561823},
-  {-531.307758450301, 117.398468683934, 113.155490738338},
-  {-4.662713151292, 1.221108944572, 1.217360986939},
-  {-124.435242105211, 35.401219563514, 35.408114377045},
-  {10672560.259502287954, 21565843.555823743343, 10894794.336297152564},
-  {-51973801.463933646679, -104199997.554352939129, -52225454.356278456748},
-  {972270.324080004124, 2025882.096547174733, 1054898.052467488218},
-};
-
-static const float kCoefficient0StepPoints[] = {
-  -0.022553957999, // power = 1.25
-  -0.421539008617, // power = 4.00
-  -0.678715527058, // power = 9.00
-  -0.838916420937, // power = 20.00
-  -0.961754500866, // power = 90.00
-  -0.990773200989, // power = 375.00
-  -0.994858562946, // power = 650.00
-  -0.996561050415, // power = 1000.00
-  -0.999547004700, // power = 1250.00
-};
-
-static float reconstruct_quadratic(float c0, const struct CurveCoefficients *coefficients) {
-  return coefficients->a + coefficients->b * c0 + coefficients->c * c0 * c0;
-}
-
-static float reconstruct_saturation_growth_rate(float c0, const struct CurveCoefficients *coefficients) {
-  return (coefficients->a * c0) / (coefficients->b + coefficients->c * c0);
-}
-
-static float (* const reconstruct_func_map[])(float, const struct CurveCoefficients *) = {
-  reconstruct_quadratic, // 1.0..1.25 max error 0.01 %
-  reconstruct_quadratic, // 1.25..4.0 max error 2.2 %
-  reconstruct_quadratic, // 4.0..9.0 max error 2.3 %
-  reconstruct_saturation_growth_rate, // 9.0..20.0 max error 1.4 %
-  reconstruct_saturation_growth_rate, // 20.0..90.0 max error 2.1 %
-  reconstruct_saturation_growth_rate, // 90.0..375.0 max error 2.8%
-  reconstruct_quadratic, // 375..650 max error 1.0 %
-  reconstruct_quadratic, // 650..1000 max error 1.7%
-  reconstruct_quadratic, // 1000..1250 max error 1.0%
-};
-
-static float reconstruct_specular_power(const float *params) {
-  // See https://github.com/dracc/xgu/blob/db3172d8c983629f0dc971092981846da22438ae/xgux.h#L279
-
-  // Values < 1.0 will result in a positive c1 and (c2 - c0 * 2) will be very
-  // close to the original value.
-  if (params[1] > 0.0f && params[2] < 1.0f) {
-    return params[2] - (params[0] * 2.0f);
-  }
-
-  float c0 = params[0];
-  float c3 = params[3];
-  // FIXME: This handling is not correct, but is distinct without crashing.
-  // It does not appear possible for a DirectX-generated value to be positive,
-  // so while this differs from hardware behavior, it may be irrelevant in
-  // practice.
-  if (c0 > 0.0f || c3 > 0.0f) {
-    return 0.0001f;
-  }
-
-  float reconstructed_power = 0.f;
-  for (uint32_t i = 0; i < sizeof(kCoefficient0StepPoints) / sizeof(kCoefficient0StepPoints[0]); ++i) {
-    if (c0 > kCoefficient0StepPoints[i]) {
-      reconstructed_power = reconstruct_func_map[i](c0, &curve_coefficients[i]);
-      break;
-    }
-  }
-
-  float reconstructed_half_power = 0.f;
-  for (uint32_t i = 0; i < sizeof(kCoefficient0StepPoints) / sizeof(kCoefficient0StepPoints[0]); ++i) {
-    if (c3 > kCoefficient0StepPoints[i]) {
-      reconstructed_half_power = reconstruct_func_map[i](c3, &curve_coefficients[i]);
-      break;
-    }
-  }
-
-  // The range can be extended beyond 1250 by using the half power params. This
-  // will only work for DirectX generated values, arbitrary params could
-  // erroneously trigger this.
-  //
-  // There are some very low power (~1) values that have inverted powers, but
-  // they are easily identified by comparatively high c0 parameters.
-  if (reconstructed_power == 0.f || (reconstructed_half_power > reconstructed_power && c0 < -0.1f)) {
-    return reconstructed_half_power * 2.f;
-  }
-
-  return reconstructed_power;
-}
-
 DEF_METHOD_INC(NV097, SET_SPECULAR_PARAMS)
 {
     int slot = (method - NV097_SET_SPECULAR_PARAMS) / 4;
     pg->specular_params[slot] = *(float *)&parameter;
-    if (slot == 5) {
-        pg->specular_power = reconstruct_specular_power(pg->specular_params);
-    }
 }
 
 DEF_METHOD_INC(NV097, SET_SCENE_AMBIENT_COLOR)
@@ -1984,6 +1974,26 @@ DEF_METHOD_INC(NV097, SET_SCENE_AMBIENT_COLOR)
     // ??
     pg->ltctxa[NV_IGRAPH_XF_LTCTXA_FR_AMB][slot] = parameter;
     pg->ltctxa_dirty[NV_IGRAPH_XF_LTCTXA_FR_AMB] = true;
+}
+
+DEF_METHOD_INC(NV097, SET_BACK_SCENE_AMBIENT_COLOR)
+{
+    int slot = (method - NV097_SET_BACK_SCENE_AMBIENT_COLOR) / 4;
+    pg->ltctxa[NV_IGRAPH_XF_LTCTXA_BR_AMB][slot] = parameter;
+    pg->ltctxa_dirty[NV_IGRAPH_XF_LTCTXA_BR_AMB] = true;
+}
+
+DEF_METHOD(NV097, SET_BACK_MATERIAL_ALPHA)
+{
+    pg->ltctxa[NV_IGRAPH_XF_LTCTXA_BCM_COL][3] = parameter;
+    pg->ltctxa_dirty[NV_IGRAPH_XF_LTCTXA_BCM_COL] = true;
+}
+
+DEF_METHOD_INC(NV097, SET_BACK_MATERIAL_EMISSION)
+{
+    int slot = (method - NV097_SET_BACK_MATERIAL_EMISSION) / 4;
+    pg->ltctxa[NV_IGRAPH_XF_LTCTXA_BCM_COL][slot] = parameter;
+    pg->ltctxa_dirty[NV_IGRAPH_XF_LTCTXA_BCM_COL] = true;
 }
 
 DEF_METHOD_INC(NV097, SET_VIEWPORT_OFFSET)
@@ -2053,6 +2063,7 @@ DEF_METHOD_INC(NV097, SET_TRANSFORM_PROGRAM)
     assert(program_load < NV2A_MAX_TRANSFORM_PROGRAM_LENGTH);
     pg->program_data[program_load][slot%4] = parameter;
     pg->program_data_dirty = true;
+    pg->vsh_carry_cache_dirty = true;
 
     if (slot % 4 == 3) {
         PG_SET_MASK(NV_PGRAPH_CHEOPS_OFFSET,
@@ -2977,9 +2988,6 @@ DEF_METHOD_INC(NV097, SET_SPECULAR_PARAMS_BACK)
 {
     int slot = (method - NV097_SET_SPECULAR_PARAMS_BACK) / 4;
     pg->specular_params_back[slot] = *(float *)&parameter;
-    if (slot == 5) {
-        pg->specular_power_back = reconstruct_specular_power(pg->specular_params_back);
-    }
 }
 
 DEF_METHOD(NV097, SET_SHADER_CLIP_PLANE_MODE)
@@ -3138,10 +3146,15 @@ void pgraph_get_clear_color(PGRAPHState *pg, float rgba[4])
      *        As GL doesn't own those pixels we'd have to do this on
      *        our own in xbox memory.
      */
+    case NV097_SET_SURFACE_FORMAT_COLOR_LE_X1R5G5B5_Z1R5G5B5:
+    case NV097_SET_SURFACE_FORMAT_COLOR_LE_X8R8G8B8_Z8R8G8B8:
+        *a = 0.f;
+        break;
     case NV097_SET_SURFACE_FORMAT_COLOR_LE_X1A7R8G8B8_Z1A7R8G8B8:
+        *a = ((clear_color >> 24) & 0x7F) / 255.0f;
+        break;
     case NV097_SET_SURFACE_FORMAT_COLOR_LE_X1A7R8G8B8_O1A7R8G8B8:
-        *a = ((clear_color >> 24) & 0x7F) / 127.0f;
-        assert(!"CLEAR_SURFACE handling for LE_X1A7R8G8B8_Z1A7R8G8B8 and LE_X1A7R8G8B8_O1A7R8G8B8 is untested"); /* Untested */
+        *a = (0x80 | ((clear_color >> 24) & 0x7F)) / 255.0f;
         break;
     case NV097_SET_SURFACE_FORMAT_COLOR_LE_A8R8G8B8:
         *a = ((clear_color >> 24) & 0xFF) / 255.0f;
@@ -3217,7 +3230,8 @@ static void do_wait_for_renderer_switch(CPUState *cpu, run_on_cpu_data data)
     NV2AState *d = (NV2AState *)data.host_ptr;
 
     qemu_mutex_lock(&d->pfifo.lock);
-    d->pgraph.renderer_switch_phase = PGRAPH_RENDERER_SWITCH_PHASE_CPU_WAITING;
+    qatomic_set(&d->pgraph.renderer_switch_phase,
+                PGRAPH_RENDERER_SWITCH_PHASE_CPU_WAITING);
     pfifo_kick(d);
     qemu_mutex_unlock(&d->pfifo.lock);
     qemu_event_wait(&d->pgraph.renderer_switch_complete);
@@ -3230,8 +3244,15 @@ void pgraph_process_pending(NV2AState *d)
 
     if (g_config.display.renderer != pg->renderer->type &&
         pg->renderer_switch_phase == PGRAPH_RENDERER_SWITCH_PHASE_IDLE) {
-        pg->renderer_switch_phase = PGRAPH_RENDERER_SWITCH_PHASE_STARTED;
         qemu_event_reset(&pg->renderer_switch_complete);
+        qatomic_set_mb(&pg->renderer_switch_phase,
+                       PGRAPH_RENDERER_SWITCH_PHASE_REQUESTED);
+    }
+
+    if (pg->renderer_switch_phase == PGRAPH_RENDERER_SWITCH_PHASE_REQUESTED &&
+        !qatomic_read(&pg->framebuffer_in_use)) {
+        qatomic_set(&pg->renderer_switch_phase,
+                    PGRAPH_RENDERER_SWITCH_PHASE_STARTED);
         async_safe_run_on_cpu(qemu_get_cpu(0), do_wait_for_renderer_switch,
                               RUN_ON_CPU_HOST_PTR(d));
     }
@@ -3252,10 +3273,6 @@ void pgraph_process_pending(NV2AState *d)
 
             qemu_mutex_unlock(&d->pfifo.lock);
             qemu_mutex_lock(&d->pgraph.lock);
-            while (pg->framebuffer_in_use) {
-                qemu_cond_wait(&d->pgraph.framebuffer_released,
-                               &d->pgraph.renderer_lock);
-            }
 
             if (pg->renderer->ops.finalize) {
                 pg->renderer->ops.finalize(d);
@@ -3268,7 +3285,8 @@ void pgraph_process_pending(NV2AState *d)
         qemu_mutex_unlock(&d->pgraph.lock);
         qemu_mutex_lock(&d->pfifo.lock);
 
-        pg->renderer_switch_phase = PGRAPH_RENDERER_SWITCH_PHASE_IDLE;
+        qatomic_set(&pg->renderer_switch_phase,
+                    PGRAPH_RENDERER_SWITCH_PHASE_IDLE);
         qemu_event_set(&pg->renderer_switch_complete);
     }
 }

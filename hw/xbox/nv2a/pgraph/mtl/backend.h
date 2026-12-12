@@ -117,6 +117,7 @@ typedef enum MtlTexFormat {
     MTL_TEX_R8,
     MTL_TEX_RG8,
     MTL_TEX_R16,
+    MTL_TEX_RG16,
     MTL_TEX_R32_UINT,
     MTL_TEX_BC1,
     MTL_TEX_BC2,

@@ -26,7 +26,6 @@
 typedef enum Conversion {
     CONVERT_NONE,
     CONVERT_SHARED, /* pgraph_convert_texture_data */
-    CONVERT_R6G5B5,
     CONVERT_A4R4G4B4,
     CONVERT_DXT,
 } Conversion;
@@ -78,7 +77,8 @@ static const Format formats[66] = {
     F(LU_IMAGE_X8R8G8B8, BGRA8, NONE, ID, ID, ID, 1),
     F(LU_IMAGE_A8, R8, NONE, 1, 1, 1, R),
     F(LU_IMAGE_A8Y8, RG8, NONE, R, R, R, G),
-    F(SZ_R6G5B5, RGBA8_SNORM, R6G5B5, ID, ID, ID, ID),
+    /* Shared conversion gives RGBA8 (upstream 4c236c7061, 03b988c9d7) */
+    F(SZ_R6G5B5, RGBA8, SHARED, ID, ID, ID, 1),
     F(SZ_G8B8, RG8, NONE, R, G, R, G),
     F(SZ_R8B8, RG8, NONE, G, R, R, G),
     F(LC_IMAGE_CR8YB8CB8YA8, RGBA8, SHARED, ID, ID, ID, ID),
@@ -88,7 +88,12 @@ static const Format formats[66] = {
     F(LU_IMAGE_DEPTH_X8_Y24_FLOAT, R32_UINT, NONE, R, 1, 0, 0),
     F(LU_IMAGE_DEPTH_Y16_FIXED, R16, NONE, R, 0, 0, 0),
     F(LU_IMAGE_DEPTH_Y16_FLOAT, R16, NONE, R, 0, 1, 0),
-    F(LU_IMAGE_Y16, R16, NONE, R, R, R, 1),
+    /* Y16 read as two bytes, as upstream ac72edfc2b */
+    F(SZ_Y16, RG8, NONE, 1, G, R, 1),
+    F(LU_IMAGE_Y16, RG8, NONE, 1, G, R, 1),
+    /* R = YA, G = YB; the pixel shader decodes it (TEX_ENCODING_YB16YA16) */
+    F(SZ_YB_16_YA_16, RG16, NONE, ID, ID, ID, ID),
+    F(LU_IMAGE_YB16YA16, RG16, NONE, ID, ID, ID, ID),
     F(SZ_A8B8G8R8, RGBA8, NONE, ID, ID, ID, ID),
     F(SZ_B8G8R8A8, RGBA8, NONE, G, B, A, R),
     F(SZ_R8G8B8A8, RGBA8, NONE, A, B, G, R),
@@ -341,21 +346,6 @@ static uint8_t *convert_pixels(const TextureShape *s, const Format *format,
         }
         *out_bpp = 4;
         return (uint8_t *)out;
-    }
-    case CONVERT_R6G5B5: {
-        if (depth != 1) {
-            return NULL;
-        }
-        uint8_t *rgb = pgraph_convert_texture_data(
-            *s, pixels, palette, width, height, 1, pitch, 0, NULL);
-        uint8_t *rgba = g_malloc_n((size_t)width * height, 4);
-        for (size_t i = 0; i < (size_t)width * height; i++) {
-            memcpy(rgba + i * 4, rgb + i * 3, 3);
-            rgba[i * 4 + 3] = 127;
-        }
-        g_free(rgb);
-        *out_bpp = 4;
-        return rgba;
     }
     default:
         return NULL;
@@ -806,7 +796,8 @@ static void look_up(NV2AState *d, int i, MtlTextureSlot *slot)
     if (!format->supported || s.dimensionality < 2 || s.dimensionality > 3 ||
         (basic.linear && (s.dimensionality != 2 || s.cubemap)) ||
         (s.cubemap && s.dimensionality != 2) ||
-        (format->conversion == CONVERT_R6G5B5 && s.dimensionality == 3)) {
+        (s.color_format == NV097_SET_TEXTURE_FORMAT_COLOR_SZ_R6G5B5 &&
+         s.dimensionality == 3)) {
         r->stats.unsupported_textures++;
         return;
     }

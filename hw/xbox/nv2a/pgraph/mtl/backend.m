@@ -1901,6 +1901,8 @@ static MTLPixelFormat texture_format(MtlTexFormat format)
         return MTLPixelFormatRG8Unorm;
     case MTL_TEX_R16:
         return MTLPixelFormatR16Unorm;
+    case MTL_TEX_RG16:
+        return MTLPixelFormatRG16Unorm;
     case MTL_TEX_R32_UINT:
         return MTLPixelFormatR32Uint;
     case MTL_TEX_BC1:

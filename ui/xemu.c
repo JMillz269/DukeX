@@ -54,6 +54,7 @@
 
 #include "hw/xbox/smbus.h" // For eject, drive tray
 #include "hw/xbox/nv2a/nv2a.h"
+#include "hw/xbox/nv2a/debug_gl.h"
 #ifdef CONFIG_IOS
 #include "hw/xbox/nv2a/debug.h"
 #endif
@@ -74,6 +75,10 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include "xemu-ios-cpu-stats.h"
 #endif
+#endif
+
+#ifdef _WIN32
+#include "xui/win32-dxgi-present.h"
 #endif
 
 #ifndef DEBUG_XEMU_C
@@ -958,8 +963,30 @@ static void handle_windowevent(SDL_Event *ev)
                 g_config.display.window.last_width = ev->window.data1;
                 g_config.display.window.last_height = ev->window.data2;
             }
+
+#ifdef _WIN32
+            if (win32_dxgi_present_is_active()) {
+                int width;
+                int height;
+                if (!SDL_GetWindowSizeInPixels(scon->real_window, &width,
+                                               &height)) {
+                    fprintf(stderr, "SDL_GetWindowSizeInPixels failed "
+                                    "responding to resize event.\n");
+                } else {
+                    win32_dxgi_present_resize(width, height);
+                }
+            }
+#endif
         }
         break;
+#ifdef _WIN32
+    case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+        if (win32_dxgi_present_is_active()) {
+            win32_dxgi_present_resize(ev->window.data1, ev->window.data2);
+        }
+        break;
+#endif
+
     case SDL_EVENT_WINDOW_FOCUS_GAINED:
     case SDL_EVENT_WINDOW_MOUSE_ENTER:
         if (!gui_grab && (qemu_input_is_absolute(scon->dcl.con) || absolute_enabled)) {
@@ -1184,31 +1211,6 @@ static void xb_surface_gl_create_texture(DisplaySurface *surface)
 
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-}
-
-static void xb_surface_gl_destroy_texture(DisplaySurface *surface)
-{
-    if (!surface || !surface->texture) {
-        return;
-    }
-#ifdef CONFIG_IOS
-    if (surface->texture == ios_fallback_texture) {
-        surface->texture = 0;
-        surface->texture_width = 0;
-        surface->texture_height = 0;
-        surface->texture_internal_format = 0;
-        surface->texture_format = 0;
-        surface->texture_type = 0;
-        return;
-    }
-#endif
-    glDeleteTextures(1, &surface->texture);
-    surface->texture = 0;
-    surface->texture_width = 0;
-    surface->texture_height = 0;
-    surface->texture_internal_format = 0;
-    surface->texture_format = 0;
-    surface->texture_type = 0;
 }
 
 static bool xb_console_gl_check_format(DisplayChangeListener *dcl,
@@ -1491,7 +1493,10 @@ static void gl_render_frame(struct xemu_console *scon)
     bool ios_uploaded_fallback_texture = false;
 #endif
 
+    /* Held only when a surface was returned; release only then */
+    bool nv2a_surface_held = tex != 0;
     XEMU_GL_CHECK("nv2a framebuffer surface lookup");
+    ASSERT_NO_GL_ERROR();
 
     if (tex == 0) {
 #ifdef CONFIG_IOS
@@ -1539,10 +1544,12 @@ static void gl_render_frame(struct xemu_console *scon)
         xb_surface_gl_create_texture(scon->surface);
 #endif
         tex = scon->surface->texture;
-        flip_required = true;
 #ifndef CONFIG_IOS
+        /* iOS keeps the fallback texture cached in the surface */
+        scon->surface->texture = 0;
         release_surface_texture = true;
 #endif
+        flip_required = true;
         xemu_main_loop_unlock();
         XEMU_GL_CHECK("fallback framebuffer upload");
 #ifdef CONFIG_IOS
@@ -1559,6 +1566,11 @@ static void gl_render_frame(struct xemu_console *scon)
 #ifdef CONFIG_IOS
     ios_log_render_stats(scon, ios_used_nv2a_texture,
                          ios_uploaded_fallback_texture, tex);
+#endif
+#ifdef _WIN32
+    if (win32_dxgi_present_is_active()) {
+        win32_dxgi_present_begin_frame();
+    }
 #endif
 
     glClearColor(0, 0, 0, 0);
@@ -1589,15 +1601,30 @@ static void gl_render_frame(struct xemu_console *scon)
     XEMU_GL_CHECK("glFinish");
 
     if (release_surface_texture) {
-        xemu_main_loop_lock();
-        xb_surface_gl_destroy_texture(scon->surface);
-        xemu_main_loop_unlock();
+        glDeleteTextures(1, &tex);
         XEMU_GL_CHECK("fallback framebuffer release");
+    } else if (nv2a_surface_held) {
+        nv2a_release_framebuffer_surface();
     }
 
-    nv2a_release_framebuffer_surface();
+#ifdef _WIN32
+    if (win32_dxgi_present_is_active()) {
+        win32_dxgi_present_end_frame(g_config.display.window.vsync);
+    } else {
+        static bool warned = false;
+        if (!warned) {
+            fprintf(stderr,
+                    "win32_dxgi present failed or unavailable, falling back to "
+                    "SDL_GL_SwapWindow\n");
+            warned = true;
+        }
+        SDL_GL_SwapWindow(scon->real_window);
+    }
+#else
     SDL_GL_SwapWindow(scon->real_window);
+#endif
     XEMU_GL_CHECK("SDL_GL_SwapWindow");
+    ASSERT_NO_GL_ERROR();
 
     qatomic_set(&rendering, false);
 
@@ -1616,8 +1643,22 @@ static bool event_watch_callback(void *userdata, SDL_Event *event)
     }
 #endif
 
-    if (event->type == SDL_EVENT_WINDOW_EXPOSED ||
-        event->type == SDL_EVENT_WINDOW_RESIZED) {
+    if (event->type == SDL_EVENT_WINDOW_RESIZED) {
+#ifdef _WIN32
+        if (win32_dxgi_present_is_active()) {
+            int width;
+            int height;
+            if (!SDL_GetWindowSizeInPixels(scon->real_window, &width,
+                                           &height)) {
+                fprintf(stderr, "SDL_GetWindowSizeInPixels failed "
+                                "responding to resize event.\n");
+            } else {
+                win32_dxgi_present_resize(width, height);
+            }
+        }
+#endif
+        gl_render_frame(scon);
+    } else if (event->type == SDL_EVENT_WINDOW_EXPOSED) {
         gl_render_frame(scon);
     }
 
@@ -1927,6 +1968,9 @@ static void display_early_init(DisplayOptions *o)
 
     SDL_GL_MakeCurrent(m_window, m_context);
     SDL_GL_SetSwapInterval(g_config.display.window.vsync ? 1 : 0);
+#ifdef _WIN32
+    win32_dxgi_present_init(m_window);
+#endif
     xemu_hud_init(m_window, m_context);
 }
 
@@ -2035,6 +2079,9 @@ static void display_finalize(void)
 #endif
     if (!use_vulkan_presenter) {
         SDL_RemoveEventWatch(event_watch_callback, &scon_list[0]);
+#ifdef _WIN32
+        win32_dxgi_present_cleanup();
+#endif
         SDL_GL_MakeCurrent(NULL, NULL);
         SDL_GL_DestroyContext(m_context);
     }

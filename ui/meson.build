@@ -35,7 +35,9 @@ xemu_ss.add(files(
 ))
 
 if host_os == 'windows'
-  xemu_ss.add(nvapi)
+  d3d11 = cc.find_library('d3d11', required: true)
+  dxgi = cc.find_library('dxgi', required: true)
+  xemu_ss.add(nvapi, d3d11, dxgi)
 endif
 
 subdir('xui')
@@ -45,7 +47,7 @@ if host_os == 'darwin' and not host_is_ios
   xemu_ss.add(xemu_cocoa)
 endif
 
-if host_os == 'linux'
+if host_os == 'linux' or host_os == 'freebsd'
   xemu_ss.add([gtk, files('xemu-os-utils-linux.c')])
 elif host_os == 'windows'
   xemu_ss.add(files('xemu-os-utils-windows.c'))
