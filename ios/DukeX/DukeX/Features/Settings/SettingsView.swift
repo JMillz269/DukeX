@@ -135,7 +135,12 @@ struct SettingsView: View {
                 }
                 .disabled(!store.metalRendererEnabled)
 
-                Text("Both cut GPU memory traffic (less heat). Keep Depth: draws without depth testing stay in the current render pass instead of splitting it. Submit at Pass Breaks: batches of draws are sent to the GPU when a render pass ends, not in the middle of one. Off: the old behavior. Changes apply on the next launch.")
+                Toggle(isOn: $store.metalFoldClearsEnabled) {
+                    Label("Metal: Clear in Next Pass", systemImage: "eraser")
+                }
+                .disabled(!store.metalRendererEnabled)
+
+                Text("Keep Depth (on): draws without depth testing stay in the current render pass instead of splitting it. Clear in Next Pass (on): a full depth clear happens at the start of the next render pass instead of in a pass of its own. Submit at Pass Breaks (off by default): sends draws to the GPU only when a render pass ends; fewer passes, but it ran hotter in Hunter. Changes apply on the next launch.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 

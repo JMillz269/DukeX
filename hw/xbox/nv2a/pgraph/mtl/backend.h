@@ -319,6 +319,11 @@ uint64_t mtl_backend_take_gpu_ns(MtlBackend *backend);
  */
 void mtl_backend_set_submit(MtlBackend *backend, unsigned int draws,
                             bool defer);
+/*
+ * Whole depth/stencil clears become the next draw pass's load action instead
+ * of a pass of their own.
+ */
+void mtl_backend_set_fold_clears(MtlBackend *backend, bool fold);
 /* Command buffers submitted since the last call */
 unsigned int mtl_backend_take_submits(MtlBackend *backend);
 /* Whether a draw pass into exactly these targets is open */

@@ -746,7 +746,9 @@ final class EmulatorCoreRuntime: ObservableObject {
         let metalKeepDepth =
             UserDefaults.standard.object(forKey: EmulatorFileStore.metalKeepDepthEnabledKey) as? Bool ?? true
         let metalDeferSubmit =
-            UserDefaults.standard.object(forKey: EmulatorFileStore.metalDeferSubmitEnabledKey) as? Bool ?? true
+            UserDefaults.standard.object(forKey: EmulatorFileStore.metalDeferSubmitEnabledKey) as? Bool ?? false
+        let metalFoldClears =
+            UserDefaults.standard.object(forKey: EmulatorFileStore.metalFoldClearsEnabledKey) as? Bool ?? true
         let asyncShaders =
             UserDefaults.standard.object(forKey: EmulatorFileStore.asyncShadersEnabledKey) as? Bool ?? true
         let depthWriteback =
@@ -820,6 +822,7 @@ final class EmulatorCoreRuntime: ObservableObject {
             ("XEMU_IOS_METAL_QUERIES", metalQueries ? "1" : "0"),
             ("XEMU_IOS_METAL_KEEP_DEPTH", metalKeepDepth ? "1" : "0"),
             ("XEMU_IOS_METAL_DEFER_SUBMIT", metalDeferSubmit ? "1" : "0"),
+            ("XEMU_IOS_METAL_FOLD_CLEARS", metalFoldClears ? "1" : "0"),
             ("XEMU_IOS_DEPTH_WRITEBACK", depthWriteback ? "1" : "0"),
             ("XEMU_IOS_ASYNC_SHADERS", asyncShaders ? "1" : "0"),
             ("XEMU_IOS_AUDIO_ALL_CORES", audioAllCores ? "1" : "0"),

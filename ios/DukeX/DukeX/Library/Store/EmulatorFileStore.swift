@@ -119,6 +119,11 @@ final class EmulatorFileStore: ObservableObject {
             UserDefaults.standard.set(metalDeferSubmitEnabled, forKey: Self.metalDeferSubmitEnabledKey)
         }
     }
+    @Published var metalFoldClearsEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(metalFoldClearsEnabled, forKey: Self.metalFoldClearsEnabledKey)
+        }
+    }
     @Published var metalQueriesEnabled: Bool {
         didSet {
             UserDefaults.standard.set(metalQueriesEnabled, forKey: Self.metalQueriesEnabledKey)
@@ -340,7 +345,9 @@ final class EmulatorFileStore: ObservableObject {
     static let hardSSEEnabledKey = "DukeXHardSSEEnabled"
     static let metalQueriesEnabledKey = "DukeXMetalQueriesEnabled"
     static let metalKeepDepthEnabledKey = "DukeXMetalKeepDepthEnabled"
-    static let metalDeferSubmitEnabledKey = "DukeXMetalDeferSubmitEnabled"
+    // New key: the first version defaulted to on, and runs hotter
+    static let metalDeferSubmitEnabledKey = "DukeXMetalDeferSubmitEnabled2"
+    static let metalFoldClearsEnabledKey = "DukeXMetalFoldClearsEnabled"
     static let asyncShadersEnabledKey = "DukeXAsyncShadersEnabled"
     static let depthWritebackEnabledKey = "DukeXDepthWritebackEnabled"
     static let firstFitLocksEnabledKey = "DukeXFirstFitLocksEnabled"
@@ -522,7 +529,8 @@ final class EmulatorFileStore: ObservableObject {
         hardSSEEnabled = UserDefaults.standard.object(forKey: Self.hardSSEEnabledKey) as? Bool ?? true
         metalQueriesEnabled = UserDefaults.standard.object(forKey: Self.metalQueriesEnabledKey) as? Bool ?? true
         metalKeepDepthEnabled = UserDefaults.standard.object(forKey: Self.metalKeepDepthEnabledKey) as? Bool ?? true
-        metalDeferSubmitEnabled = UserDefaults.standard.object(forKey: Self.metalDeferSubmitEnabledKey) as? Bool ?? true
+        metalDeferSubmitEnabled = UserDefaults.standard.object(forKey: Self.metalDeferSubmitEnabledKey) as? Bool ?? false
+        metalFoldClearsEnabled = UserDefaults.standard.object(forKey: Self.metalFoldClearsEnabledKey) as? Bool ?? true
         asyncShadersEnabled = UserDefaults.standard.object(forKey: Self.asyncShadersEnabledKey) as? Bool ?? true
         depthWritebackEnabled = UserDefaults.standard.object(forKey: Self.depthWritebackEnabledKey) as? Bool ?? true
         firstFitLocksEnabled = UserDefaults.standard.object(forKey: Self.firstFitLocksEnabledKey) as? Bool ?? false

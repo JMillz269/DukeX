@@ -164,6 +164,14 @@ struct MtlImage {
     id<MTLTexture> stencil; /* View of a depth image's stencil plane */
     MtlImageFormat format;
     unsigned int width, height;
+    /*
+     * A whole depth/stencil clear not encoded yet (fold_clears): the next
+     * draw pass on the image clears it in its load action instead of a
+     * pass of its own; anything else first encodes it (resolve_clear).
+     */
+    bool pending_depth, pending_stencil;
+    float pending_depth_value;
+    uint32_t pending_stencil_value;
 };
 
 /*
@@ -236,6 +244,7 @@ typedef struct GpuProf {
 
 struct MtlBackend {
     struct GpuProf *prof;
+    bool fold_clears;
     unsigned int submit_draws, draws_since_submit, submits;
     bool defer_submit;
     CAMetalLayer *layer;
@@ -903,6 +912,8 @@ MtlBackend *mtl_backend_create(void *metal_layer, void *vram, size_t vram_size,
 
         MtlBackend *backend = calloc(1, sizeof(*backend));
         backend->layer = [layer retain];
+        /* Only ever rendered to: lets the drawable stay compressed */
+        layer.framebufferOnly = YES;
         backend->device = MTLCreateSystemDefaultDevice();
         if (!backend->device) {
             *error = "Metal renderer: no Metal device";
@@ -1281,6 +1292,40 @@ void mtl_shader_destroy(MtlShader *shader)
     free(shader);
 }
 
+/* Encode a pending whole clear of a depth image as a pass of its own */
+static void resolve_clear(MtlBackend *backend, MtlImage *image)
+{
+    if (!image || (!image->pending_depth && !image->pending_stencil)) {
+        return;
+    }
+
+    @autoreleasepool {
+        MTLRenderPassDescriptor *pass =
+            [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.depthAttachment.texture = image->texture;
+        pass.depthAttachment.loadAction =
+            image->pending_depth ? MTLLoadActionClear : MTLLoadActionLoad;
+        pass.depthAttachment.clearDepth = image->pending_depth_value;
+        pass.depthAttachment.storeAction = MTLStoreActionStore;
+        pass.stencilAttachment.texture = image->texture;
+        pass.stencilAttachment.loadAction =
+            image->pending_stencil ? MTLLoadActionClear : MTLLoadActionLoad;
+        pass.stencilAttachment.clearStencil = image->pending_stencil_value;
+        pass.stencilAttachment.storeAction = MTLStoreActionStore;
+        image->pending_depth = image->pending_stencil = false;
+
+        end_pass(backend);
+        prof_begin(backend, pass, PASS_DEPTH_CLEAR);
+        [[open_commands(backend) renderCommandEncoderWithDescriptor:pass]
+            endEncoding];
+    }
+}
+
+void mtl_backend_set_fold_clears(MtlBackend *backend, bool fold)
+{
+    backend->fold_clears = fold;
+}
+
 void mtl_image_clear_depth(MtlBackend *backend, MtlImage *image,
                            unsigned int x, unsigned int y, unsigned int width,
                            unsigned int height, bool clear_depth, float depth,
@@ -1290,6 +1335,24 @@ void mtl_image_clear_depth(MtlBackend *backend, MtlImage *image,
     if (!which) {
         return;
     }
+
+    if (backend->fold_clears && x == 0 && y == 0 && width >= image->width &&
+        height >= image->height) {
+        /* The open pass draws into the image: later draws see the clear */
+        if (backend->pass && backend->pass_depth == image->texture) {
+            end_pass(backend);
+        }
+        if (clear_depth) {
+            image->pending_depth = true;
+            image->pending_depth_value = depth;
+        }
+        if (clear_stencil) {
+            image->pending_stencil = true;
+            image->pending_stencil_value = stencil & 0xff;
+        }
+        return;
+    }
+    resolve_clear(backend, image);
 
     @autoreleasepool {
         MTLRenderPassDescriptor *pass =
@@ -1587,12 +1650,18 @@ static bool begin_pass(MtlBackend *backend, const MtlDraw *draw)
         desc.colorAttachments[0].storeAction = MTLStoreActionStore;
     }
     if (depth) {
+        MtlImage *image = draw->depth;
         desc.depthAttachment.texture = depth;
-        desc.depthAttachment.loadAction = MTLLoadActionLoad;
+        desc.depthAttachment.loadAction =
+            image->pending_depth ? MTLLoadActionClear : MTLLoadActionLoad;
+        desc.depthAttachment.clearDepth = image->pending_depth_value;
         desc.depthAttachment.storeAction = MTLStoreActionStore;
         desc.stencilAttachment.texture = depth;
-        desc.stencilAttachment.loadAction = MTLLoadActionLoad;
+        desc.stencilAttachment.loadAction =
+            image->pending_stencil ? MTLLoadActionClear : MTLLoadActionLoad;
+        desc.stencilAttachment.clearStencil = image->pending_stencil_value;
         desc.stencilAttachment.storeAction = MTLStoreActionStore;
+        image->pending_depth = image->pending_stencil = false;
     }
 
     int64_t slot = prof_begin(backend, desc, PASS_DRAW);
@@ -1924,6 +1993,7 @@ void mtl_texture_destroy(MtlTexture *texture)
 void mtl_image_pack_depth(MtlBackend *backend, MtlImage *dst, MtlImage *depth,
                           bool float_depth)
 {
+    resolve_clear(backend, depth);
     @autoreleasepool {
         id<MTLRenderPipelineState> *pipeline;
         NSString *function;
@@ -2140,6 +2210,7 @@ bool mtl_backend_set_layer(MtlBackend *backend, void *metal_layer)
         }
         layer.device = backend->device;
         layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+        layer.framebufferOnly = YES;
         [layer retain];
         [backend->layer release];
         backend->layer = layer;

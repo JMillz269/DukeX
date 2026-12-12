@@ -865,11 +865,19 @@ static void pgraph_mtl_init(NV2AState *d, Error **errp)
     r->depth_writeback = !depth_writeback || strcmp(depth_writeback, "0");
     const char *keep_depth = getenv("XEMU_IOS_METAL_KEEP_DEPTH");
     r->keep_pass_depth = !keep_depth || strcmp(keep_depth, "0");
+    /*
+     * Off by default: one big pass per frame made Hunter run hotter (log
+     * bbd3db69), probably because the GPU then works in one late burst.
+     */
     const char *defer = getenv("XEMU_IOS_METAL_DEFER_SUBMIT");
-    bool defer_submit = !defer || strcmp(defer, "0");
+    bool defer_submit = defer && !strcmp(defer, "1");
     mtl_backend_set_submit(backend, 256, defer_submit);
-    fprintf(stderr, "xemu_ios: metal: passes: keep_depth=%d defer_submit=%d\n",
-            r->keep_pass_depth, defer_submit);
+    const char *fold = getenv("XEMU_IOS_METAL_FOLD_CLEARS");
+    bool fold_clears = !fold || strcmp(fold, "0");
+    mtl_backend_set_fold_clears(backend, fold_clears);
+    fprintf(stderr, "xemu_ios: metal: passes: keep_depth=%d defer_submit=%d "
+            "fold_clears=%d\n", r->keep_pass_depth, defer_submit,
+            fold_clears);
     pg->mtl_renderer_state = r;
     /* No resolution scaling yet; the shader generators need the factor */
     pg->surface_scale_factor = 1;
