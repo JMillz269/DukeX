@@ -188,7 +188,13 @@ static const char *const pass_kind_names[PASS_KINDS] = {
     "draw", "clear", "fill", "depth_clear", "depth_init", "pack", "present",
 };
 
-#define PROF_PASSES 4096 /* slots in flight; 4 timestamps each */
+/*
+ * Slots in flight, 4 timestamps each. A sample buffer holds at most 32 KiB
+ * (4096 timestamps) on iOS, so the ring spans several.
+ */
+#define PROF_PASSES_PER_BUFFER 1024
+#define PROF_BUFFERS 4
+#define PROF_PASSES (PROF_PASSES_PER_BUFFER * PROF_BUFFERS)
 #define PROF_SHAPES 48
 
 typedef struct ProfPass {
@@ -207,7 +213,7 @@ typedef struct ProfShape {
 } ProfShape;
 
 typedef struct GpuProf {
-    id<MTLCounterSampleBuffer> samples;
+    id<MTLCounterSampleBuffer> samples[PROF_BUFFERS];
     ProfPass pass[PROF_PASSES];
     uint64_t next;     /* slots handed out */
     uint64_t cb_first; /* first slot of the command buffer being filled */
@@ -328,19 +334,25 @@ static GpuProf *prof_create(id<MTLDevice> device)
         [[MTLCounterSampleBufferDescriptor alloc] init];
     desc.counterSet = timestamps;
     desc.storageMode = MTLStorageModeShared;
-    desc.sampleCount = PROF_PASSES * 4;
-    NSError *error = nil;
-    id<MTLCounterSampleBuffer> samples =
-        [device newCounterSampleBufferWithDescriptor:desc error:&error];
-    [desc release];
-    if (!samples) {
-        fprintf(stderr, "xemu_ios: metal: gpu pass profiler: %s\n",
-                error.localizedDescription.UTF8String);
-        return NULL;
-    }
-
+    desc.sampleCount = PROF_PASSES_PER_BUFFER * 4;
     GpuProf *prof = calloc(1, sizeof(*prof));
-    prof->samples = samples;
+    for (int i = 0; i < PROF_BUFFERS; i++) {
+        NSError *error = nil;
+        prof->samples[i] =
+            [device newCounterSampleBufferWithDescriptor:desc error:&error];
+        if (!prof->samples[i]) {
+            fprintf(stderr, "xemu_ios: metal: gpu pass profiler: %s\n",
+                    error.localizedDescription.UTF8String);
+            for (int j = 0; j < i; j++) {
+                [prof->samples[j] release];
+            }
+            free(prof);
+            [desc release];
+            return NULL;
+        }
+    }
+    [desc release];
+
     prof->open_slot = -1;
     pthread_mutex_init(&prof->lock, NULL);
     [device sampleTimestamps:&prof->cal_cpu gpuTimestamp:&prof->cal_gpu];
@@ -388,8 +400,9 @@ static int64_t prof_begin(MtlBackend *backend, MTLRenderPassDescriptor *desc,
 
     MTLRenderPassSampleBufferAttachmentDescriptor *at =
         desc.sampleBufferAttachments[0];
-    NSUInteger base = (slot % PROF_PASSES) * 4;
-    at.sampleBuffer = prof->samples;
+    unsigned int ring = slot % PROF_PASSES;
+    NSUInteger base = (ring % PROF_PASSES_PER_BUFFER) * 4;
+    at.sampleBuffer = prof->samples[ring / PROF_PASSES_PER_BUFFER];
     at.startOfVertexSampleIndex = base;
     at.endOfVertexSampleIndex = base + 1;
     at.startOfFragmentSampleIndex = base + 2;
@@ -424,9 +437,10 @@ static void prof_add(GpuProf *prof, uint64_t first, uint64_t count)
     pthread_mutex_lock(&prof->lock);
     for (uint64_t done = 0; done < count;) {
         uint64_t at = (first + done) % PROF_PASSES;
-        uint64_t n = MIN(count - done, PROF_PASSES - at);
-        NSData *data =
-            [prof->samples resolveCounterRange:NSMakeRange(at * 4, n * 4)];
+        uint64_t in_buffer = at % PROF_PASSES_PER_BUFFER;
+        uint64_t n = MIN(count - done, PROF_PASSES_PER_BUFFER - in_buffer);
+        NSData *data = [prof->samples[at / PROF_PASSES_PER_BUFFER]
+            resolveCounterRange:NSMakeRange(in_buffer * 4, n * 4)];
         const MTLCounterResultTimestamp *t = data.bytes;
 
         for (uint64_t i = 0; t && i < n &&
