@@ -144,6 +144,7 @@ typedef struct MtlStats {
     unsigned int skipped_presents; /* the screen already showed this image */
     int64_t present_us;
     int64_t acquire_us; /* Of present_us: waiting for a drawable */
+    unsigned int no_drawable; /* presents skipped: iOS had none free yet */
     unsigned int flips;
     int64_t flip_wait_us;
     unsigned int draws, clears, skipped_clears, blits;
@@ -218,6 +219,7 @@ struct PGRAPHMtlState {
     QTAILQ_HEAD(, MtlSurface) retired;
     bool retired_wanted;
     bool frame_ahead; /* CPU may run one frame ahead of the GPU */
+    bool async_drawable; /* never wait in nextDrawable; skip instead */
     bool depth_writeback; /* Depth buffers are written back to video memory */
 
     bool downloads_pending; /* The guest CPU is waiting for one */

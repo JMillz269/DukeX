@@ -20,6 +20,8 @@
 #ifndef XEMU_OS_UTILS_H
 #define XEMU_OS_UTILS_H
 
+#include <stdbool.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -28,6 +30,8 @@ const char *xemu_get_os_info(void);
 
 void xemu_ios_configure_metal_layer_hud(void *metal_layer);
 void xemu_ios_configure_presenter_metal_layer(void *metal_layer);
+/* The Metal renderer presents: keep the layer framebufferOnly */
+void xemu_ios_set_metal_renderer_presenting(bool presenting);
 
 #ifdef CONFIG_CPUID_H
 #include <cpuid.h>

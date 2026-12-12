@@ -255,6 +255,17 @@ struct MtlBackend {
     unsigned int submit_draws, draws_since_submit, submits;
     bool defer_submit;
     CAMetalLayer *layer;
+
+    /*
+     * Drawables fetched ahead on their own queue, so the renderer never
+     * blocks in nextDrawable while iOS composites the layer (touch skin).
+     * Guarded by drawable_lock.
+     */
+    pthread_mutex_t drawable_lock;
+    dispatch_queue_t drawable_queue;
+    id<CAMetalDrawable> ready_drawable;
+    bool drawable_fetching;
+    uint64_t drawable_generation; /* Bumped when the layer changes */
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
     id<MTLBuffer> vram;
@@ -923,6 +934,11 @@ MtlBackend *mtl_backend_create(void *metal_layer, void *vram, size_t vram_size,
 
         MtlBackend *backend = calloc(1, sizeof(*backend));
         pthread_mutex_init(&backend->gpu_lock, NULL);
+        pthread_mutex_init(&backend->drawable_lock, NULL);
+        backend->drawable_queue = dispatch_queue_create(
+            "xemu.metal.drawables",
+            dispatch_queue_attr_make_with_qos_class(
+                DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
         backend->layer = [layer retain];
         /* Only ever rendered to: lets the drawable stay compressed */
         layer.framebufferOnly = YES;
@@ -1010,6 +1026,15 @@ void mtl_backend_destroy(MtlBackend *backend)
     }
 
     mtl_backend_wait(backend);
+    if (backend->drawable_queue) {
+        /* Let a fetch in progress finish before the layer goes */
+        dispatch_sync(backend->drawable_queue, ^{});
+        dispatch_release(backend->drawable_queue);
+    }
+    pthread_mutex_lock(&backend->drawable_lock);
+    [backend->ready_drawable release];
+    backend->ready_drawable = nil;
+    pthread_mutex_unlock(&backend->drawable_lock);
     for (int i = 0; i < MTL_IMAGE_FORMAT_COUNT; i++) {
         for (int j = 0; j < CHANNEL_MASKS; j++) {
             [backend->fill_pipelines[i][j] release];
@@ -2246,8 +2271,13 @@ bool mtl_backend_set_layer(MtlBackend *backend, void *metal_layer)
         layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
         layer.framebufferOnly = YES;
         [layer retain];
+        pthread_mutex_lock(&backend->drawable_lock);
+        [backend->ready_drawable release];
+        backend->ready_drawable = nil;
+        backend->drawable_generation++;
         [backend->layer release];
         backend->layer = layer;
+        pthread_mutex_unlock(&backend->drawable_lock);
         return true;
     }
 }
@@ -2259,6 +2289,53 @@ void mtl_backend_layer_drawable_size(MtlBackend *backend, double *width,
 
     *width = size.width;
     *height = size.height;
+}
+
+static void fetch_drawable_async(MtlBackend *backend)
+{
+    /* drawable_lock held */
+    if (backend->drawable_fetching || backend->ready_drawable ||
+        !backend->layer) {
+        return;
+    }
+    backend->drawable_fetching = true;
+    CAMetalLayer *layer = [backend->layer retain];
+    uint64_t generation = backend->drawable_generation;
+    dispatch_async(backend->drawable_queue, ^{
+        @autoreleasepool {
+            /* May wait for iOS to hand one back: off the renderer thread */
+            id<CAMetalDrawable> drawable = [layer nextDrawable];
+            pthread_mutex_lock(&backend->drawable_lock);
+            backend->drawable_fetching = false;
+            if (drawable && generation == backend->drawable_generation &&
+                !backend->ready_drawable) {
+                backend->ready_drawable = [drawable retain];
+            }
+            pthread_mutex_unlock(&backend->drawable_lock);
+            [layer release];
+        }
+    });
+}
+
+void *mtl_backend_try_acquire_drawable(MtlBackend *backend)
+{
+    @autoreleasepool {
+        pthread_mutex_lock(&backend->drawable_lock);
+        id<CAMetalDrawable> drawable = backend->ready_drawable;
+        backend->ready_drawable = nil;
+        CGSize want = backend->layer ? backend->layer.drawableSize
+                                     : CGSizeZero;
+        /* One fetched before a resize has the old size: drop it */
+        if (drawable && (drawable.texture.width != (NSUInteger)want.width ||
+                         drawable.texture.height != (NSUInteger)want.height)) {
+            [drawable release];
+            drawable = nil;
+        }
+        fetch_drawable_async(backend);
+        pthread_mutex_unlock(&backend->drawable_lock);
+        /* Already retained for the caller */
+        return drawable;
+    }
 }
 
 void *mtl_backend_acquire_drawable(MtlBackend *backend)

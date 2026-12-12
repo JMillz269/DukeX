@@ -153,6 +153,15 @@ struct SettingsView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 
+                Toggle(isOn: $store.metalAsyncDrawableEnabled) {
+                    Label("Metal: Don't Wait for the Screen", systemImage: "rectangle.stack")
+                }
+                .disabled(!store.metalRendererEnabled)
+
+                Text("On: the next screen image is fetched ahead of time, and if iOS has none free yet that screen update is skipped instead of stalling the emulator (this happened with on-screen controls). Off: wait for each one. Changes apply on the next launch.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
                 Toggle(isOn: $store.metalQueriesEnabled) {
                     Label("Metal: Occlusion Queries", systemImage: "eye")
                 }

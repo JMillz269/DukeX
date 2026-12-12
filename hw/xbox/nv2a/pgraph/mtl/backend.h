@@ -372,6 +372,12 @@ typedef struct MtlOverlay {
     float key_levels[3];   /* the frame's levels per channel, e.g. 31,63,31 */
 } MtlOverlay;
 
+/*
+ * A drawable fetched ahead of time, or NULL if iOS has none free yet (then
+ * the caller skips this present). Starts fetching the next one. Never waits.
+ */
+void *mtl_backend_try_acquire_drawable(MtlBackend *backend);
+
 bool mtl_backend_present_drawable(MtlBackend *backend, void *drawable,
                                   MtlImage *image, float aspect,
                                   const MtlOverlay *overlay,

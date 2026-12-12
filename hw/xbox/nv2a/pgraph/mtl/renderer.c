@@ -21,6 +21,7 @@ void *xemu_ios_get_metal_layer(void);
 void *xemu_ios_copy_external_metal_layer(void);
 void xemu_ios_release_metal_layer(void *layer);
 void xemu_ios_configure_presenter_metal_layer(void *metal_layer);
+void xemu_ios_set_metal_renderer_presenting(bool presenting);
 
 #define STATS_INTERVAL_US (5 * G_USEC_PER_SEC)
 
@@ -51,8 +52,10 @@ static void pgraph_mtl_log_stats(PGRAPHMtlState *r)
     uint64_t gpu_ns = mtl_backend_take_gpu_ns(r->backend);
     fprintf(stderr,
             "xemu_ios: metal: pacing: requests=%.1f/s coalesced=%.1f/s "
-            "acquire=%.0fms gpu_busy=%.1f%% gpu_per_flip=%.2fms\n",
+            "acquire=%.0fms no_drawable=%.1f/s gpu_busy=%.1f%% "
+            "gpu_per_flip=%.2fms\n",
             requests / seconds, coalesced / seconds, s->acquire_us / 1000.0,
+            s->no_drawable / seconds,
             100.0 * gpu_ns / 1000.0 / elapsed,
             s->flips ? gpu_ns / 1e6 / s->flips : 0.0);
     mtl_backend_gpu_profile_report(r->backend, seconds);
@@ -475,11 +478,39 @@ static void pgraph_mtl_present(NV2AState *d)
         qemu_mutex_unlock(&pg->lock);
     }
     int64_t acquire_start = g_get_monotonic_time();
-    void *drawable = mtl_backend_acquire_drawable(r->backend);
+    void *drawable = r->async_drawable ?
+                         mtl_backend_try_acquire_drawable(r->backend) :
+                         mtl_backend_acquire_drawable(r->backend);
     r->stats.acquire_us += g_get_monotonic_time() - acquire_start;
     if (unlock) {
         qemu_mutex_lock(&pg->lock);
         NV2A_PG_OWNER(3);
+    }
+
+    if (!drawable && r->async_drawable) {
+        /*
+         * iOS has not handed a drawable back yet (it holds them longer
+         * while it composites the layer under the touch skin). Skip this
+         * present rather than stall the GPU thread and the guest with it;
+         * the next request presents, as nothing counts as shown.
+         */
+        r->stats.no_drawable++;
+        r->last_present.valid = false;
+        /* Keep the CPU-waits-for-GPU point of a present (Neroli) */
+        if (!r->frame_ahead) {
+            if (unlock) {
+                NV2A_PG_RELEASE();
+                qemu_mutex_unlock(&pg->lock);
+            }
+            mtl_backend_wait(r->backend);
+            if (unlock) {
+                qemu_mutex_lock(&pg->lock);
+                NV2A_PG_OWNER(3);
+            }
+        }
+        r->stats.present_us += g_get_monotonic_time() - start;
+        pgraph_mtl_log_stats(r);
+        return;
     }
 
     MtlSurface *surface = pgraph_mtl_surface_get_within(
@@ -839,11 +870,13 @@ static void pgraph_mtl_init(NV2AState *d, Error **errp)
     }
 
     const char *error = NULL;
+    xemu_ios_set_metal_renderer_presenting(true);
     MtlBackend *backend = mtl_backend_create(xemu_ios_get_metal_layer(),
                                              d->vram_ptr,
                                              memory_region_size(d->vram),
                                              &error);
     if (!backend) {
+        xemu_ios_set_metal_renderer_presenting(false);
         error_setg(errp, "%s", error);
         return;
     }
@@ -874,6 +907,11 @@ static void pgraph_mtl_init(NV2AState *d, Error **errp)
     const char *defer = getenv("XEMU_IOS_METAL_DEFER_SUBMIT");
     bool defer_submit = defer && !strcmp(defer, "1");
     mtl_backend_set_submit(backend, 256, defer_submit);
+    const char *async_drawable = getenv("XEMU_IOS_METAL_ASYNC_DRAWABLE");
+    r->async_drawable = !async_drawable || strcmp(async_drawable, "0");
+    fprintf(stderr, "xemu_ios: metal: drawables: %s\n",
+            r->async_drawable ? "fetched ahead, present skipped if none free"
+                              : "wait for each");
     const char *fold = getenv("XEMU_IOS_METAL_FOLD_CLEARS");
     bool fold_clears = !fold || strcmp(fold, "0");
     mtl_backend_set_fold_clears(backend, fold_clears);

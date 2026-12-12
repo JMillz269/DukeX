@@ -15,6 +15,19 @@
 
 #include "xemu-os-utils.h"
 
+/*
+ * The Metal renderer only ever renders into the drawable, so it keeps the
+ * layer framebufferOnly (compressed drawables, cheaper for iOS to composite).
+ * The Vulkan presenter needs it off. This was set off every 2 s regardless,
+ * undoing the Metal renderer's setting.
+ */
+static bool g_metal_renderer_presenting;
+
+void xemu_ios_set_metal_renderer_presenting(bool presenting)
+{
+    g_metal_renderer_presenting = presenting;
+}
+
 void xemu_ios_configure_presenter_metal_layer(void *metal_layer)
 {
     if (!metal_layer) {
@@ -34,7 +47,11 @@ void xemu_ios_configure_presenter_metal_layer(void *metal_layer)
     CGRect bounds = layer.bounds;
 
     layer.opaque = YES;
-    layer.framebufferOnly = NO;
+    if (!g_metal_renderer_presenting) {
+        layer.framebufferOnly = NO;
+    } else if (!layer.framebufferOnly) {
+        layer.framebufferOnly = YES;
+    }
     layer.presentsWithTransaction = NO;
     layer.allowsNextDrawableTimeout = YES;
     layer.contentsGravity = kCAGravityResizeAspect;
