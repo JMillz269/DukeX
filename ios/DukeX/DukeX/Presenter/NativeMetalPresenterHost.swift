@@ -64,19 +64,6 @@ final class NativeMetalPresenterHost {
         ) as? Bool ?? true
     }
     private var geometryDisplayLink: CADisplayLink?
-    /*
-     * Asks iOS for a steady 60 Hz while a game runs. The app's only other
-     * display links ask for 2-10 Hz (geometry), 4 Hz (held touches) and
-     * 10-30 Hz (HUD), so with on-screen controls nothing requested 60 Hz
-     * and the adaptive refresh could run below it. Also measures the
-     * refresh rate it gets.
-     */
-    private var refreshDisplayLink: CADisplayLink?
-    private var refreshWindowStart: CFTimeInterval = 0
-    private var refreshTicks = 0
-    private var refreshMinGap: CFTimeInterval = .infinity
-    private var refreshMaxGap: CFTimeInterval = 0
-    private var refreshLastTimestamp: CFTimeInterval = 0
     private var lastLoggedGeometry: CGSize = .zero
     private var isSyncingGeometry = false
     private var pendingManicSkinLayoutRefresh = false
@@ -273,7 +260,6 @@ final class NativeMetalPresenterHost {
             NativeMetalDiagnostics.log("GLOBAL_ROUTER", "disabled reason=direct-uikit-touch-test")
         }
         startGeometryDisplayLink()
-        startRefreshDisplayLink()
         forcePresenterLayout(reason: "start")
 
         let layer = presenterView.metalLayer
@@ -803,62 +789,6 @@ final class NativeMetalPresenterHost {
         displayLink.preferredFrameRateRange = CAFrameRateRange(minimum: 2, maximum: 10, preferred: 5)
         displayLink.add(to: .main, forMode: .common)
         geometryDisplayLink = displayLink
-    }
-
-    private func startRefreshDisplayLink() {
-        guard refreshDisplayLink == nil else {
-            return
-        }
-        let enabled = UserDefaults.standard.object(
-            forKey: EmulatorFileStore.displayRequest60HzEnabledKey
-        ) as? Bool ?? true
-        let displayLink = CADisplayLink(target: self, selector: #selector(handleRefreshDisplayLink(_:)))
-        if enabled {
-            displayLink.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 60, preferred: 60)
-        } else {
-            // Measure only, at the rate the screen already runs
-            displayLink.preferredFrameRateRange = .default
-        }
-        displayLink.add(to: .main, forMode: .common)
-        refreshDisplayLink = displayLink
-        refreshWindowStart = 0
-        NSLog("DukeX display: refresh link started request60Hz=%d", enabled ? 1 : 0)
-    }
-
-    @objc private func handleRefreshDisplayLink(_ displayLink: CADisplayLink) {
-        let now = displayLink.timestamp
-        XemuDisplayFramingBridge.shared.setDisplayTick(
-            timestamp: displayLink.timestamp,
-            targetTimestamp: displayLink.targetTimestamp
-        )
-        if refreshWindowStart == 0 {
-            refreshWindowStart = now
-            refreshLastTimestamp = now
-            refreshTicks = 0
-            refreshMinGap = .infinity
-            refreshMaxGap = 0
-            return
-        }
-        let gap = now - refreshLastTimestamp
-        refreshLastTimestamp = now
-        refreshTicks += 1
-        refreshMinGap = min(refreshMinGap, gap)
-        refreshMaxGap = max(refreshMaxGap, gap)
-        let elapsed = now - refreshWindowStart
-        if elapsed >= 5 {
-            NSLog(
-                "DukeX display: refresh=%.1fHz gap min=%.1fms max=%.1fms frame=%.1fms maxFPS=%d",
-                Double(refreshTicks) / elapsed,
-                refreshMinGap * 1000,
-                refreshMaxGap * 1000,
-                (displayLink.targetTimestamp - displayLink.timestamp) * 1000,
-                window?.screen.maximumFramesPerSecond ?? 0
-            )
-            refreshWindowStart = now
-            refreshTicks = 0
-            refreshMinGap = .infinity
-            refreshMaxGap = 0
-        }
     }
 
     @objc private func handleGeometryDisplayLink(_ displayLink: CADisplayLink) {
@@ -2981,8 +2911,6 @@ final class NativeMetalPresenterHost {
     func stop() {
         geometryDisplayLink?.invalidate()
         geometryDisplayLink = nil
-        refreshDisplayLink?.invalidate()
-        refreshDisplayLink = nil
         removeExternalScreenObservers()
         runLoopTimers.forEach { $0.invalidate() }
         runLoopTimers.removeAll()

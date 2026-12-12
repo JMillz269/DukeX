@@ -129,16 +129,6 @@ final class EmulatorFileStore: ObservableObject {
             UserDefaults.standard.set(metalLatePresentEnabled, forKey: Self.metalLatePresentEnabledKey)
         }
     }
-    @Published var metalEvenPacingEnabled: Bool {
-        didSet {
-            UserDefaults.standard.set(metalEvenPacingEnabled, forKey: Self.metalEvenPacingEnabledKey)
-        }
-    }
-    @Published var metalAsyncDrawableEnabled: Bool {
-        didSet {
-            UserDefaults.standard.set(metalAsyncDrawableEnabled, forKey: Self.metalAsyncDrawableEnabledKey)
-        }
-    }
     @Published var metalFoldClearsEnabled: Bool {
         didSet {
             UserDefaults.standard.set(metalFoldClearsEnabled, forKey: Self.metalFoldClearsEnabledKey)
@@ -182,16 +172,6 @@ final class EmulatorFileStore: ObservableObject {
     @Published var touchSkinInGameImageEnabled: Bool {
         didSet {
             UserDefaults.standard.set(touchSkinInGameImageEnabled, forKey: Self.touchSkinInGameImageEnabledKey)
-        }
-    }
-    @Published var touchSkinArtworkEnabled: Bool {
-        didSet {
-            UserDefaults.standard.set(touchSkinArtworkEnabled, forKey: Self.touchSkinArtworkEnabledKey)
-        }
-    }
-    @Published var displayRequest60HzEnabled: Bool {
-        didSet {
-            UserDefaults.standard.set(displayRequest60HzEnabled, forKey: Self.displayRequest60HzEnabledKey)
         }
     }
     @Published var displayFullScreenLayerEnabled: Bool {
@@ -391,8 +371,6 @@ final class EmulatorFileStore: ObservableObject {
     static let audioQuietVoiceLockEnabledKey = "DukeXAudioQuietVoiceLockEnabled"
     static let audioSampleClockEnabledKey = "DukeXAudioSampleClockEnabled"
     static let displayFullScreenLayerEnabledKey = "DukeXDisplayFullScreenLayerEnabled"
-    static let displayRequest60HzEnabledKey = "DukeXDisplayRequest60HzEnabled"
-    static let touchSkinArtworkEnabledKey = "DukeXTouchSkinArtworkEnabled"
     nonisolated static let touchSkinInGameImageEnabledKey = "DukeXTouchSkinInGameImageEnabled"
     static let audioDSPEnabledKey = "DukeXAudioDSPEnabled"
     static let spinYieldEnabledKey = "DukeXSpinYieldEnabled"
@@ -410,8 +388,6 @@ final class EmulatorFileStore: ObservableObject {
     // New key: the first version defaulted to on, and runs hotter
     static let metalDeferSubmitEnabledKey = "DukeXMetalDeferSubmitEnabled2"
     static let metalFoldClearsEnabledKey = "DukeXMetalFoldClearsEnabled"
-    static let metalAsyncDrawableEnabledKey = "DukeXMetalAsyncDrawableEnabled2"
-    static let metalEvenPacingEnabledKey = "DukeXMetalEvenPacingEnabled2"
     static let metalLatePresentEnabledKey = "DukeXMetalLatePresentEnabled"
     static let metalRelaxedMathEnabledKey = "DukeXMetalRelaxedMathEnabled"
     static let asyncShadersEnabledKey = "DukeXAsyncShadersEnabled"
@@ -586,8 +562,6 @@ final class EmulatorFileStore: ObservableObject {
         audioQuietVoiceLockEnabled = UserDefaults.standard.object(forKey: Self.audioQuietVoiceLockEnabledKey) as? Bool ?? true
         audioSampleClockEnabled = UserDefaults.standard.object(forKey: Self.audioSampleClockEnabledKey) as? Bool ?? true
         displayFullScreenLayerEnabled = UserDefaults.standard.object(forKey: Self.displayFullScreenLayerEnabledKey) as? Bool ?? true
-        displayRequest60HzEnabled = UserDefaults.standard.object(forKey: Self.displayRequest60HzEnabledKey) as? Bool ?? true
-        touchSkinArtworkEnabled = UserDefaults.standard.object(forKey: Self.touchSkinArtworkEnabledKey) as? Bool ?? true
         touchSkinInGameImageEnabled = UserDefaults.standard.object(forKey: Self.touchSkinInGameImageEnabledKey) as? Bool ?? true
         audioDSPEnabled = UserDefaults.standard.bool(forKey: Self.audioDSPEnabledKey)
         spinYieldEnabled = UserDefaults.standard.object(forKey: Self.spinYieldEnabledKey) as? Bool ?? true
@@ -604,8 +578,6 @@ final class EmulatorFileStore: ObservableObject {
         metalKeepDepthEnabled = UserDefaults.standard.object(forKey: Self.metalKeepDepthEnabledKey) as? Bool ?? true
         metalDeferSubmitEnabled = UserDefaults.standard.object(forKey: Self.metalDeferSubmitEnabledKey) as? Bool ?? false
         metalFoldClearsEnabled = UserDefaults.standard.object(forKey: Self.metalFoldClearsEnabledKey) as? Bool ?? true
-        metalAsyncDrawableEnabled = UserDefaults.standard.object(forKey: Self.metalAsyncDrawableEnabledKey) as? Bool ?? false
-        metalEvenPacingEnabled = UserDefaults.standard.object(forKey: Self.metalEvenPacingEnabledKey) as? Bool ?? false
         metalLatePresentEnabled = UserDefaults.standard.object(forKey: Self.metalLatePresentEnabledKey) as? Bool ?? true
         metalRelaxedMathEnabled = UserDefaults.standard.object(forKey: Self.metalRelaxedMathEnabledKey) as? Bool ?? true
         asyncShadersEnabled = UserDefaults.standard.object(forKey: Self.asyncShadersEnabledKey) as? Bool ?? true

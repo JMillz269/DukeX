@@ -31,17 +31,6 @@ final class ManicSkinTouchControlsView: UIView {
     private let backgroundImageView = UIImageView()
 
     /*
-     * Test setting "Touch Controls: Show Artwork" (default on). Off hides the
-     * skin's images but keeps the controls working, to measure what drawing
-     * the skin over the game costs iOS each frame.
-     */
-    private static var showsArtwork: Bool {
-        UserDefaults.standard.object(
-            forKey: EmulatorFileStore.touchSkinArtworkEnabledKey
-        ) as? Bool ?? true
-    }
-
-    /*
      * The renderer draws the artwork into the game frame ("Touch Controls:
      * Draw in Game Image"); the image views then stay hidden and only hit
      * testing happens here. Decided at each layout.
@@ -497,7 +486,7 @@ final class ManicSkinTouchControlsView: UIView {
         }
 
         self.resolvedRepresentation = resolvedRepresentation
-        backgroundImageView.isHidden = !Self.showsArtwork
+        backgroundImageView.isHidden = false
         backgroundImageView.frame = resolvedRepresentation.skinFrame
         backgroundImageView.image = resolvedRepresentation.background.flatMap {
             ManicSkinPDFRenderer.image(
@@ -543,7 +532,6 @@ final class ManicSkinTouchControlsView: UIView {
             imageView.contentMode = .scaleToFill
             imageView.isUserInteractionEnabled = false
             imageView.alpha = 0.94
-            imageView.isHidden = !Self.showsArtwork
             imageView.image = ManicSkinPDFRenderer.image(
                 for: asset,
                 targetSize: item.visualFrame.size,
@@ -557,7 +545,7 @@ final class ManicSkinTouchControlsView: UIView {
     /// Draw the artwork in the game frame, or show it with UIKit.
     private func sendArtworkToRenderer() {
         let bridge = ManicSkinGameImageBridge.shared
-        let inGame = Self.showsArtwork && ManicSkinGameImageBridge.isActive
+        let inGame = ManicSkinGameImageBridge.isActive
         let wasInGame = drawsInGameImage
         drawsInGameImage = inGame
         itemLayerIDs.removeAll()

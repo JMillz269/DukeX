@@ -92,22 +92,6 @@ struct SettingsView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 
-                Toggle(isOn: $store.touchSkinArtworkEnabled) {
-                    Label("Touch Controls: Show Artwork", systemImage: "hand.tap")
-                }
-
-                Text("Test setting. Off: the on-screen controls still work in the same places but are not drawn, to measure whether drawing them over the game is what slows the screen down. Applies the next time a game starts.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-
-                Toggle(isOn: $store.displayRequest60HzEnabled) {
-                    Label("Hold 60 Hz Refresh", systemImage: "metronome")
-                }
-
-                Text("On: while a game runs, the app asks iOS to keep the screen at 60 Hz, so the adaptive refresh does not drop below the game's frame rate. Off: iOS chooses. Applies the next time a game starts.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-
                 Toggle(isOn: $store.displayFullScreenLayerEnabled) {
                     Label("Full-Screen Game Layer", systemImage: "rectangle.inset.filled")
                 }
@@ -191,24 +175,6 @@ struct SettingsView: View {
                 .disabled(!store.metalRendererEnabled)
 
                 Text("On (default): the screen image is only taken from iOS once the frame has finished on the GPU, and drawn from another thread. Each one is then held for much less time, which matters when iOS combines the game with the on-screen controls. Off: the old way. Changes apply on the next launch.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-
-                Toggle(isOn: $store.metalEvenPacingEnabled) {
-                    Label("Metal: Even Frame Pacing", systemImage: "waveform.path")
-                }
-                .disabled(!store.metalRendererEnabled)
-
-                Text("Off by default (it did not help). On: each frame is presented on a 60 Hz display tick; needs Hold 60 Hz Refresh on. Changes apply on the next launch.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-
-                Toggle(isOn: $store.metalAsyncDrawableEnabled) {
-                    Label("Metal: Don't Wait for the Screen", systemImage: "rectangle.stack")
-                }
-                .disabled(!store.metalRendererEnabled)
-
-                Text("Off (default): wait for iOS to hand back each screen image. On: fetch it ahead of time and skip that screen update if none is free yet; the game never waits, but skipped updates can look like stutter. Changes apply on the next launch.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 

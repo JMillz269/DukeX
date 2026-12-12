@@ -50,9 +50,6 @@ final class XemuDisplayFramingBridge {
 
     private typealias SetMode = @convention(c) (CInt) -> Void
     private typealias SetRegion = @convention(c) (Float, Float, Float, Float) -> Void
-    private typealias SetTick = @convention(c) (Double, Double) -> Void
-    private var setTick: SetTick?
-    private var lastTickResolveAttempt: CFTimeInterval = 0
     private var setRegion: SetRegion?
     private var setAspect: SetMode?
     private var setFit: SetMode?
@@ -75,19 +72,6 @@ final class XemuDisplayFramingBridge {
      * Where the game is drawn inside the full-screen layer, as fractions of
      * the layer (top left origin); nil for the whole layer.
      */
-    /* Each display link tick, so the renderer can present on the ticks */
-    func setDisplayTick(timestamp: CFTimeInterval, targetTimestamp: CFTimeInterval) {
-        if setTick == nil {
-            // At most once a second until the core is loaded
-            guard timestamp - lastTickResolveAttempt >= 1 else {
-                return
-            }
-            lastTickResolveAttempt = timestamp
-            resolve()
-        }
-        setTick?(timestamp, targetTimestamp)
-    }
-
     func setDisplayRegion(_ region: CGRect?) {
         desiredRegion = region
         pushRegion()
@@ -136,9 +120,6 @@ final class XemuDisplayFramingBridge {
 
         setAspect = unsafeBitCast(aspectSymbol, to: SetMode.self)
         setFit = unsafeBitCast(fitSymbol, to: SetMode.self)
-        if let tickSymbol = dlsym(handle, "xemu_ios_set_display_tick") {
-            setTick = unsafeBitCast(tickSymbol, to: SetTick.self)
-        }
         if let regionSymbol = dlsym(handle, "xemu_ios_set_display_region") {
             setRegion = unsafeBitCast(regionSymbol, to: SetRegion.self)
         }
