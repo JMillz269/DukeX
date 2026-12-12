@@ -27,6 +27,17 @@ final class ManicSkinTouchControlsView: UIView {
     private let controllerBridge: ManicSkinVirtualControllerBridge
     private let hapticFeedbackPerformer = TouchHapticFeedbackPerformer.shared
     private let backgroundImageView = UIImageView()
+
+    /*
+     * Test setting "Touch Controls: Show Artwork" (default on). Off hides the
+     * skin's images but keeps the controls working, to measure what drawing
+     * the skin over the game costs iOS each frame.
+     */
+    private static var showsArtwork: Bool {
+        UserDefaults.standard.object(
+            forKey: EmulatorFileStore.touchSkinArtworkEnabledKey
+        ) as? Bool ?? true
+    }
     private var itemImageViews: [Int: UIImageView] = [:]
     private var resolvedRepresentation: ManicSkinResolvedRepresentation?
     private var lastLayoutSignature = ""
@@ -462,6 +473,7 @@ final class ManicSkinTouchControlsView: UIView {
         }
 
         self.resolvedRepresentation = resolvedRepresentation
+        backgroundImageView.isHidden = !Self.showsArtwork
         backgroundImageView.frame = resolvedRepresentation.skinFrame
         backgroundImageView.image = resolvedRepresentation.background.flatMap {
             ManicSkinPDFRenderer.image(
@@ -506,6 +518,7 @@ final class ManicSkinTouchControlsView: UIView {
             imageView.contentMode = .scaleToFill
             imageView.isUserInteractionEnabled = false
             imageView.alpha = 0.94
+            imageView.isHidden = !Self.showsArtwork
             imageView.image = ManicSkinPDFRenderer.image(
                 for: asset,
                 targetSize: item.visualFrame.size,

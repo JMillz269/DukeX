@@ -84,6 +84,14 @@ struct SettingsView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 
+                Toggle(isOn: $store.touchSkinArtworkEnabled) {
+                    Label("Touch Controls: Show Artwork", systemImage: "hand.tap")
+                }
+
+                Text("Test setting. Off: the on-screen controls still work in the same places but are not drawn, to measure whether drawing them over the game is what slows the screen down. Applies the next time a game starts.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
                 Toggle(isOn: $store.displayRequest60HzEnabled) {
                     Label("Hold 60 Hz Refresh", systemImage: "metronome")
                 }

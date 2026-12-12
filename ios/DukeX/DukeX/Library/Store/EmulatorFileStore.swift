@@ -179,6 +179,11 @@ final class EmulatorFileStore: ObservableObject {
             UserDefaults.standard.set(audioDSPEnabled, forKey: Self.audioDSPEnabledKey)
         }
     }
+    @Published var touchSkinArtworkEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(touchSkinArtworkEnabled, forKey: Self.touchSkinArtworkEnabledKey)
+        }
+    }
     @Published var displayRequest60HzEnabled: Bool {
         didSet {
             UserDefaults.standard.set(displayRequest60HzEnabled, forKey: Self.displayRequest60HzEnabledKey)
@@ -382,6 +387,7 @@ final class EmulatorFileStore: ObservableObject {
     static let audioSampleClockEnabledKey = "DukeXAudioSampleClockEnabled"
     static let displayFullScreenLayerEnabledKey = "DukeXDisplayFullScreenLayerEnabled"
     static let displayRequest60HzEnabledKey = "DukeXDisplayRequest60HzEnabled"
+    static let touchSkinArtworkEnabledKey = "DukeXTouchSkinArtworkEnabled"
     static let audioDSPEnabledKey = "DukeXAudioDSPEnabled"
     static let spinYieldEnabledKey = "DukeXSpinYieldEnabled"
     static let presentOnChangeEnabledKey = "DukeXPresentOnChangeEnabled"
@@ -575,6 +581,7 @@ final class EmulatorFileStore: ObservableObject {
         audioSampleClockEnabled = UserDefaults.standard.object(forKey: Self.audioSampleClockEnabledKey) as? Bool ?? true
         displayFullScreenLayerEnabled = UserDefaults.standard.object(forKey: Self.displayFullScreenLayerEnabledKey) as? Bool ?? true
         displayRequest60HzEnabled = UserDefaults.standard.object(forKey: Self.displayRequest60HzEnabledKey) as? Bool ?? true
+        touchSkinArtworkEnabled = UserDefaults.standard.object(forKey: Self.touchSkinArtworkEnabledKey) as? Bool ?? true
         audioDSPEnabled = UserDefaults.standard.bool(forKey: Self.audioDSPEnabledKey)
         spinYieldEnabled = UserDefaults.standard.object(forKey: Self.spinYieldEnabledKey) as? Bool ?? true
         presentOnChangeEnabled = UserDefaults.standard.object(forKey: Self.presentOnChangeEnabledKey) as? Bool ?? true
