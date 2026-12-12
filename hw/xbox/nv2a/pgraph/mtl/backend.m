@@ -13,9 +13,11 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "backend.h"
@@ -164,7 +166,70 @@ struct MtlImage {
     unsigned int width, height;
 };
 
+/*
+ * GPU pass profiler: with the profiler on (XEMU_IOS_TCG_PROFILE=1, or
+ * XEMU_IOS_GPU_PROFILE=1 alone), every render pass gets GPU timestamps at
+ * the start and end of its vertex and fragment stages (Apple GPUs sample at
+ * stage boundaries). Completion handlers add them up by pass kind and by
+ * pass shape (targets, sizes, formats, load actions); the renderer prints
+ * them every 5 s. Blits are not timed: the rest of the command buffer time.
+ */
+enum {
+    PASS_DRAW,
+    PASS_CLEAR,      /* whole color clear */
+    PASS_FILL,       /* partial color clear (fill shader) */
+    PASS_DEPTH_CLEAR,
+    PASS_DEPTH_INIT, /* new depth buffer defined */
+    PASS_PACK,       /* depth packed for a texture or write-back */
+    PASS_PRESENT,
+    PASS_KINDS
+};
+static const char *const pass_kind_names[PASS_KINDS] = {
+    "draw", "clear", "fill", "depth_clear", "depth_init", "pack", "present",
+};
+
+#define PROF_PASSES 4096 /* slots in flight; 4 timestamps each */
+#define PROF_SHAPES 48
+
+typedef struct ProfPass {
+    uint8_t kind;
+    bool has_color, has_depth, color_load, depth_load;
+    uint16_t color_format;
+    uint16_t width, height; /* of the color target, else the depth */
+    uint16_t depth_width, depth_height;
+    uint32_t draws;
+} ProfPass;
+
+typedef struct ProfShape {
+    ProfPass shape; /* draws unused */
+    unsigned int passes, draws;
+    double frag, vert; /* GPU ticks */
+} ProfShape;
+
+typedef struct GpuProf {
+    id<MTLCounterSampleBuffer> samples;
+    ProfPass pass[PROF_PASSES];
+    uint64_t next;     /* slots handed out */
+    uint64_t cb_first; /* first slot of the command buffer being filled */
+    uint64_t done;     /* slots resolved by completion handlers (atomic) */
+    int64_t open_slot; /* the open draw pass, -1 if none */
+    unsigned int dropped;
+
+    /* Totals since the last report, under lock */
+    pthread_mutex_t lock;
+    unsigned int passes[PASS_KINDS], unsampled;
+    double frag[PASS_KINDS], vert[PASS_KINDS];
+    ProfShape shapes[PROF_SHAPES];
+    unsigned int num_shapes, other_shapes;
+
+    /* GPU ticks to nanoseconds, from two timestamp samples */
+    MTLTimestamp cal_cpu, cal_gpu;
+    int64_t cal_wall_ns;
+    double ns_per_tick;
+} GpuProf;
+
 struct MtlBackend {
+    struct GpuProf *prof;
     CAMetalLayer *layer;
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
@@ -224,6 +289,301 @@ struct MtlBackend {
     id<MTLCommandBuffer> last_commands;
     unsigned int command_errors;
 };
+
+static int64_t wall_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
+
+static GpuProf *prof_create(id<MTLDevice> device)
+{
+    const char *gpu = getenv("XEMU_IOS_GPU_PROFILE");
+    const char *tcg = getenv("XEMU_IOS_TCG_PROFILE");
+
+    if (!(gpu && gpu[0] == '1') && !(tcg && tcg[0] == '1')) {
+        return NULL;
+    }
+    if (![device supportsCounterSampling:
+                     MTLCounterSamplingPointAtStageBoundary]) {
+        fprintf(stderr, "xemu_ios: metal: gpu pass profiler: stage "
+                "boundary sampling not supported\n");
+        return NULL;
+    }
+
+    id<MTLCounterSet> timestamps = nil;
+    for (id<MTLCounterSet> set in device.counterSets) {
+        if ([set.name isEqualToString:MTLCommonCounterSetTimestamp]) {
+            timestamps = set;
+        }
+    }
+    if (!timestamps) {
+        fprintf(stderr, "xemu_ios: metal: gpu pass profiler: no timestamp "
+                "counters\n");
+        return NULL;
+    }
+
+    MTLCounterSampleBufferDescriptor *desc =
+        [[MTLCounterSampleBufferDescriptor alloc] init];
+    desc.counterSet = timestamps;
+    desc.storageMode = MTLStorageModeShared;
+    desc.sampleCount = PROF_PASSES * 4;
+    NSError *error = nil;
+    id<MTLCounterSampleBuffer> samples =
+        [device newCounterSampleBufferWithDescriptor:desc error:&error];
+    [desc release];
+    if (!samples) {
+        fprintf(stderr, "xemu_ios: metal: gpu pass profiler: %s\n",
+                error.localizedDescription.UTF8String);
+        return NULL;
+    }
+
+    GpuProf *prof = calloc(1, sizeof(*prof));
+    prof->samples = samples;
+    prof->open_slot = -1;
+    pthread_mutex_init(&prof->lock, NULL);
+    [device sampleTimestamps:&prof->cal_cpu gpuTimestamp:&prof->cal_gpu];
+    prof->cal_wall_ns = wall_ns();
+    fprintf(stderr, "xemu_ios: metal: gpu pass profiler on\n");
+    return prof;
+}
+
+/*
+ * Time the render pass about to be made from @desc. Returns its slot, or -1
+ * when not profiling or every slot is still waiting for the GPU.
+ */
+static int64_t prof_begin(MtlBackend *backend, MTLRenderPassDescriptor *desc,
+                          int kind)
+{
+    GpuProf *prof = backend->prof;
+
+    if (!prof) {
+        return -1;
+    }
+    if (prof->next - __atomic_load_n(&prof->done, __ATOMIC_ACQUIRE) >=
+        PROF_PASSES) {
+        prof->dropped++;
+        return -1;
+    }
+
+    uint64_t slot = prof->next++;
+    ProfPass *p = &prof->pass[slot % PROF_PASSES];
+    id<MTLTexture> color = desc.colorAttachments[0].texture;
+    id<MTLTexture> depth = desc.depthAttachment.texture;
+
+    memset(p, 0, sizeof(*p));
+    p->kind = kind;
+    p->has_color = color != nil;
+    p->has_depth = depth != nil;
+    p->color_load = color &&
+        desc.colorAttachments[0].loadAction == MTLLoadActionLoad;
+    p->depth_load = depth &&
+        desc.depthAttachment.loadAction == MTLLoadActionLoad;
+    p->color_format = color ? (uint16_t)color.pixelFormat : 0;
+    p->width = color ? color.width : depth ? depth.width : 0;
+    p->height = color ? color.height : depth ? depth.height : 0;
+    p->depth_width = depth ? depth.width : 0;
+    p->depth_height = depth ? depth.height : 0;
+
+    MTLRenderPassSampleBufferAttachmentDescriptor *at =
+        desc.sampleBufferAttachments[0];
+    NSUInteger base = (slot % PROF_PASSES) * 4;
+    at.sampleBuffer = prof->samples;
+    at.startOfVertexSampleIndex = base;
+    at.endOfVertexSampleIndex = base + 1;
+    at.startOfFragmentSampleIndex = base + 2;
+    at.endOfFragmentSampleIndex = base + 3;
+    return slot;
+}
+
+static bool prof_same_shape(const ProfPass *a, const ProfPass *b)
+{
+    return a->kind == b->kind && a->has_color == b->has_color &&
+           a->has_depth == b->has_depth && a->color_load == b->color_load &&
+           a->depth_load == b->depth_load &&
+           a->color_format == b->color_format && a->width == b->width &&
+           a->height == b->height && a->depth_width == b->depth_width &&
+           a->depth_height == b->depth_height;
+}
+
+/* Stage time in ticks, or -1 if the GPU took no sample for it */
+static double prof_span(const MTLCounterResultTimestamp *t, unsigned int i)
+{
+    uint64_t start = t[i].timestamp, end = t[i + 1].timestamp;
+
+    if (start == MTLCounterErrorValue || end == MTLCounterErrorValue ||
+        !start || end < start) {
+        return -1;
+    }
+    return (double)(end - start);
+}
+
+static void prof_add(GpuProf *prof, uint64_t first, uint64_t count)
+{
+    pthread_mutex_lock(&prof->lock);
+    for (uint64_t done = 0; done < count;) {
+        uint64_t at = (first + done) % PROF_PASSES;
+        uint64_t n = MIN(count - done, PROF_PASSES - at);
+        NSData *data =
+            [prof->samples resolveCounterRange:NSMakeRange(at * 4, n * 4)];
+        const MTLCounterResultTimestamp *t = data.bytes;
+
+        for (uint64_t i = 0; t && i < n &&
+             (i + 1) * 4 * sizeof(*t) <= data.length; i++) {
+            const ProfPass *p = &prof->pass[at + i];
+            double vert = prof_span(t, i * 4);
+            double frag = prof_span(t, i * 4 + 2);
+
+            prof->passes[p->kind]++;
+            if (frag < 0 && vert < 0) {
+                prof->unsampled++;
+                continue;
+            }
+            vert = MAX(vert, 0);
+            frag = MAX(frag, 0);
+            prof->vert[p->kind] += vert;
+            prof->frag[p->kind] += frag;
+
+            ProfShape *shape = NULL;
+            for (unsigned int k = 0; k < prof->num_shapes; k++) {
+                if (prof_same_shape(&prof->shapes[k].shape, p)) {
+                    shape = &prof->shapes[k];
+                    break;
+                }
+            }
+            if (!shape && prof->num_shapes < PROF_SHAPES) {
+                shape = &prof->shapes[prof->num_shapes++];
+                shape->shape = *p;
+            }
+            if (!shape) {
+                prof->other_shapes++;
+                continue;
+            }
+            shape->passes++;
+            shape->draws += p->draws;
+            shape->vert += vert;
+            shape->frag += frag;
+        }
+        done += n;
+    }
+    pthread_mutex_unlock(&prof->lock);
+    __atomic_store_n(&prof->done, first + count, __ATOMIC_RELEASE);
+}
+
+/* Before a commit: resolve this buffer's passes when the GPU is done */
+static void prof_commit(MtlBackend *backend, id<MTLCommandBuffer> commands)
+{
+    GpuProf *prof = backend->prof;
+
+    if (!prof || prof->next == prof->cb_first) {
+        return;
+    }
+    uint64_t first = prof->cb_first, count = prof->next - prof->cb_first;
+    prof->cb_first = prof->next;
+    [commands addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+        prof_add(prof, first, count);
+    }];
+}
+
+static const char *prof_format_name(uint16_t format, char *buf, size_t size)
+{
+    switch (format) {
+    case MTLPixelFormatBGRA8Unorm:
+        return "bgra8";
+    case MTLPixelFormatB5G6R5Unorm:
+        return "565";
+    case MTLPixelFormatBGR5A1Unorm:
+        return "5551";
+    case MTLPixelFormatR32Uint:
+        return "r32u";
+    case MTLPixelFormatR16Unorm:
+        return "r16";
+    default:
+        snprintf(buf, size, "fmt%u", format);
+        return buf;
+    }
+}
+
+static int prof_shape_cmp(const void *a, const void *b)
+{
+    const ProfShape *x = a, *y = b;
+    double tx = x->frag + x->vert, ty = y->frag + y->vert;
+    return tx < ty ? 1 : tx > ty ? -1 : 0;
+}
+
+void mtl_backend_gpu_profile_report(MtlBackend *backend, double seconds)
+{
+    GpuProf *prof = backend->prof;
+
+    if (!prof || seconds <= 0) {
+        return;
+    }
+
+    /* Recalibrate ticks against the wall clock over the window */
+    MTLTimestamp cpu, gpu;
+    [backend->device sampleTimestamps:&cpu gpuTimestamp:&gpu];
+    int64_t now = wall_ns();
+    if (gpu > prof->cal_gpu && now - prof->cal_wall_ns > 500000000) {
+        prof->ns_per_tick =
+            (double)(now - prof->cal_wall_ns) / (double)(gpu - prof->cal_gpu);
+        prof->cal_cpu = cpu;
+        prof->cal_gpu = gpu;
+        prof->cal_wall_ns = now;
+    }
+    double ms = prof->ns_per_tick > 0 ? prof->ns_per_tick / 1e6 : 0;
+
+    pthread_mutex_lock(&prof->lock);
+    char line[1024];
+    int len = snprintf(line, sizeof(line),
+                       "xemu_ios: metal: gpu-passes: ns_per_tick=%.3f "
+                       "unsampled=%u dropped=%u |",
+                       prof->ns_per_tick, prof->unsampled, prof->dropped);
+    for (int k = 0; k < PASS_KINDS && len < (int)sizeof(line); k++) {
+        if (!prof->passes[k]) {
+            continue;
+        }
+        len += snprintf(line + len, sizeof(line) - len,
+                        " %s n=%.1f/s frag=%.1fms vert=%.1fms",
+                        pass_kind_names[k], prof->passes[k] / seconds,
+                        prof->frag[k] * ms, prof->vert[k] * ms);
+    }
+    fprintf(stderr, "%s\n", line);
+
+    qsort(prof->shapes, prof->num_shapes, sizeof(prof->shapes[0]),
+          prof_shape_cmp);
+    len = snprintf(line, sizeof(line), "xemu_ios: metal: gpu-pass shapes:");
+    for (unsigned int k = 0; k < prof->num_shapes && k < 8 &&
+         len < (int)sizeof(line); k++) {
+        const ProfShape *sh = &prof->shapes[k];
+        const ProfPass *p = &sh->shape;
+        char fmt[16];
+        char depth[40] = "";
+        if (p->has_depth) {
+            snprintf(depth, sizeof(depth), "+z%ux%u%s", p->depth_width,
+                     p->depth_height, p->depth_load ? "(load)" : "");
+        }
+        len += snprintf(line + len, sizeof(line) - len,
+                        " | %s %ux%u %s%s%s n=%u draws=%u frag=%.1fms "
+                        "vert=%.1fms",
+                        pass_kind_names[p->kind], p->width, p->height,
+                        p->has_color ?
+                            prof_format_name(p->color_format, fmt,
+                                             sizeof(fmt)) : "-",
+                        p->color_load ? "(load)" : "", depth, sh->passes,
+                        sh->draws, sh->frag * ms, sh->vert * ms);
+    }
+    fprintf(stderr, "%s%s\n", line,
+            prof->other_shapes ? " | (more shapes not listed)" : "");
+
+    memset(prof->passes, 0, sizeof(prof->passes));
+    memset(prof->frag, 0, sizeof(prof->frag));
+    memset(prof->vert, 0, sizeof(prof->vert));
+    memset(prof->shapes, 0, sizeof(prof->shapes));
+    prof->num_shapes = prof->other_shapes = prof->unsampled = 0;
+    prof->dropped = 0;
+    pthread_mutex_unlock(&prof->lock);
+}
 
 static MTLPixelFormat pixel_format(MtlImageFormat format)
 {
@@ -329,6 +689,9 @@ static void end_pass(MtlBackend *backend)
     backend->pass_depth = nil;
     backend->pass_pipeline = nil;
     backend->pass_query = -1;
+    if (backend->prof) {
+        backend->prof->open_slot = -1;
+    }
 }
 
 /* The command buffer being filled, created on demand. */
@@ -354,6 +717,7 @@ void mtl_backend_flush(MtlBackend *backend)
                                        __ATOMIC_RELAXED);
                 }
             }];
+            prof_commit(backend, backend->commands);
             [backend->commands commit];
             [backend->last_commands release];
             backend->last_commands = backend->commands;
@@ -529,6 +893,7 @@ MtlBackend *mtl_backend_create(void *metal_layer, void *vram, size_t vram_size,
         }
 
         backend->queue = [backend->device newCommandQueue];
+        backend->prof = prof_create(backend->device);
         backend->vram = [backend->device
             newBufferWithBytesNoCopy:vram
                               length:vram_size
@@ -678,6 +1043,7 @@ MtlImage *mtl_image_create(MtlBackend *backend, MtlImageFormat format,
             pass.stencilAttachment.texture = texture;
             pass.stencilAttachment.loadAction = MTLLoadActionClear;
             pass.stencilAttachment.storeAction = MTLStoreActionStore;
+            prof_begin(backend, pass, PASS_DEPTH_INIT);
             [[open_commands(backend)
                 renderCommandEncoderWithDescriptor:pass] endEncoding];
         }
@@ -831,6 +1197,7 @@ void mtl_image_clear(MtlBackend *backend, MtlImage *image, unsigned int x,
             MTLClearColorMake(rgba[0], rgba[1], rgba[2], rgba[3]);
 
         end_pass(backend);
+        prof_begin(backend, pass, whole ? PASS_CLEAR : PASS_FILL);
         id<MTLRenderCommandEncoder> encoder =
             [open_commands(backend) renderCommandEncoderWithDescriptor:pass];
 
@@ -916,6 +1283,7 @@ void mtl_image_clear_depth(MtlBackend *backend, MtlImage *image,
         pass.stencilAttachment.storeAction = MTLStoreActionStore;
 
         end_pass(backend);
+        prof_begin(backend, pass, PASS_DEPTH_CLEAR);
         id<MTLRenderCommandEncoder> encoder =
             [open_commands(backend) renderCommandEncoderWithDescriptor:pass];
         MTLScissorRect scissor = { x, y, width, height };
@@ -1202,10 +1570,14 @@ static bool begin_pass(MtlBackend *backend, const MtlDraw *draw)
         desc.stencilAttachment.storeAction = MTLStoreActionStore;
     }
 
+    int64_t slot = prof_begin(backend, desc, PASS_DRAW);
     id<MTLRenderCommandEncoder> pass =
         [open_commands(backend) renderCommandEncoderWithDescriptor:desc];
     if (!pass) {
         return false;
+    }
+    if (backend->prof) {
+        backend->prof->open_slot = slot;
     }
     backend->pass = [pass retain];
     backend->pass_color = [color retain];
@@ -1223,6 +1595,10 @@ void mtl_draw(MtlBackend *backend, const MtlDraw *draw)
             return;
         }
         id<MTLRenderCommandEncoder> pass = backend->pass;
+        if (backend->prof && backend->prof->open_slot >= 0) {
+            backend->prof->pass[backend->prof->open_slot % PROF_PASSES]
+                .draws++;
+        }
 
         if (backend->pass_pipeline != draw->pipeline->state) {
             backend->pass_pipeline = draw->pipeline->state;
@@ -1522,6 +1898,7 @@ void mtl_image_pack_depth(MtlBackend *backend, MtlImage *dst, MtlImage *depth,
         pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
         pass.colorAttachments[0].storeAction = MTLStoreActionStore;
 
+        prof_begin(backend, pass, PASS_PACK);
         id<MTLRenderCommandEncoder> encoder =
             [open_commands(backend) renderCommandEncoderWithDescriptor:pass];
         [encoder setRenderPipelineState:*pipeline];
@@ -1759,6 +2136,7 @@ bool mtl_backend_present_drawable(MtlBackend *backend, void *handle,
 
         end_pass(backend);
         id<MTLCommandBuffer> commands = open_commands(backend);
+        prof_begin(backend, pass, PASS_PRESENT);
         id<MTLRenderCommandEncoder> encoder =
             [commands renderCommandEncoderWithDescriptor:pass];
 

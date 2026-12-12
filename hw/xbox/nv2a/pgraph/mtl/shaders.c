@@ -493,6 +493,18 @@ static void copy_uniforms(uint8_t *dst, const MtlGuestShader *shader,
         size_t vectors = MIN(u->vectors,
                              info[i].size * info[i].count / vector_size);
 
+        /* Packed arrays (the vertex constants) in one copy, not per vector */
+        if (u->stride == vector_size && vectors > 1) {
+            size_t bytes = vectors * vector_size;
+            if (u->offset + bytes > shader->layout.uniform_size) {
+                bytes = u->offset < shader->layout.uniform_size ?
+                    (shader->layout.uniform_size - u->offset) /
+                        vector_size * vector_size : 0;
+            }
+            memcpy(dst + u->offset, src, bytes);
+            continue;
+        }
+
         for (size_t k = 0; k < vectors; k++) {
             size_t at = u->offset + k * u->stride;
             if (at + vector_size > shader->layout.uniform_size) {

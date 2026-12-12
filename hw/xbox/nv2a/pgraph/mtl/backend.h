@@ -311,6 +311,11 @@ void mtl_backend_flush(MtlBackend *backend);
  * (sum of each command buffer's GPU start to end).
  */
 uint64_t mtl_backend_take_gpu_ns(MtlBackend *backend);
+/*
+ * With the profiler on: print GPU time per render pass kind and for the most
+ * expensive pass shapes since the last call, then reset.
+ */
+void mtl_backend_gpu_profile_report(MtlBackend *backend, double seconds);
 
 /* Show an image (or black, if NULL) at the given aspect ratio. */
 bool mtl_backend_present(MtlBackend *backend, MtlImage *image, float aspect);

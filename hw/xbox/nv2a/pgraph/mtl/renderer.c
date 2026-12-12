@@ -55,6 +55,7 @@ static void pgraph_mtl_log_stats(PGRAPHMtlState *r)
             requests / seconds, coalesced / seconds, s->acquire_us / 1000.0,
             100.0 * gpu_ns / 1000.0 / elapsed,
             s->flips ? gpu_ns / 1e6 / s->flips : 0.0);
+    mtl_backend_gpu_profile_report(r->backend, seconds);
     fprintf(stderr,
             "xemu_ios: metal: present_block=%.1f%% (avg %.2fms) "
             "uploads=%u/%.0fms downloads=%u/%.0fms flip_wait=%.0fms "
