@@ -1264,11 +1264,31 @@ MtlShader *mtl_shader_create(MtlBackend *backend, const char *msl, char *error,
 {
     @autoreleasepool {
         MTLCompileOptions *options = [[MTLCompileOptions alloc] init];
-        /* Guest shaders depend on infinities and NaNs behaving */
+        /*
+         * Guest shaders depend on infinities and NaNs behaving. Relaxed math
+         * (iOS 18+) keeps those but lets the compiler reassociate, fuse and
+         * use faster arithmetic; Safe is fully IEEE (the old behavior).
+         * XEMU_IOS_METAL_RELAXED_MATH=0 forces Safe.
+         */
+        static int relaxed = -1;
+        if (relaxed < 0) {
+            const char *env = getenv("XEMU_IOS_METAL_RELAXED_MATH");
+            relaxed = !env || strcmp(env, "0");
+            if (@available(iOS 18.0, macOS 15.0, *)) {
+            } else {
+                relaxed = 0;
+            }
+            fprintf(stderr, "xemu_ios: metal: shader math %s\n",
+                    relaxed ? "relaxed" : "safe");
+        }
+        if (@available(iOS 18.0, macOS 15.0, *)) {
+            options.mathMode = relaxed ? MTLMathModeRelaxed : MTLMathModeSafe;
+        } else {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        options.fastMathEnabled = NO;
+            options.fastMathEnabled = NO;
 #pragma clang diagnostic pop
+        }
 
         NSError *compile_error = nil;
         id<MTLLibrary> library = [backend->device

@@ -135,6 +135,15 @@ struct SettingsView: View {
                 }
                 .disabled(!store.metalRendererEnabled)
 
+                Toggle(isOn: $store.metalRelaxedMathEnabled) {
+                    Label("Metal: Relaxed Shader Math", systemImage: "function")
+                }
+                .disabled(!store.metalRendererEnabled)
+
+                Text("On: game shaders are compiled with Metal's relaxed math (faster arithmetic; infinities and NaNs still behave). Off: strict IEEE math, as before. If colors, lighting or fog look different, turn this off. Changes apply on the next launch.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
                 Toggle(isOn: $store.metalFoldClearsEnabled) {
                     Label("Metal: Clear in Next Pass", systemImage: "eraser")
                 }

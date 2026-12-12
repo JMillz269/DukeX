@@ -119,6 +119,11 @@ final class EmulatorFileStore: ObservableObject {
             UserDefaults.standard.set(metalDeferSubmitEnabled, forKey: Self.metalDeferSubmitEnabledKey)
         }
     }
+    @Published var metalRelaxedMathEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(metalRelaxedMathEnabled, forKey: Self.metalRelaxedMathEnabledKey)
+        }
+    }
     @Published var metalFoldClearsEnabled: Bool {
         didSet {
             UserDefaults.standard.set(metalFoldClearsEnabled, forKey: Self.metalFoldClearsEnabledKey)
@@ -348,6 +353,7 @@ final class EmulatorFileStore: ObservableObject {
     // New key: the first version defaulted to on, and runs hotter
     static let metalDeferSubmitEnabledKey = "DukeXMetalDeferSubmitEnabled2"
     static let metalFoldClearsEnabledKey = "DukeXMetalFoldClearsEnabled"
+    static let metalRelaxedMathEnabledKey = "DukeXMetalRelaxedMathEnabled"
     static let asyncShadersEnabledKey = "DukeXAsyncShadersEnabled"
     static let depthWritebackEnabledKey = "DukeXDepthWritebackEnabled"
     static let firstFitLocksEnabledKey = "DukeXFirstFitLocksEnabled"
@@ -531,6 +537,7 @@ final class EmulatorFileStore: ObservableObject {
         metalKeepDepthEnabled = UserDefaults.standard.object(forKey: Self.metalKeepDepthEnabledKey) as? Bool ?? true
         metalDeferSubmitEnabled = UserDefaults.standard.object(forKey: Self.metalDeferSubmitEnabledKey) as? Bool ?? false
         metalFoldClearsEnabled = UserDefaults.standard.object(forKey: Self.metalFoldClearsEnabledKey) as? Bool ?? true
+        metalRelaxedMathEnabled = UserDefaults.standard.object(forKey: Self.metalRelaxedMathEnabledKey) as? Bool ?? true
         asyncShadersEnabled = UserDefaults.standard.object(forKey: Self.asyncShadersEnabledKey) as? Bool ?? true
         depthWritebackEnabled = UserDefaults.standard.object(forKey: Self.depthWritebackEnabledKey) as? Bool ?? true
         firstFitLocksEnabled = UserDefaults.standard.object(forKey: Self.firstFitLocksEnabledKey) as? Bool ?? false
