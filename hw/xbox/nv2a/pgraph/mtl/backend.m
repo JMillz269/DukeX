@@ -252,8 +252,8 @@ struct MtlBackend {
     pthread_mutex_t gpu_lock;
     double gpu_last_end;
     bool fold_clears;
-    /* Shortest time a presented frame stays on screen (0: as iOS likes) */
-    double present_min_duration;
+    /* Present at this CACurrentMediaTime (0: as soon as rendered); one use */
+    double present_at;
     unsigned int submit_draws, draws_since_submit, submits;
     bool defer_submit;
     CAMetalLayer *layer;
@@ -1420,9 +1420,14 @@ static void resolve_clear(MtlBackend *backend, MtlImage *image)
     }
 }
 
-void mtl_backend_set_present_min_duration(MtlBackend *backend, double seconds)
+double mtl_backend_media_time(void)
 {
-    backend->present_min_duration = seconds > 0.0 ? seconds : 0.0;
+    return CACurrentMediaTime();
+}
+
+void mtl_backend_set_next_present_time(MtlBackend *backend, double time)
+{
+    backend->present_at = time > 0.0 ? time : 0.0;
 }
 
 void mtl_backend_set_fold_clears(MtlBackend *backend, bool fold)
@@ -2479,15 +2484,15 @@ bool mtl_backend_present_drawable(MtlBackend *backend, void *handle,
         [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
             note_presented(backend, shown.presentedTime);
         }];
-        if (backend->present_min_duration > 0.0) {
+        if (backend->present_at > 0.0) {
             /*
-             * While the screen is touched iOS runs the display at 120 Hz,
-             * and frames made at ~60/s land on its 8.3 ms ticks unevenly
-             * (shown for 1, 2, 3 or 4 ticks: log e0a8ad12). Ask for each to
-             * stay up at least one 60 Hz refresh, so they are shown evenly.
+             * While the screen is touched iOS runs the panel at 120 Hz and
+             * frames presented whenever they are ready land on its 8.3 ms
+             * ticks unevenly (logs e0a8ad12, ecf27afc, 57fca6ec: ~20% even
+             * with touches, 76-92% without). Present at a 60 Hz tick.
              */
-            [commands presentDrawable:drawable
-                 afterMinimumDuration:backend->present_min_duration];
+            [commands presentDrawable:drawable atTime:backend->present_at];
+            backend->present_at = 0.0;
         } else {
             [commands presentDrawable:drawable];
         }

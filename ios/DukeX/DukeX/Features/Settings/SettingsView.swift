@@ -174,7 +174,7 @@ struct SettingsView: View {
                 }
                 .disabled(!store.metalRendererEnabled)
 
-                Text("On: each frame stays on screen for at least one 60 Hz refresh. While you touch the screen iOS runs it at 120 Hz, and without this frames are shown for uneven lengths of time, which looks like stutter. Changes apply on the next launch.")
+                Text("On: each frame is presented on a 60 Hz display tick. While you touch the screen iOS runs it at 120 Hz, and without this frames are shown for uneven lengths of time, which looks like stutter. Needs Hold 60 Hz Refresh on. Changes apply on the next launch.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 

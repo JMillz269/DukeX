@@ -64,6 +64,16 @@ float xemu_ios_display_aspect(unsigned int width, unsigned int height);
  * the whole drawable. Called by the app at any time.
  */
 void xemu_ios_set_display_region(float x, float y, float width, float height);
+/*
+ * Display timing from the app's display link (CACurrentMediaTime seconds):
+ * the tick it fired at and when that frame is due on screen. The renderer
+ * presents at the first tick at least min_ahead after now, so frames land
+ * on an even 60 Hz grid even when iOS runs the panel at 120 Hz (touches).
+ * Returns false without recent ticks.
+ */
+void xemu_ios_set_display_tick(double timestamp, double target_timestamp);
+bool xemu_ios_next_display_tick(double now, double min_ahead, double *tick);
+
 /* The region in pixels of a target_width x target_height drawable, if set */
 bool xemu_ios_display_region(double target_width, double target_height,
                              double *x, double *y, double *width,

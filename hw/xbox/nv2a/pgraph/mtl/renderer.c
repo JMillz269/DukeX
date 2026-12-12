@@ -52,10 +52,10 @@ static void pgraph_mtl_log_stats(PGRAPHMtlState *r)
     uint64_t gpu_ns = mtl_backend_take_gpu_ns(r->backend);
     fprintf(stderr,
             "xemu_ios: metal: pacing: requests=%.1f/s coalesced=%.1f/s "
-            "acquire=%.0fms no_drawable=%.1f/s gpu_busy=%.1f%% "
+            "acquire=%.0fms no_drawable=%.1f/s paced=%.1f/s gpu_busy=%.1f%% "
             "gpu_per_flip=%.2fms\n",
             requests / seconds, coalesced / seconds, s->acquire_us / 1000.0,
-            s->no_drawable / seconds,
+            s->no_drawable / seconds, s->paced_presents / seconds,
             100.0 * gpu_ns / 1000.0 / elapsed,
             s->flips ? gpu_ns / 1e6 / s->flips : 0.0);
     MtlShownStats shown;
@@ -559,6 +559,18 @@ static void pgraph_mtl_present(NV2AState *d)
     display_region(region);
     MtlOverlay overlay;
     bool with_video = video_overlay(d, image, &overlay);
+    if (r->present_at_vsync && drawable) {
+        /*
+         * At the first tick at least 4 ms away: the frame's GPU work is
+         * mostly queued already (shown a tick later if it is not done).
+         */
+        double tick;
+        if (xemu_ios_next_display_tick(mtl_backend_media_time(), 0.004,
+                                       &tick)) {
+            mtl_backend_set_next_present_time(r->backend, tick);
+            r->stats.paced_presents++;
+        }
+    }
     if (mtl_backend_present_drawable(r->backend, drawable, image, aspect,
                                      region[2] > 0.0 ? region : NULL,
                                      with_video ? &overlay : NULL,
@@ -935,15 +947,11 @@ static void pgraph_mtl_init(NV2AState *d, Error **errp)
     const char *defer = getenv("XEMU_IOS_METAL_DEFER_SUBMIT");
     bool defer_submit = defer && !strcmp(defer, "1");
     mtl_backend_set_submit(backend, 256, defer_submit);
-    /* Frame pacing: minimum time on screen per frame, in ms (0 = off) */
-    const char *pacing = getenv("XEMU_IOS_METAL_PRESENT_PACING_MS");
-    double pacing_ms = pacing ? strtod(pacing, NULL) : 1000.0 / 60.0;
-    if (!(pacing_ms >= 0.0) || pacing_ms > 100.0) {
-        pacing_ms = 1000.0 / 60.0;
-    }
-    mtl_backend_set_present_min_duration(backend, pacing_ms / 1000.0);
-    fprintf(stderr, "xemu_ios: metal: present pacing: min %.2f ms per frame\n",
-            pacing_ms);
+    /* Frame pacing: present on the app's 60 Hz display link ticks */
+    const char *pacing = getenv("XEMU_IOS_METAL_PRESENT_AT_VSYNC");
+    r->present_at_vsync = !pacing || strcmp(pacing, "0");
+    fprintf(stderr, "xemu_ios: metal: present pacing: %s\n",
+            r->present_at_vsync ? "at 60 Hz display ticks" : "when rendered");
     const char *async_drawable = getenv("XEMU_IOS_METAL_ASYNC_DRAWABLE");
     /*
      * Off by default: skipping presents gave uneven frame timing (log

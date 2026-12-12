@@ -24,6 +24,7 @@
 
 #include "xemu-widescreen.h"
 
+#include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -176,5 +177,54 @@ bool xemu_ios_display_region(double target_width, double target_height,
     *y = py * target_height;
     *width = w * target_width;
     *height = h * target_height;
+    return true;
+}
+
+/*
+ * The app's 60 Hz display link reports each tick (CACurrentMediaTime base):
+ * when it fired and when its frame is due on screen. Doubles stored as bits.
+ */
+static uint64_t g_tick_target_bits;
+static uint64_t g_tick_period_bits;
+
+static uint64_t double_bits(double v)
+{
+    uint64_t b;
+    memcpy(&b, &v, sizeof(b));
+    return b;
+}
+
+static double bits_double(uint64_t b)
+{
+    double v;
+    memcpy(&v, &b, sizeof(v));
+    return v;
+}
+
+void xemu_ios_set_display_tick(double timestamp, double target_timestamp)
+{
+    double period = target_timestamp - timestamp;
+    if (!(period > 0.001) || period > 0.1) {
+        return;
+    }
+    __atomic_store_n(&g_tick_period_bits, double_bits(period), __ATOMIC_RELAXED);
+    __atomic_store_n(&g_tick_target_bits, double_bits(target_timestamp),
+                     __ATOMIC_RELAXED);
+}
+
+bool xemu_ios_next_display_tick(double now, double min_ahead, double *tick)
+{
+    double target = bits_double(
+        __atomic_load_n(&g_tick_target_bits, __ATOMIC_RELAXED));
+    double period = bits_double(
+        __atomic_load_n(&g_tick_period_bits, __ATOMIC_RELAXED));
+
+    if (!(period > 0.0) || !(target > 0.0) || now - target > 0.5 ||
+        target - now > 0.5) {
+        return false; /* No display link running, or stale */
+    }
+    double want = now + min_ahead;
+    double k = ceil((want - target) / period);
+    *tick = target + k * period;
     return true;
 }

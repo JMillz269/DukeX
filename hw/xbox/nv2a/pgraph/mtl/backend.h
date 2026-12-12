@@ -337,8 +337,10 @@ void mtl_backend_set_submit(MtlBackend *backend, unsigned int draws,
  * of a pass of their own.
  */
 void mtl_backend_set_fold_clears(MtlBackend *backend, bool fold);
-/* Each presented frame stays on screen at least this long (0 = no minimum) */
-void mtl_backend_set_present_min_duration(MtlBackend *backend, double seconds);
+/* CACurrentMediaTime(), the clock of display link and present times */
+double mtl_backend_media_time(void);
+/* The next present goes on screen at this media time (0 = when rendered) */
+void mtl_backend_set_next_present_time(MtlBackend *backend, double time);
 /* Command buffers submitted since the last call */
 unsigned int mtl_backend_take_submits(MtlBackend *backend);
 /* Whether a draw pass into exactly these targets is open */

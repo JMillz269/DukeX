@@ -827,6 +827,10 @@ final class NativeMetalPresenterHost {
 
     @objc private func handleRefreshDisplayLink(_ displayLink: CADisplayLink) {
         let now = displayLink.timestamp
+        XemuDisplayFramingBridge.shared.setDisplayTick(
+            timestamp: displayLink.timestamp,
+            targetTimestamp: displayLink.targetTimestamp
+        )
         if refreshWindowStart == 0 {
             refreshWindowStart = now
             refreshLastTimestamp = now
