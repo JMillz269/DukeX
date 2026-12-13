@@ -690,13 +690,6 @@ void mtl_backend_gpu_profile_report(MtlBackend *backend, double seconds)
     pthread_mutex_unlock(&prof->lock);
 }
 
-static id<MTLRenderPipelineState> new_pipeline(MtlBackend *backend,
-                                               NSString *fragment,
-                                               MTLPixelFormat format,
-                                               MTLColorWriteMask write_mask);
-static void end_pass(MtlBackend *backend);
-static id<MTLCommandBuffer> open_commands(MtlBackend *backend);
-
 static MTLPixelFormat pixel_format(MtlImageFormat format)
 {
     switch (format) {
