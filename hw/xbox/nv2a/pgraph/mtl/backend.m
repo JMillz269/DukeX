@@ -259,9 +259,6 @@ struct MtlBackend {
     pthread_mutex_t gpu_lock;
     double gpu_last_end;
     bool fold_clears;
-    /* Present at this CACurrentMediaTime (0: as soon as rendered); one use */
-    double present_at;
-
     /*
      * Late presents: the frame is copied into one of these on the GPU, and
      * only once that copy is done is a drawable taken and drawn into, on
@@ -272,21 +269,13 @@ struct MtlBackend {
     unsigned int late_next;
     uint64_t late_seq;     /* Latest late present queued (atomic) */
     unsigned int late_skipped, late_presented; /* atomic */
-    bool (*tick_source)(double now, double min_ahead, double *tick);
     unsigned int submit_draws, draws_since_submit, submits;
     bool defer_submit;
     CAMetalLayer *layer;
 
-    /*
-     * Drawables fetched ahead on their own queue, so the renderer never
-     * blocks in nextDrawable while iOS composites the layer (touch skin).
-     * Guarded by drawable_lock.
-     */
+    /* Late presents wait for drawables here; the lock guards layer changes */
     pthread_mutex_t drawable_lock;
     dispatch_queue_t drawable_queue;
-    id<CAMetalDrawable> ready_drawable;
-    bool drawable_fetching;
-    uint64_t drawable_generation; /* Bumped when the layer changes */
 
     /*
      * What reached the screen, from each drawable's presented handler
@@ -1223,14 +1212,10 @@ void mtl_backend_destroy(MtlBackend *backend)
 
     mtl_backend_wait(backend);
     if (backend->drawable_queue) {
-        /* Let a fetch in progress finish before the layer goes */
+        /* Let a present in progress finish before the layer goes */
         dispatch_sync(backend->drawable_queue, ^{});
         dispatch_release(backend->drawable_queue);
     }
-    pthread_mutex_lock(&backend->drawable_lock);
-    [backend->ready_drawable release];
-    backend->ready_drawable = nil;
-    pthread_mutex_unlock(&backend->drawable_lock);
     for (int i = 0; i < MTL_IMAGE_FORMAT_COUNT; i++) {
         for (int j = 0; j < CHANNEL_MASKS; j++) {
             [backend->fill_pipelines[i][j] release];
@@ -1580,16 +1565,6 @@ static void resolve_clear(MtlBackend *backend, MtlImage *image)
         [[open_commands(backend) renderCommandEncoderWithDescriptor:pass]
             endEncoding];
     }
-}
-
-double mtl_backend_media_time(void)
-{
-    return CACurrentMediaTime();
-}
-
-void mtl_backend_set_next_present_time(MtlBackend *backend, double time)
-{
-    backend->present_at = time > 0.0 ? time : 0.0;
 }
 
 void mtl_backend_set_fold_clears(MtlBackend *backend, bool fold)
@@ -2498,9 +2473,6 @@ bool mtl_backend_set_layer(MtlBackend *backend, void *metal_layer)
         layer.framebufferOnly = YES;
         [layer retain];
         pthread_mutex_lock(&backend->drawable_lock);
-        [backend->ready_drawable release];
-        backend->ready_drawable = nil;
-        backend->drawable_generation++;
         [backend->layer release];
         backend->layer = layer;
         pthread_mutex_unlock(&backend->drawable_lock);
@@ -2515,53 +2487,6 @@ void mtl_backend_layer_drawable_size(MtlBackend *backend, double *width,
 
     *width = size.width;
     *height = size.height;
-}
-
-static void fetch_drawable_async(MtlBackend *backend)
-{
-    /* drawable_lock held */
-    if (backend->drawable_fetching || backend->ready_drawable ||
-        !backend->layer) {
-        return;
-    }
-    backend->drawable_fetching = true;
-    CAMetalLayer *layer = [backend->layer retain];
-    uint64_t generation = backend->drawable_generation;
-    dispatch_async(backend->drawable_queue, ^{
-        @autoreleasepool {
-            /* May wait for iOS to hand one back: off the renderer thread */
-            id<CAMetalDrawable> drawable = [layer nextDrawable];
-            pthread_mutex_lock(&backend->drawable_lock);
-            backend->drawable_fetching = false;
-            if (drawable && generation == backend->drawable_generation &&
-                !backend->ready_drawable) {
-                backend->ready_drawable = [drawable retain];
-            }
-            pthread_mutex_unlock(&backend->drawable_lock);
-            [layer release];
-        }
-    });
-}
-
-void *mtl_backend_try_acquire_drawable(MtlBackend *backend)
-{
-    @autoreleasepool {
-        pthread_mutex_lock(&backend->drawable_lock);
-        id<CAMetalDrawable> drawable = backend->ready_drawable;
-        backend->ready_drawable = nil;
-        CGSize want = backend->layer ? backend->layer.drawableSize
-                                     : CGSizeZero;
-        /* One fetched before a resize has the old size: drop it */
-        if (drawable && (drawable.texture.width != (NSUInteger)want.width ||
-                         drawable.texture.height != (NSUInteger)want.height)) {
-            [drawable release];
-            drawable = nil;
-        }
-        fetch_drawable_async(backend);
-        pthread_mutex_unlock(&backend->drawable_lock);
-        /* Already retained for the caller */
-        return drawable;
-    }
 }
 
 void *mtl_backend_acquire_drawable(MtlBackend *backend)
@@ -2647,18 +2572,7 @@ bool mtl_backend_present_drawable(MtlBackend *backend, void *handle,
         [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
             note_presented(backend, shown.presentedTime);
         }];
-        if (backend->present_at > 0.0) {
-            /*
-             * While the screen is touched iOS runs the panel at 120 Hz and
-             * frames presented whenever they are ready land on its 8.3 ms
-             * ticks unevenly (logs e0a8ad12, ecf27afc, 57fca6ec: ~20% even
-             * with touches, 76-92% without). Present at a 60 Hz tick.
-             */
-            [commands presentDrawable:drawable atTime:backend->present_at];
-            backend->present_at = 0.0;
-        } else {
-            [commands presentDrawable:drawable];
-        }
+        [commands presentDrawable:drawable];
         [drawable release];
 
         /*
@@ -2670,13 +2584,6 @@ bool mtl_backend_present_drawable(MtlBackend *backend, void *handle,
         *wait_for_gpu = !backend->frame_ahead;
         return true;
     }
-}
-
-void mtl_backend_set_tick_source(MtlBackend *backend,
-                                 bool (*source)(double now, double min_ahead,
-                                                double *tick))
-{
-    backend->tick_source = source;
 }
 
 void mtl_backend_take_late_stats(MtlBackend *backend, unsigned int *presented,
@@ -2753,13 +2660,7 @@ static void late_present_now(MtlBackend *backend, id<MTLTexture> frame,
         [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
             note_presented(backend, shown.presentedTime);
         }];
-        double tick;
-        if (backend->tick_source &&
-            backend->tick_source(CACurrentMediaTime(), 0.002, &tick)) {
-            [commands presentDrawable:drawable atTime:tick];
-        } else {
-            [commands presentDrawable:drawable];
-        }
+        [commands presentDrawable:drawable];
         MtlBackend *owner = backend;
         [commands addCompletedHandler:^(id<MTLCommandBuffer> cb) {
             count_gpu_time(owner, cb);

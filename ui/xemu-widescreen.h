@@ -66,16 +66,6 @@ float xemu_ios_display_aspect(unsigned int width, unsigned int height);
  */
 void xemu_ios_set_display_region(float x, float y, float width, float height);
 /*
- * Display timing from the app's display link (CACurrentMediaTime seconds):
- * the tick it fired at and when that frame is due on screen. The renderer
- * presents at the first tick at least min_ahead after now, so frames land
- * on an even 60 Hz grid even when iOS runs the panel at 120 Hz (touches).
- * Returns false without recent ticks.
- */
-void xemu_ios_set_display_tick(double timestamp, double target_timestamp);
-bool xemu_ios_next_display_tick(double now, double min_ahead, double *tick);
-
-/*
  * On-screen controls artwork for the Metal renderer to draw into the frame,
  * so nothing is drawn over the game layer (iOS compositing the skin on top
  * cut frames reaching the screen to ~45/s; drawn by us, ~60: log 804fd43e).

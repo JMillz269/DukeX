@@ -130,10 +130,9 @@ static void pgraph_mtl_log_stats(PGRAPHMtlState *r)
     unsigned int coalesced = qatomic_xchg(&r->present_coalesced, 0);
     fprintf(stderr,
             "xemu_ios: metal: pacing: requests=%.1f/s coalesced=%.1f/s "
-            "acquire=%.0fms no_drawable=%.1f/s paced=%.1f/s gpu_busy=%.1f%% "
+            "acquire=%.0fms gpu_busy=%.1f%% "
             "gpu_per_flip=%.2fms\n",
             requests / seconds, coalesced / seconds, s->acquire_us / 1000.0,
-            s->no_drawable / seconds, s->paced_presents / seconds,
             100.0 * s->gpu_ns / 1000.0 / elapsed,
             s->flips ? s->gpu_ns / 1e6 / s->flips : 0.0);
     MtlShownStats shown;
@@ -655,39 +654,11 @@ static void pgraph_mtl_present(NV2AState *d)
             qemu_mutex_unlock(&pg->lock);
         }
         int64_t acquire_start = g_get_monotonic_time();
-        drawable = r->async_drawable ?
-                             mtl_backend_try_acquire_drawable(r->backend) :
-                             mtl_backend_acquire_drawable(r->backend);
+        drawable = mtl_backend_acquire_drawable(r->backend);
         r->stats.acquire_us += g_get_monotonic_time() - acquire_start;
         if (unlock) {
             qemu_mutex_lock(&pg->lock);
             NV2A_PG_OWNER(3);
-        }
-
-        if (!drawable && r->async_drawable) {
-            /*
-             * iOS has not handed a drawable back yet (it holds them longer
-             * while it composites the layer under the touch skin). Skip this
-             * present rather than stall the GPU thread and the guest with it;
-             * the next request presents, as nothing counts as shown.
-             */
-            r->stats.no_drawable++;
-            r->last_present.valid = false;
-            /* Keep the CPU-waits-for-GPU point of a present (Neroli) */
-            if (!r->frame_ahead) {
-                if (unlock) {
-                    NV2A_PG_RELEASE();
-                    qemu_mutex_unlock(&pg->lock);
-                }
-                mtl_backend_wait(r->backend);
-                if (unlock) {
-                    qemu_mutex_lock(&pg->lock);
-                    NV2A_PG_OWNER(3);
-                }
-            }
-            r->stats.present_us += g_get_monotonic_time() - start;
-            pgraph_mtl_log_stats(r);
-            return;
         }
     }
 
@@ -713,18 +684,6 @@ static void pgraph_mtl_present(NV2AState *d)
     display_region(region);
     MtlOverlay overlay;
     bool with_video = video_overlay(d, image, &overlay);
-    if (r->present_at_vsync && drawable && !late) {
-        /*
-         * At the first tick at least 4 ms away: the frame's GPU work is
-         * mostly queued already (shown a tick later if it is not done).
-         */
-        double tick;
-        if (xemu_ios_next_display_tick(mtl_backend_media_time(), 0.004,
-                                       &tick)) {
-            mtl_backend_set_next_present_time(r->backend, tick);
-            r->stats.paced_presents++;
-        }
-    }
     bool presented;
     if (late) {
         presented = mtl_backend_present_late(r->backend, image, aspect,
@@ -1109,30 +1068,11 @@ static void pgraph_mtl_init(NV2AState *d, Error **errp)
     const char *defer = getenv("XEMU_IOS_METAL_DEFER_SUBMIT");
     bool defer_submit = defer && !strcmp(defer, "1");
     mtl_backend_set_submit(backend, 256, defer_submit);
-    /* Frame pacing: present on the app's 60 Hz display link ticks */
-    const char *pacing = getenv("XEMU_IOS_METAL_PRESENT_AT_VSYNC");
-    /* Off by default: in log c0de70f9 it did not even frames out */
-    r->present_at_vsync = pacing && !strcmp(pacing, "1");
-    mtl_backend_set_tick_source(backend, r->present_at_vsync ?
-                                             xemu_ios_next_display_tick :
-                                             NULL);
     const char *late_present = getenv("XEMU_IOS_METAL_LATE_PRESENT");
     r->late_present = !late_present || strcmp(late_present, "0");
     fprintf(stderr, "xemu_ios: metal: late present: %s\n",
             r->late_present ? "on (drawable taken after the frame's GPU work)"
                             : "off");
-    fprintf(stderr, "xemu_ios: metal: present pacing: %s\n",
-            r->present_at_vsync ? "at 60 Hz display ticks" : "when rendered");
-    const char *async_drawable = getenv("XEMU_IOS_METAL_ASYNC_DRAWABLE");
-    /*
-     * Off by default: skipping presents gave uneven frame timing (log
-     * 9c7c7ffa: 9-23 skips/s, visible stutter). The full-screen game layer
-     * is what keeps drawables coming.
-     */
-    r->async_drawable = async_drawable && !strcmp(async_drawable, "1");
-    fprintf(stderr, "xemu_ios: metal: drawables: %s\n",
-            r->async_drawable ? "fetched ahead, present skipped if none free"
-                              : "wait for each");
     const char *fold = getenv("XEMU_IOS_METAL_FOLD_CLEARS");
     bool fold_clears = !fold || strcmp(fold, "0");
     mtl_backend_set_fold_clears(backend, fold_clears);

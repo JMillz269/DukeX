@@ -349,10 +349,6 @@ bool mtl_backend_present_late(MtlBackend *backend, MtlImage *image,
                               bool *wait_for_gpu);
 void mtl_backend_take_late_stats(MtlBackend *backend, unsigned int *presented,
                                  unsigned int *skipped);
-/* Display ticks for paced late presents (NULL: present when drawn) */
-void mtl_backend_set_tick_source(MtlBackend *backend,
-                                 bool (*source)(double now, double min_ahead,
-                                                double *tick));
 
 /*
  * On-screen controls drawn over the frame by every present, in order.
@@ -371,10 +367,6 @@ void mtl_backend_skin_upload(MtlBackend *backend, unsigned int index,
 void mtl_backend_set_skin_quads(MtlBackend *backend, const MtlSkinQuad *quads,
                                 unsigned int count);
 
-/* CACurrentMediaTime(), the clock of display link and present times */
-double mtl_backend_media_time(void);
-/* The next present goes on screen at this media time (0 = when rendered) */
-void mtl_backend_set_next_present_time(MtlBackend *backend, double time);
 /* Command buffers submitted since the last call */
 unsigned int mtl_backend_take_submits(MtlBackend *backend);
 /* Whether a draw pass into exactly these targets is open */
@@ -421,12 +413,6 @@ typedef struct MtlOverlay {
     float key[3];          /* 0-255 */
     float key_levels[3];   /* the frame's levels per channel, e.g. 31,63,31 */
 } MtlOverlay;
-
-/*
- * A drawable fetched ahead of time, or NULL if iOS has none free yet (then
- * the caller skips this present). Starts fetching the next one. Never waits.
- */
-void *mtl_backend_try_acquire_drawable(MtlBackend *backend);
 
 /*
  * region: x, y, width, height of the area to show the image in, as fractions

@@ -144,8 +144,6 @@ typedef struct MtlStats {
     unsigned int skipped_presents; /* the screen already showed this image */
     int64_t present_us;
     int64_t acquire_us; /* Of present_us: waiting for a drawable */
-    unsigned int no_drawable; /* presents skipped: iOS had none free yet */
-    unsigned int paced_presents; /* presented at a display tick */
     unsigned int flips;
     int64_t flip_wait_us;
     unsigned int draws, clears, skipped_clears, blits;
@@ -221,8 +219,6 @@ struct PGRAPHMtlState {
     QTAILQ_HEAD(, MtlSurface) retired;
     bool retired_wanted;
     bool frame_ahead; /* CPU may run one frame ahead of the GPU */
-    bool async_drawable; /* never wait in nextDrawable; skip instead */
-    bool present_at_vsync; /* present on the app's display link ticks */
     bool late_present; /* take the drawable after the frame's GPU work */
     /* On-screen controls copied to the backend (sync_skin) */
     uint64_t skin_image_gen;
