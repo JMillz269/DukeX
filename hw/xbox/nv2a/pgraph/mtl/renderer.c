@@ -1093,6 +1093,10 @@ static void pgraph_mtl_init(NV2AState *d, Error **errp)
     mtl_backend_set_scale(backend, pg->surface_scale_factor);
     fprintf(stderr, "xemu_ios: metal: resolution scale %ux\n",
             pg->surface_scale_factor);
+    const char *fxaa_env = getenv("XEMU_IOS_METAL_FXAA");
+    bool fxaa = fxaa_env && !strcmp(fxaa_env, "1");
+    mtl_backend_set_fxaa(backend, fxaa);
+    fprintf(stderr, "xemu_ios: metal: fxaa: %s\n", fxaa ? "on" : "off");
     pgraph_mtl_init_surfaces(pg);
     pgraph_mtl_init_shaders(pg);
     pgraph_mtl_init_textures(pg);

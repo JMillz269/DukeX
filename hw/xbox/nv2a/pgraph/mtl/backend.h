@@ -381,6 +381,8 @@ void mtl_backend_skin_upload(MtlBackend *backend, unsigned int index,
 void mtl_backend_set_skin_quads(MtlBackend *backend, const MtlSkinQuad *quads,
                                 unsigned int count);
 
+/* Smooth the frame's edges as it is presented (not under a video overlay) */
+void mtl_backend_set_fxaa(MtlBackend *backend, bool fxaa);
 /* Command buffers submitted since the last call */
 unsigned int mtl_backend_take_submits(MtlBackend *backend);
 /* Whether a draw pass into exactly these targets is open */

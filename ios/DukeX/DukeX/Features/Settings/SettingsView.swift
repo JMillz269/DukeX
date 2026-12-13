@@ -85,6 +85,14 @@ struct SettingsView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 
+                Toggle(isOn: $store.metalFXAAEnabled) {
+                    Label("Anti-aliasing (FXAA)", systemImage: "wand.and.stars")
+                }
+
+                Text("Off by default. Smooths jagged edges on the finished picture for little GPU work, but softens in-game text and HUD slightly. Touch controls stay sharp. Applies to the next game you launch after restarting the app.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
                 Picker(selection: $store.consoleVideoMode) {
                     ForEach(ConsoleVideoMode.allCases) { mode in
                         Text(mode.title).tag(mode)

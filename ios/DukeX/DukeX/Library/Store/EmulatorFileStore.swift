@@ -77,6 +77,12 @@ final class EmulatorFileStore: ObservableObject {
             UserDefaults.standard.set(resolutionScale.rawValue, forKey: ResolutionScale.defaultsKey)
         }
     }
+    static let metalFXAAEnabledKey = "DukeXMetalFXAAEnabled"
+    @Published var metalFXAAEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(metalFXAAEnabled, forKey: Self.metalFXAAEnabledKey)
+        }
+    }
     @Published var consoleVideoMode: ConsoleVideoMode {
         didSet {
             UserDefaults.standard.set(consoleVideoMode.rawValue, forKey: ConsoleVideoMode.defaultsKey)
@@ -549,6 +555,7 @@ final class EmulatorFileStore: ObservableObject {
         displayAspectMode = DisplayAspectMode.current
         displayFitMode = DisplayFitMode.current
         resolutionScale = ResolutionScale.current
+        metalFXAAEnabled = UserDefaults.standard.bool(forKey: Self.metalFXAAEnabledKey)
         consoleVideoMode = ConsoleVideoMode.current
         metalHUDEnabled = UserDefaults.standard.object(forKey: Self.metalHUDEnabledKey) as? Bool ?? false
         forceThirtyFPSLockEnabled = UserDefaults.standard.object(forKey: Self.forceThirtyFPSLockEnabledKey) as? Bool ?? false

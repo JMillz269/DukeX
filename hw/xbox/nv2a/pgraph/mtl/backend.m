@@ -121,6 +121,39 @@ static NSString *const shader_source =
      "    return float4(image.sample(s, in.uv).rgb, 1.0);\n"
      "}\n"
      /*
+      * FXAA: where the four diagonal neighbours differ enough in brightness,
+      * blur along the edge they suggest. Run at the frame's own size.
+      */
+     "fragment float4 fxaa_fs(VSOut in [[stage_in]],\n"
+     "                        texture2d<float> image [[texture(0)]]) {\n"
+     "    constexpr sampler s(filter::linear, address::clamp_to_edge);\n"
+     "    float2 texel = 1.0 / float2(image.get_width(), image.get_height());\n"
+     "    float3 weights = float3(0.299, 0.587, 0.114);\n"
+     "    float3 mid = image.sample(s, in.uv).rgb;\n"
+     "    float m = dot(mid, weights);\n"
+     "    float nw = dot(image.sample(s, in.uv - texel).rgb, weights);\n"
+     "    float se = dot(image.sample(s, in.uv + texel).rgb, weights);\n"
+     "    float2 across = float2(texel.x, -texel.y);\n"
+     "    float ne = dot(image.sample(s, in.uv + across).rgb, weights);\n"
+     "    float sw = dot(image.sample(s, in.uv - across).rgb, weights);\n"
+     "    float lo = min(m, min(min(nw, ne), min(sw, se)));\n"
+     "    float hi = max(m, max(max(nw, ne), max(sw, se)));\n"
+     "    if (hi - lo < max(0.0625, hi * 0.125)) {\n"
+     "        return float4(mid, 1.0);\n"
+     "    }\n"
+     "    float2 dir = float2((sw + se) - (nw + ne), (nw + sw) - (ne + se));\n"
+     "    float reduce = max((nw + ne + sw + se) / 32.0, 1.0 / 128.0);\n"
+     "    dir /= min(abs(dir.x), abs(dir.y)) + reduce;\n"
+     "    dir = clamp(dir, -8.0, 8.0) * texel;\n"
+     "    float3 tight = 0.5 * (image.sample(s, in.uv - dir / 6.0).rgb +\n"
+     "                         image.sample(s, in.uv + dir / 6.0).rgb);\n"
+     "    float3 wide = 0.5 * tight +\n"
+     "                  0.25 * (image.sample(s, in.uv - dir * 0.5).rgb +\n"
+     "                          image.sample(s, in.uv + dir * 0.5).rgb);\n"
+     "    float l = dot(wide, weights);\n"
+     "    return float4(l < lo || l > hi ? tight : wide, 1.0);\n"
+     "}\n"
+     /*
       * The frame plus the PVIDEO overlay (MtlOverlay). The video is YUY2 in
       * a GBGR422 texture: sampling gives r = V (Cr), g = Y, b = U (Cb),
       * filtered, then BT.601 studio range to RGB with the coefficients of
@@ -337,6 +370,9 @@ struct MtlBackend {
     id<MTLRenderPipelineState> depth_pack_pipeline;
     id<MTLRenderPipelineState> depth_pack_u32_pipeline;
     id<MTLRenderPipelineState> depth_pack_r16_pipeline;
+    /* Anti-aliasing of the finished frame (NULL: off) */
+    id<MTLRenderPipelineState> fxaa_pipeline;
+    id<MTLTexture> fxaa_texture; /* For presents without a late copy */
     /* Resolution scaling */
     unsigned int scale;
     id<MTLRenderPipelineState> resample_pipelines[MTL_IMAGE_YUY2];
@@ -1248,6 +1284,8 @@ void mtl_backend_destroy(MtlBackend *backend)
         }
     }
     [backend->display_pipeline release];
+    [backend->fxaa_pipeline release];
+    [backend->fxaa_texture release];
     [backend->overlay_pipeline release];
     [backend->depth_fill_pipeline release];
     [backend->depth_pack_pipeline release];
@@ -2645,6 +2683,66 @@ typedef struct OverlayParams {
     uint32_t pad[2];
 } OverlayParams;
 
+void mtl_backend_set_fxaa(MtlBackend *backend, bool fxaa)
+{
+    [backend->fxaa_pipeline release];
+    backend->fxaa_pipeline =
+        fxaa ? new_pipeline(backend, @"fxaa_fs", MTLPixelFormatBGRA8Unorm,
+                            MTLColorWriteMaskAll)
+             : nil;
+}
+
+/*
+ * A texture the size of the frame to present it from, reusing *texture if it
+ * fits. Rendered into by FXAA, or copied into.
+ */
+static id<MTLTexture> frame_texture(MtlBackend *backend,
+                                    id<MTLTexture> *texture,
+                                    id<MTLTexture> source)
+{
+    MTLPixelFormat format = backend->fxaa_pipeline ? MTLPixelFormatBGRA8Unorm
+                                                   : source.pixelFormat;
+    id<MTLTexture> frame = *texture;
+
+    if (!frame || frame.width != source.width ||
+        frame.height != source.height || frame.pixelFormat != format) {
+        MTLTextureDescriptor *desc = [MTLTextureDescriptor
+            texture2DDescriptorWithPixelFormat:format
+                                         width:source.width
+                                        height:source.height
+                                     mipmapped:NO];
+        desc.usage = MTLTextureUsageShaderRead;
+        if (backend->fxaa_pipeline) {
+            desc.usage |= MTLTextureUsageRenderTarget;
+        }
+        desc.storageMode = MTLStorageModePrivate;
+        [frame release];
+        frame = [backend->device newTextureWithDescriptor:desc];
+        *texture = frame;
+    }
+    return frame;
+}
+
+static void encode_fxaa(MtlBackend *backend, id<MTLCommandBuffer> commands,
+                        id<MTLTexture> dst, id<MTLTexture> source)
+{
+    MTLRenderPassDescriptor *pass =
+        [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = dst;
+    pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+
+    prof_begin(backend, pass, PASS_PRESENT);
+    id<MTLRenderCommandEncoder> encoder =
+        [commands renderCommandEncoderWithDescriptor:pass];
+    [encoder setRenderPipelineState:backend->fxaa_pipeline];
+    [encoder setFragmentTexture:source atIndex:0];
+    [encoder drawPrimitives:MTLPrimitiveTypeTriangle
+                vertexStart:0
+                vertexCount:3];
+    [encoder endEncoding];
+}
+
 bool mtl_backend_present_drawable(MtlBackend *backend, void *handle,
                                   MtlImage *image, float aspect,
                                   const double *region,
@@ -2669,6 +2767,18 @@ bool mtl_backend_present_drawable(MtlBackend *backend, void *handle,
 
         end_pass(backend);
         id<MTLCommandBuffer> commands = open_commands(backend);
+
+        /* Video frames are left alone: the overlay keys on their pixels */
+        id<MTLTexture> smoothed = nil;
+        if (image && backend->fxaa_pipeline &&
+            !(overlay && overlay->video)) {
+            smoothed = frame_texture(backend, &backend->fxaa_texture,
+                                     image->texture);
+            if (smoothed) {
+                encode_fxaa(backend, commands, smoothed, image->texture);
+            }
+        }
+
         prof_begin(backend, pass, PASS_PRESENT);
         id<MTLRenderCommandEncoder> encoder =
             [commands renderCommandEncoderWithDescriptor:pass];
@@ -2698,7 +2808,8 @@ bool mtl_backend_present_drawable(MtlBackend *backend, void *handle,
             } else {
                 [encoder setRenderPipelineState:backend->display_pipeline];
             }
-            [encoder setFragmentTexture:image->texture atIndex:0];
+            [encoder setFragmentTexture:smoothed ? smoothed : image->texture
+                                atIndex:0];
             [encoder drawPrimitives:MTLPrimitiveTypeTriangle
                         vertexStart:0
                         vertexCount:3];
@@ -2826,36 +2937,28 @@ bool mtl_backend_present_late(MtlBackend *backend, MtlImage *image,
             id<MTLTexture> source = image->texture;
             unsigned int slot = backend->late_next;
             backend->late_next = (slot + 1) % 3;
-            id<MTLTexture> copy = backend->late_textures[slot];
-            if (!copy || copy.width != source.width ||
-                copy.height != source.height ||
-                copy.pixelFormat != source.pixelFormat) {
-                MTLTextureDescriptor *desc = [MTLTextureDescriptor
-                    texture2DDescriptorWithPixelFormat:source.pixelFormat
-                                                 width:source.width
-                                                height:source.height
-                                             mipmapped:NO];
-                desc.usage = MTLTextureUsageShaderRead;
-                desc.storageMode = MTLStorageModePrivate;
-                [copy release];
-                copy = [backend->device newTextureWithDescriptor:desc];
-                backend->late_textures[slot] = copy;
-            }
+            id<MTLTexture> copy = frame_texture(
+                backend, &backend->late_textures[slot], source);
             if (!copy) {
                 return false;
             }
             /* Ordered after the frame's draws, before anything later */
-            id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
-            [blit copyFromTexture:source
-                      sourceSlice:0
-                      sourceLevel:0
-                     sourceOrigin:MTLOriginMake(0, 0, 0)
-                       sourceSize:MTLSizeMake(source.width, source.height, 1)
-                        toTexture:copy
-                 destinationSlice:0
-                 destinationLevel:0
-                destinationOrigin:MTLOriginMake(0, 0, 0)];
-            [blit endEncoding];
+            if (backend->fxaa_pipeline) {
+                encode_fxaa(backend, commands, copy, source);
+            } else {
+                id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
+                [blit copyFromTexture:source
+                          sourceSlice:0
+                          sourceLevel:0
+                         sourceOrigin:MTLOriginMake(0, 0, 0)
+                           sourceSize:MTLSizeMake(source.width, source.height,
+                                                  1)
+                            toTexture:copy
+                     destinationSlice:0
+                     destinationLevel:0
+                    destinationOrigin:MTLOriginMake(0, 0, 0)];
+                [blit endEncoding];
+            }
             frame = [copy retain];
         }
 
