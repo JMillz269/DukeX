@@ -72,6 +72,19 @@ struct SettingsView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 
+                Picker(selection: $store.resolutionScale) {
+                    ForEach(ResolutionScale.allCases) { scale in
+                        Text(scale.title).tag(scale)
+                    }
+                } label: {
+                    Label("Resolution", systemImage: "square.resize.up")
+                }
+                .pickerStyle(.segmented)
+
+                Text("Resolution: draws 3D at 1x (default), 2x or 3x the game's own size. Higher looks sharper and uses much more GPU, which means more heat and possibly lower frame rates. Applies to the next game you launch after restarting the app.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
                 Picker(selection: $store.consoleVideoMode) {
                     ForEach(ConsoleVideoMode.allCases) { mode in
                         Text(mode.title).tag(mode)

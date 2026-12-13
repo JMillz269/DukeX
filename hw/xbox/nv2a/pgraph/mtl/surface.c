@@ -4,8 +4,10 @@
  * Follows the surface rules of the Vulkan renderer. Depth/stencil buffers are
  * drawn on the GPU and written back to video memory, packed as Z24S8 or Z16
  * words (fixed or float as drawn), when the CPU, a texture or a vertex buffer
- * reads there. The CPU writing a depth buffer is not copied to the GPU, and
- * resolution scaling is not handled yet.
+ * reads there. The CPU writing a depth buffer is not copied to the GPU.
+ *
+ * With resolution scaling the GPU images are larger than the guest's (see
+ * mtl_target_create); surface sizes and rectangles here stay in guest pixels.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -238,7 +240,7 @@ static void download_depth(NV2AState *d, MtlDepthSurface *depth, bool wait)
         depth->writeback = NULL;
     }
     if (!depth->writeback) {
-        depth->writeback = mtl_image_create(r->backend, format, width, height);
+        depth->writeback = mtl_target_create(r->backend, format, width, height);
         if (!depth->writeback) {
             return;
         }
@@ -691,7 +693,7 @@ static MtlSurface *color_surface(NV2AState *d, bool discarding)
         evict_surface(d, surface);
     }
 
-    MtlImage *image = mtl_image_create(r->backend, format, width, height);
+    MtlImage *image = mtl_target_create(r->backend, format, width, height);
     if (!image) {
         return NULL;
     }
@@ -784,8 +786,8 @@ static MtlDepthSurface *depth_surface(NV2AState *d, unsigned int width,
     }
 
     if (!surface) {
-        MtlImage *image = mtl_image_create(r->backend, MTL_IMAGE_DEPTH_STENCIL,
-                                           width, height);
+        MtlImage *image = mtl_target_create(r->backend, MTL_IMAGE_DEPTH_STENCIL,
+                                            width, height);
         if (!image) {
             return NULL;
         }

@@ -773,6 +773,30 @@ extension Notification.Name {
     static let dukeXDisplayFramingChanged = Notification.Name("DukeXDisplayFramingChanged")
 }
 
+/// Internal rendering resolution, as a multiple of the game's own.
+enum ResolutionScale: Int, CaseIterable, Identifiable {
+    case one = 1
+    case two = 2
+    case three = 3
+
+    var id: Int { rawValue }
+
+    static let defaultsKey = "DukeXResolutionScale"
+
+    static var current: ResolutionScale {
+        ResolutionScale(rawValue: UserDefaults.standard.integer(forKey: defaultsKey)) ?? .one
+    }
+
+    var title: String {
+        "\(rawValue)x"
+    }
+
+    /// XEMU_IOS_METAL_SCALE
+    var environmentValue: String {
+        String(rawValue)
+    }
+}
+
 /// The Xbox's own TV setting (dashboard: Normal / Letterbox / Widescreen),
 /// stored in the EEPROM. Games read it when they start; widescreen games then
 /// render 16:9. As Saved leaves the EEPROM as it is.

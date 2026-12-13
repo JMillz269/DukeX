@@ -72,6 +72,11 @@ final class EmulatorFileStore: ObservableObject {
             XemuDisplayFramingBridge.shared.apply()
         }
     }
+    @Published var resolutionScale: ResolutionScale {
+        didSet {
+            UserDefaults.standard.set(resolutionScale.rawValue, forKey: ResolutionScale.defaultsKey)
+        }
+    }
     @Published var consoleVideoMode: ConsoleVideoMode {
         didSet {
             UserDefaults.standard.set(consoleVideoMode.rawValue, forKey: ConsoleVideoMode.defaultsKey)
@@ -543,6 +548,7 @@ final class EmulatorFileStore: ObservableObject {
         autoLaunchDashboardOnOpenEnabled = UserDefaults.standard.object(forKey: Self.autoLaunchDashboardOnOpenKey) as? Bool ?? false
         displayAspectMode = DisplayAspectMode.current
         displayFitMode = DisplayFitMode.current
+        resolutionScale = ResolutionScale.current
         consoleVideoMode = ConsoleVideoMode.current
         metalHUDEnabled = UserDefaults.standard.object(forKey: Self.metalHUDEnabledKey) as? Bool ?? false
         forceThirtyFPSLockEnabled = UserDefaults.standard.object(forKey: Self.forceThirtyFPSLockEnabledKey) as? Bool ?? false

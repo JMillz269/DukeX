@@ -558,8 +558,15 @@ void pgraph_mtl_write_uniforms(PGRAPHState *pg, const MtlProgram *program,
     if (program->psh->layout.uniform_size) {
         PshUniformValues values;
         pgraph_glsl_set_psh_uniform_values(pg, program->psh->locs, &values);
+        /*
+         * Coordinates of linear textures are in guest texels; a render target
+         * being sampled has more.
+         */
         for (int i = 0; i < 4; i++) {
-            values.texScale[i] = 1.0f;
+            const MtlTextureSlot *slot =
+                &pg->mtl_renderer_state->texture_slots[i];
+            values.texScale[i] = slot->surface || slot->depth ?
+                                     pg->surface_scale_factor : 1.0f;
         }
         memset(fragment, 0, program->psh->layout.uniform_size);
         copy_uniforms(fragment, program->psh, PshUniformInfo, &values,

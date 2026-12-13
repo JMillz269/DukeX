@@ -13,6 +13,7 @@
 
 #include "renderer.h"
 #include "qapi/error.h"
+#include "ui/xemu-settings.h"
 #include "ui/xemu-widescreen.h"
 #include <math.h>
 
@@ -25,6 +26,7 @@ void xemu_ios_set_metal_renderer_presenting(bool presenting);
 
 #define STATS_INTERVAL_US (5 * G_USEC_PER_SEC)
 #define HUD_INTERVAL_US (G_USEC_PER_SEC / 2)
+#define MAX_SURFACE_SCALE 4
 
 /* For the app's stats overlay; must match DukeXDisplayStats in Swift */
 typedef struct DukeXDisplayStats {
@@ -867,8 +869,11 @@ static void resolve_reports(NV2AState *d)
         if (report->clear) {
             r->zpass_count = 0;
         } else {
+            /* The guest counts its own pixels, not the scaled ones */
+            unsigned int scale = d->pgraph.surface_scale_factor;
             pgraph_write_zpass_pixel_cnt_report(
-                d, report->parameter, MIN(r->zpass_count, UINT32_MAX));
+                d, report->parameter,
+                MIN(r->zpass_count / (scale * scale), UINT32_MAX));
         }
     }
     while (pos < r->query_results->len) {
@@ -1080,8 +1085,14 @@ static void pgraph_mtl_init(NV2AState *d, Error **errp)
             "fold_clears=%d\n", r->keep_pass_depth, defer_submit,
             fold_clears);
     pg->mtl_renderer_state = r;
-    /* No resolution scaling yet; the shader generators need the factor */
-    pg->surface_scale_factor = 1;
+    /* Fixed for the session: every render target is made at this scale */
+    const char *scale_env = getenv("XEMU_IOS_METAL_SCALE");
+    int scale = scale_env ? atoi(scale_env) :
+                            g_config.display.quality.surface_scale;
+    pg->surface_scale_factor = MIN(MAX(scale, 1), MAX_SURFACE_SCALE);
+    mtl_backend_set_scale(backend, pg->surface_scale_factor);
+    fprintf(stderr, "xemu_ios: metal: resolution scale %ux\n",
+            pg->surface_scale_factor);
     pgraph_mtl_init_surfaces(pg);
     pgraph_mtl_init_shaders(pg);
     pgraph_mtl_init_textures(pg);

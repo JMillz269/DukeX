@@ -53,8 +53,22 @@ MtlBackend *mtl_backend_create(void *metal_layer, void *vram, size_t vram_size,
                                const char **error);
 void mtl_backend_destroy(MtlBackend *backend);
 
+/*
+ * Resolution scaling: the factor for images made by mtl_target_create. Set
+ * once, before any is made.
+ */
+void mtl_backend_set_scale(MtlBackend *backend, unsigned int scale);
+
+/* An image at the guest's size */
 MtlImage *mtl_image_create(MtlBackend *backend, MtlImageFormat format,
                            unsigned int width, unsigned int height);
+/*
+ * A render target (or a copy of one) holding scale x scale pixels for each
+ * guest pixel. Everywhere below, sizes, rectangles and memory layouts stay in
+ * guest pixels: loads scale up and stores scale down (nearest).
+ */
+MtlImage *mtl_target_create(MtlBackend *backend, MtlImageFormat format,
+                            unsigned int width, unsigned int height);
 void mtl_image_destroy(MtlImage *image);
 MtlImageFormat mtl_image_format(const MtlImage *image);
 

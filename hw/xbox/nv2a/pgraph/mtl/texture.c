@@ -1038,8 +1038,8 @@ static MtlTexture *surface_texture(NV2AState *d, MtlTextureSlot *slot,
         mtl_texture_destroy(slot->view);
         slot->view = NULL;
         mtl_image_destroy(slot->copy);
-        slot->copy = mtl_image_create(r->backend, surface->format,
-                                      surface->width, surface->height);
+        slot->copy = mtl_target_create(r->backend, surface->format,
+                                       surface->width, surface->height);
         slot->copy_width = surface->width;
         slot->copy_height = surface->height;
         slot->copy_format = surface->format;
@@ -1074,7 +1074,7 @@ static MtlTexture *depth_texture(NV2AState *d, MtlTextureSlot *slot)
 
     depth->frame_time = d->pgraph.frame_time;
     if (!depth->packed[pack]) {
-        depth->packed[pack] = mtl_image_create(
+        depth->packed[pack] = mtl_target_create(
             r->backend, pack_formats[pack], depth->width, depth->height);
         if (!depth->packed[pack]) {
             return NULL;
