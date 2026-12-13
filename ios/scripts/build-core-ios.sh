@@ -101,6 +101,8 @@ cd "${BUILD_DIR}"
   --enable-sdl \
   --enable-opengl \
   --enable-pixman \
+  -Db_lto=true \
+  -Db_lto_mode=thin \
   --audio-drv-list= \
   --with-coroutine="${XEMU_IOS_COROUTINE_BACKEND}" \
   --extra-cflags="${COMMON_FLAGS[*]}" \

@@ -30,6 +30,10 @@ git -C "${CHECKOUT}" checkout -q -- .
 git -C "${CHECKOUT}" clean -qfd -e target
 git -C "${CHECKOUT}" apply "${SOURCE_DIR}/ios/ci/patches/dsp56300-ios-jit.patch"
 
+# Link-time optimization across the library's crates.
+export CARGO_PROFILE_RELEASE_LTO=fat
+export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
+
 # Run from the checkout so rustup uses the version its rust-toolchain.toml pins,
 # and add the iOS standard library to that version.
 (cd "${CHECKOUT}" &&

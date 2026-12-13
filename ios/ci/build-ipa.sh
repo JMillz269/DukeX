@@ -20,6 +20,7 @@ xcodebuild \
   -destination "generic/platform=iOS" \
   -derivedDataPath "${DERIVED}" \
   CODE_SIGNING_ALLOWED=NO \
+  LLVM_LTO=YES_THIN \
   build
 
 rm -rf "${OUT}"
