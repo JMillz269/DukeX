@@ -193,6 +193,14 @@ struct SettingsView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 
+                Toggle(isOn: $store.metalAsyncReportsEnabled) {
+                    Label("Metal: Don't Wait for Visibility Results", systemImage: "eye.circle")
+                }
+
+                Text("On (default): with CPU Runs One Frame Ahead also on, occlusion query results reach the game when the GPU has them, without stopping the CPU to wait. Results can arrive a little later; turn off if sun glare or objects flicker or disappear. Changes apply on the next launch.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
                 Toggle(isOn: $store.depthWritebackEnabled) {
                     Label("Metal: Depth Buffer Write-back", systemImage: "square.3.layers.3d.down.right")
                 }

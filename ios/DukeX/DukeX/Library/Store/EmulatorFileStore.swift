@@ -110,6 +110,11 @@ final class EmulatorFileStore: ObservableObject {
             UserDefaults.standard.set(metalFrameAheadEnabled, forKey: Self.metalFrameAheadEnabledKey)
         }
     }
+    @Published var metalAsyncReportsEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(metalAsyncReportsEnabled, forKey: Self.metalAsyncReportsEnabledKey)
+        }
+    }
     @Published var metalKeepDepthEnabled: Bool {
         didSet {
             UserDefaults.standard.set(metalKeepDepthEnabled, forKey: Self.metalKeepDepthEnabledKey)
@@ -369,6 +374,7 @@ final class EmulatorFileStore: ObservableObject {
     static let forceThirtyFPSLockEnabledKey = "DukeXForceThirtyFPSLockEnabled"
     static let depthClampEnabledKey = "DukeXDepthClampEnabled"
     static let metalFrameAheadEnabledKey = "DukeXMetalFrameAheadEnabled"
+    static let metalAsyncReportsEnabledKey = "DukeXMetalAsyncReportsEnabled"
     static let audioAllCoresEnabledKey = "DukeXAudioAllCoresEnabled"
     static let timerBusyWaitEnabledKey = "DukeXTimerBusyWaitEnabled"
     static let tcgProfileEnabledKey = "DukeXTCGProfileEnabled"
@@ -561,6 +567,7 @@ final class EmulatorFileStore: ObservableObject {
         forceThirtyFPSLockEnabled = UserDefaults.standard.object(forKey: Self.forceThirtyFPSLockEnabledKey) as? Bool ?? false
         depthClampEnabled = UserDefaults.standard.object(forKey: Self.depthClampEnabledKey) as? Bool ?? true
         metalFrameAheadEnabled = UserDefaults.standard.bool(forKey: Self.metalFrameAheadEnabledKey)
+        metalAsyncReportsEnabled = UserDefaults.standard.object(forKey: Self.metalAsyncReportsEnabledKey) as? Bool ?? true
         audioAllCoresEnabled = UserDefaults.standard.bool(forKey: Self.audioAllCoresEnabledKey)
         timerBusyWaitEnabled = UserDefaults.standard.bool(forKey: Self.timerBusyWaitEnabledKey)
         tcgProfileEnabled = UserDefaults.standard.bool(forKey: Self.tcgProfileEnabledKey)

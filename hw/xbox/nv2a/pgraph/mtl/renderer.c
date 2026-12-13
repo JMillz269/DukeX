@@ -752,6 +752,8 @@ static void pgraph_mtl_flush(NV2AState *d)
     qemu_event_set(&d->pgraph.flush_complete);
 }
 
+static void resolve_reports(NV2AState *d);
+
 static void pgraph_mtl_process_pending(NV2AState *d)
 {
     PGRAPHMtlState *r = d->pgraph.mtl_renderer_state;
@@ -767,6 +769,8 @@ static void pgraph_mtl_process_pending(NV2AState *d)
             pgraph_mtl_process_pending_downloads(d);
         }
         if (qatomic_read(&r->download_dirty_surfaces_pending)) {
+            /* A snapshot must not miss queued reports */
+            resolve_reports(d);
             pgraph_mtl_download_dirty_surfaces(d);
         }
         if (qatomic_read(&d->pgraph.sync_pending)) {
@@ -805,7 +809,7 @@ static int pgraph_mtl_get_framebuffer_surface(NV2AState *d)
     return 0;
 }
 
-/* Take the query results the GPU has written; only after waiting for it */
+/* Take the query results the GPU is known to have written */
 static void collect_query_results(PGRAPHMtlState *r)
 {
     unsigned int n = mtl_query_read(r->backend, r->query_segments_buf,
@@ -840,28 +844,29 @@ static bool queries_idle(PGRAPHMtlState *r)
 }
 
 /*
- * Write every queued report, in order, as the hardware would: the samples
- * counted since the last clear by the draws before the report. Waits for the
- * GPU, unless no counting draw is in flight. Needs pgraph.lock.
+ * Write the queued reports whose draws the GPU has finished, in order, as the
+ * hardware would: the samples counted since the last clear by the draws before
+ * the report. Does not wait. Needs pgraph.lock.
  */
-static void resolve_reports(NV2AState *d)
+static void deliver_reports(NV2AState *d)
 {
     PGRAPHMtlState *r = d->pgraph.mtl_renderer_state;
 
     if (!r->reports->len) {
         return;
     }
-    if (!queries_idle(r)) {
-        pgraph_mtl_wait(d);
-        r->stats.report_waits++;
-        collect_query_results(r);
-    }
+    collect_query_results(r);
 
+    /* Every slot of an earlier segment has been read */
+    uint32_t unread = mtl_query_unread_segment(r->backend);
     const MtlQueryResult *results =
         &g_array_index(r->query_results, MtlQueryResult, 0);
-    guint pos = 0;
-    for (guint i = 0; i < r->reports->len; i++) {
+    guint pos = 0, i;
+    for (i = 0; i < r->reports->len; i++) {
         const MtlReport *report = &g_array_index(r->reports, MtlReport, i);
+        if (report->segment_end > unread) {
+            break;
+        }
         while (pos < r->query_results->len &&
                results[pos].segment < report->segment_end) {
             r->zpass_count += results[pos++].count;
@@ -876,11 +881,47 @@ static void resolve_reports(NV2AState *d)
                 MIN(r->zpass_count / (scale * scale), UINT32_MAX));
         }
     }
-    while (pos < r->query_results->len) {
-        r->zpass_count += results[pos++].count;
+    if (i) {
+        g_array_remove_range(r->reports, 0, i);
     }
-    g_array_set_size(r->query_results, 0);
-    g_array_set_size(r->reports, 0);
+    if (!r->reports->len) {
+        /* Every later report covers these */
+        while (pos < r->query_results->len) {
+            r->zpass_count += results[pos++].count;
+        }
+    }
+    if (pos) {
+        g_array_remove_range(r->query_results, 0, pos);
+    }
+}
+
+/*
+ * Write every queued report now. Waits for the GPU, unless no counting draw is
+ * in flight. Needs pgraph.lock.
+ */
+static void resolve_reports(NV2AState *d)
+{
+    PGRAPHMtlState *r = d->pgraph.mtl_renderer_state;
+
+    if (!r->reports->len) {
+        return;
+    }
+    collect_query_results(r);
+    if (!queries_idle(r)) {
+        pgraph_mtl_wait(d);
+        r->stats.report_waits++;
+    }
+    deliver_reports(d);
+}
+
+/* The GPU finished counting draws: have the PFIFO thread write their reports */
+static void reports_ready(void *opaque)
+{
+    NV2AState *d = opaque;
+
+    qemu_mutex_lock(&d->pfifo.lock);
+    pfifo_kick(d);
+    qemu_mutex_unlock(&d->pfifo.lock);
 }
 
 static void queue_report(PGRAPHMtlState *r, bool clear, uint32_t parameter)
@@ -926,8 +967,13 @@ static void pgraph_mtl_flip_stall(NV2AState *d)
     pgraph_mtl_end_frame(d);
     r->stats.flip_wait_us += g_get_monotonic_time() - start;
 
-    /* Without frame ahead the GPU is idle now, so this costs nothing */
-    resolve_reports(d);
+    if (r->async_reports) {
+        /* Waiting here would undo frame ahead */
+        deliver_reports(d);
+    } else {
+        /* Without frame ahead the GPU is idle now, so this costs nothing */
+        resolve_reports(d);
+    }
 
     pgraph_mtl_expire_surfaces(d);
     pgraph_mtl_expire_textures(d);
@@ -991,7 +1037,9 @@ static void pgraph_mtl_pre_shutdown_wait(NV2AState *d)
 
 /*
  * From the PFIFO thread's loop, holding pfifo.lock: once the guest has sent
- * everything, write the reports it may be waiting for.
+ * everything, write the reports it may be waiting for. With async reports,
+ * only hand their draws to the GPU then, and write each when it has finished
+ * (reports_ready brings the thread back here).
  */
 static void pgraph_mtl_process_pending_reports(NV2AState *d)
 {
@@ -999,14 +1047,36 @@ static void pgraph_mtl_process_pending_reports(NV2AState *d)
     uint32_t *dma_get = &d->pfifo.regs[NV_PFIFO_CACHE1_DMA_GET];
     uint32_t *dma_put = &d->pfifo.regs[NV_PFIFO_CACHE1_DMA_PUT];
 
-    /* Only this thread queues reports */
-    if (!r || !r->reports->len || *dma_get != *dma_put) {
+    /* Only this thread queues reports and uses the backend */
+    if (!r || !r->reports->len) {
+        return;
+    }
+    bool drained = *dma_get == *dma_put;
+    bool submit = false;
+    if (r->async_reports) {
+        const MtlReport *first = &g_array_index(r->reports, MtlReport, 0);
+        const MtlReport *last =
+            &g_array_index(r->reports, MtlReport, r->reports->len - 1);
+        submit = drained && mtl_query_unsubmitted_segment(r->backend) <
+                                last->segment_end;
+        if (!submit && mtl_query_unfinished_segment(r->backend) <
+                           first->segment_end) {
+            return;
+        }
+    } else if (!drained) {
         return;
     }
     qemu_mutex_unlock(&d->pfifo.lock);
     qemu_mutex_lock(&d->pgraph.lock);
     NV2A_PG_OWNER(4);
-    resolve_reports(d);
+    if (r->async_reports) {
+        if (submit) {
+            mtl_backend_flush(r->backend);
+        }
+        deliver_reports(d);
+    } else {
+        resolve_reports(d);
+    }
     NV2A_PG_RELEASE();
     qemu_mutex_unlock(&d->pgraph.lock);
     qemu_mutex_lock(&d->pfifo.lock);
@@ -1062,6 +1132,14 @@ static void pgraph_mtl_init(NV2AState *d, Error **errp)
     r->next_query_segment = 1;
     const char *queries = getenv("XEMU_IOS_METAL_QUERIES");
     r->queries = !queries || strcmp(queries, "0");
+    const char *async_reports = getenv("XEMU_IOS_METAL_ASYNC_REPORTS");
+    r->async_reports = r->frame_ahead && r->queries &&
+                       (!async_reports || strcmp(async_reports, "0"));
+    if (r->async_reports) {
+        mtl_backend_set_query_callback(backend, reports_ready, d);
+    }
+    fprintf(stderr, "xemu_ios: metal: occlusion reports: %s\n",
+            r->async_reports ? "async" : "wait");
     const char *depth_writeback = getenv("XEMU_IOS_DEPTH_WRITEBACK");
     r->depth_writeback = !depth_writeback || strcmp(depth_writeback, "0");
     const char *keep_depth = getenv("XEMU_IOS_METAL_KEEP_DEPTH");

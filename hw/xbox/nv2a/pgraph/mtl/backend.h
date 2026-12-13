@@ -310,13 +310,24 @@ void mtl_draw(MtlBackend *backend, const MtlDraw *draw);
  * samples into a slot of a GPU buffer; each segment uses a slot per render
  * pass. mtl_query_free() is how many slots are left: with none, the caller
  * must mtl_backend_wait() and mtl_query_read() before the next counting draw.
- * mtl_query_read(), only after mtl_backend_wait(), returns the slots in the
- * order they were taken (so segments never decrease) and frees them all.
+ * mtl_query_read() returns the slots the GPU is known to have finished, in the
+ * order they were taken (so segments never decrease), and frees them. After
+ * mtl_backend_wait() that is all of them.
  */
 #define MTL_MAX_QUERIES 4096
 unsigned int mtl_query_free(MtlBackend *backend);
 unsigned int mtl_query_read(MtlBackend *backend, uint32_t *segments,
                             uint64_t *counts);
+/*
+ * The segment of the oldest slot not yet read, the oldest the GPU has not
+ * finished, or the oldest not yet handed to the GPU. UINT32_MAX if none.
+ */
+uint32_t mtl_query_unread_segment(MtlBackend *backend);
+uint32_t mtl_query_unfinished_segment(MtlBackend *backend);
+uint32_t mtl_query_unsubmitted_segment(MtlBackend *backend);
+/* Call done(opaque), from another thread, when the GPU finishes slots */
+void mtl_backend_set_query_callback(MtlBackend *backend,
+                                    void (*done)(void *opaque), void *opaque);
 
 /* Hand queued work to the GPU without waiting for it. */
 void mtl_backend_flush(MtlBackend *backend);

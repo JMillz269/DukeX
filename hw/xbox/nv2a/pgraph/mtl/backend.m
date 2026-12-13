@@ -410,7 +410,15 @@ struct MtlBackend {
      * not counting) for segment pass_segment.
      */
     id<MTLBuffer> visibility;
-    unsigned int queries_used;
+    /*
+     * The slots are a ring. These count slots ever taken, submitted to the
+     * GPU, finished by it, and read; finished is also set by completion
+     * handlers.
+     */
+    uint64_t queries_taken, queries_submitted, queries_done, queries_read;
+    uint64_t frame_queries; /* Submitted by the end of frame_commands */
+    void (*query_done)(void *opaque);
+    void *query_opaque;
     uint32_t query_segments[MTL_MAX_QUERIES];
     int pass_query;
     uint32_t pass_segment;
@@ -930,6 +938,17 @@ static void wait_for(MtlBackend *backend, id<MTLCommandBuffer> commands)
     }
 }
 
+static void queries_finished(MtlBackend *backend, uint64_t upto)
+{
+    uint64_t done = __atomic_load_n(&backend->queries_done, __ATOMIC_RELAXED);
+
+    while (done < upto &&
+           !__atomic_compare_exchange_n(&backend->queries_done, &done, upto,
+                                        true, __ATOMIC_RELEASE,
+                                        __ATOMIC_RELAXED)) {
+    }
+}
+
 static void end_pass(MtlBackend *backend)
 {
     if (!backend->pass) {
@@ -978,6 +997,25 @@ void mtl_backend_flush(MtlBackend *backend)
                 }
             }];
             prof_commit(backend, backend->commands);
+            if (backend->queries_taken != backend->queries_submitted) {
+                uint64_t upto = backend->queries_taken;
+                void (*done)(void *) = backend->query_done;
+                void *opaque = backend->query_opaque;
+                backend->queries_submitted = upto;
+                [backend->commands
+                    addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+                    queries_finished(owner, upto);
+                    if (done) {
+                        /*
+                         * Not from here: done takes a lock whose holder may
+                         * be waiting for this buffer and its handlers.
+                         */
+                        dispatch_async(dispatch_get_global_queue(
+                                           QOS_CLASS_USER_INTERACTIVE, 0),
+                                       ^{ done(opaque); });
+                    }
+                }];
+            }
             [backend->commands commit];
             backend->draws_since_submit = 0;
             backend->submits++;
@@ -998,6 +1036,7 @@ void mtl_backend_wait(MtlBackend *backend)
             [backend->last_commands release];
             backend->last_commands = nil;
         }
+        queries_finished(backend, backend->queries_submitted);
         [backend->frame_commands release];
         backend->frame_commands = nil;
         backend->ring_offset = 0;
@@ -1054,9 +1093,11 @@ void mtl_backend_end_frame(MtlBackend *backend)
         mtl_backend_flush(backend);
         if (backend->frame_commands) {
             wait_for(backend, backend->frame_commands);
+            queries_finished(backend, backend->frame_queries);
             [backend->frame_commands release];
         }
         backend->frame_commands = [backend->last_commands retain];
+        backend->frame_queries = backend->queries_submitted;
 
         /* The other ring was last used by the frame that just finished */
         id<MTLBuffer> ring = backend->ring;
@@ -2156,9 +2197,8 @@ void mtl_draw(MtlBackend *backend, const MtlDraw *draw)
         }
         bool counting = backend->pass_query >= 0 &&
                         backend->pass_segment == draw->query;
-        if (draw->query && !counting &&
-            backend->queries_used < MTL_MAX_QUERIES) {
-            unsigned int slot = backend->queries_used++;
+        if (draw->query && !counting && mtl_query_free(backend)) {
+            unsigned int slot = backend->queries_taken++ % MTL_MAX_QUERIES;
             ((uint64_t *)backend->visibility.contents)[slot] = 0;
             backend->query_segments[slot] = draw->query;
             backend->pass_query = slot;
@@ -2245,21 +2285,56 @@ void mtl_draw(MtlBackend *backend, const MtlDraw *draw)
 
 unsigned int mtl_query_free(MtlBackend *backend)
 {
-    return MTL_MAX_QUERIES - backend->queries_used;
+    return MTL_MAX_QUERIES -
+           (unsigned int)(backend->queries_taken - backend->queries_read);
+}
+
+static uint64_t queries_done(MtlBackend *backend)
+{
+    return __atomic_load_n(&backend->queries_done, __ATOMIC_ACQUIRE);
 }
 
 unsigned int mtl_query_read(MtlBackend *backend, uint32_t *segments,
                             uint64_t *counts)
 {
-    unsigned int n = backend->queries_used;
+    uint64_t done = queries_done(backend);
     const uint64_t *results = backend->visibility.contents;
+    unsigned int n = 0;
 
-    for (unsigned int i = 0; i < n; i++) {
-        segments[i] = backend->query_segments[i];
-        counts[i] = results[i];
+    while (backend->queries_read < done) {
+        unsigned int slot = backend->queries_read++ % MTL_MAX_QUERIES;
+        segments[n] = backend->query_segments[slot];
+        counts[n++] = results[slot];
     }
-    backend->queries_used = 0;
     return n;
+}
+
+static uint32_t query_segment_at(MtlBackend *backend, uint64_t index)
+{
+    return index < backend->queries_taken ?
+               backend->query_segments[index % MTL_MAX_QUERIES] : UINT32_MAX;
+}
+
+uint32_t mtl_query_unread_segment(MtlBackend *backend)
+{
+    return query_segment_at(backend, backend->queries_read);
+}
+
+uint32_t mtl_query_unfinished_segment(MtlBackend *backend)
+{
+    return query_segment_at(backend, queries_done(backend));
+}
+
+uint32_t mtl_query_unsubmitted_segment(MtlBackend *backend)
+{
+    return query_segment_at(backend, backend->queries_submitted);
+}
+
+void mtl_backend_set_query_callback(MtlBackend *backend,
+                                    void (*done)(void *opaque), void *opaque)
+{
+    backend->query_done = done;
+    backend->query_opaque = opaque;
 }
 
 bool mtl_backend_supports_bc(MtlBackend *backend)

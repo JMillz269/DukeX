@@ -741,6 +741,8 @@ final class EmulatorCoreRuntime: ObservableObject {
             UserDefaults.standard.bool(forKey: EmulatorFileStore.metalFrameAheadEnabledKey)
         let metalQueries =
             UserDefaults.standard.object(forKey: EmulatorFileStore.metalQueriesEnabledKey) as? Bool ?? true
+        let metalAsyncReports =
+            UserDefaults.standard.object(forKey: EmulatorFileStore.metalAsyncReportsEnabledKey) as? Bool ?? true
         let metalKeepDepth =
             UserDefaults.standard.object(forKey: EmulatorFileStore.metalKeepDepthEnabledKey) as? Bool ?? true
         let metalDeferSubmit =
@@ -826,6 +828,7 @@ final class EmulatorCoreRuntime: ObservableObject {
             ("XEMU_IOS_DEPTH_CLAMP", depthClampEnabled ? "1" : "0"),
             ("XEMU_IOS_METAL_FRAME_AHEAD", metalFrameAhead ? "1" : "0"),
             ("XEMU_IOS_METAL_QUERIES", metalQueries ? "1" : "0"),
+            ("XEMU_IOS_METAL_ASYNC_REPORTS", metalAsyncReports ? "1" : "0"),
             ("XEMU_IOS_METAL_KEEP_DEPTH", metalKeepDepth ? "1" : "0"),
             ("XEMU_IOS_METAL_DEFER_SUBMIT", metalDeferSubmit ? "1" : "0"),
             ("XEMU_IOS_METAL_FOLD_CLEARS", metalFoldClears ? "1" : "0"),

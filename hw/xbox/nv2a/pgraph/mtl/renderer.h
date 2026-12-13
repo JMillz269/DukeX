@@ -219,6 +219,7 @@ struct PGRAPHMtlState {
     QTAILQ_HEAD(, MtlSurface) retired;
     bool retired_wanted;
     bool frame_ahead; /* CPU may run one frame ahead of the GPU */
+    bool async_reports; /* Reports are written when the GPU gets to them */
     bool late_present; /* take the drawable after the frame's GPU work */
     /* On-screen controls copied to the backend (sync_skin) */
     uint64_t skin_image_gen;
