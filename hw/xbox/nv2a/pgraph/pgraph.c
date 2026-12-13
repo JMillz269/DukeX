@@ -28,10 +28,6 @@
 #include "swizzle.h"
 #include "nv2a_vsh_emulator.h"
 
-#ifdef CONFIG_IOS
-bool xemu_ios_vulkan_presenter_enabled(void);
-#endif
-
 #define PG_GET_MASK(reg, mask) GET_MASK(pgraph_reg_r(pg, reg), mask)
 #define PG_SET_MASK(reg, mask, value)        \
     do {                                     \
@@ -336,11 +332,9 @@ void pgraph_clear_dirty_reg_map(PGRAPHState *pg)
 static CONFIG_DISPLAY_RENDERER get_default_renderer(void)
 {
 #ifdef CONFIG_IOS
-#ifdef CONFIG_VULKAN
-    if (renderers[CONFIG_DISPLAY_RENDERER_VULKAN]) {
-        return CONFIG_DISPLAY_RENDERER_VULKAN;
+    if (renderers[CONFIG_DISPLAY_RENDERER_METAL]) {
+        return CONFIG_DISPLAY_RENDERER_METAL;
     }
-#endif
 #endif
 #ifdef CONFIG_OPENGL
     if (renderers[CONFIG_DISPLAY_RENDERER_OPENGL]) {
@@ -374,8 +368,8 @@ void nv2a_context_init(void)
             continue;
         }
 #ifdef CONFIG_IOS
-        if (xemu_ios_vulkan_presenter_enabled() &&
-            r->type != CONFIG_DISPLAY_RENDERER_VULKAN) {
+        /* No OpenGL on iOS, which the null renderer's early init asks for */
+        if (r->type == CONFIG_DISPLAY_RENDERER_NULL) {
             continue;
         }
 #endif

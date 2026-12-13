@@ -78,11 +78,6 @@ final class EmulatorFileStore: ObservableObject {
             XemuDisplayFramingBridge.shared.apply()
         }
     }
-    @Published var presentPacingMode: PresentPacingMode {
-        didSet {
-            UserDefaults.standard.set(presentPacingMode.rawValue, forKey: PresentPacingMode.defaultsKey)
-        }
-    }
     @Published var metalHUDEnabled: Bool {
         didSet {
             UserDefaults.standard.set(metalHUDEnabled, forKey: Self.metalHUDEnabledKey)
@@ -97,11 +92,6 @@ final class EmulatorFileStore: ObservableObject {
     @Published var depthClampEnabled: Bool {
         didSet {
             UserDefaults.standard.set(depthClampEnabled, forKey: Self.depthClampEnabledKey)
-        }
-    }
-    @Published var metalRendererEnabled: Bool {
-        didSet {
-            UserDefaults.standard.set(metalRendererEnabled, forKey: Self.metalRendererEnabledKey)
         }
     }
     @Published var metalFrameAheadEnabled: Bool {
@@ -367,7 +357,6 @@ final class EmulatorFileStore: ObservableObject {
     static let metalHUDEnabledKey = "DukeXMetalHUDEnabled"
     static let forceThirtyFPSLockEnabledKey = "DukeXForceThirtyFPSLockEnabled"
     static let depthClampEnabledKey = "DukeXDepthClampEnabled"
-    nonisolated static let metalRendererEnabledKey = "DukeXMetalRendererEnabled"
     static let metalFrameAheadEnabledKey = "DukeXMetalFrameAheadEnabled"
     static let audioAllCoresEnabledKey = "DukeXAudioAllCoresEnabled"
     static let timerBusyWaitEnabledKey = "DukeXTimerBusyWaitEnabled"
@@ -552,14 +541,12 @@ final class EmulatorFileStore: ObservableObject {
         universalJITEnabled = UserDefaults.standard.object(forKey: Self.universalJITKey) as? Bool ?? true
         autoJITBeforeLaunchEnabled = UserDefaults.standard.object(forKey: Self.autoJITBeforeLaunchKey) as? Bool ?? true
         autoLaunchDashboardOnOpenEnabled = UserDefaults.standard.object(forKey: Self.autoLaunchDashboardOnOpenKey) as? Bool ?? false
-        presentPacingMode = PresentPacingMode.current
         displayAspectMode = DisplayAspectMode.current
         displayFitMode = DisplayFitMode.current
         consoleVideoMode = ConsoleVideoMode.current
         metalHUDEnabled = UserDefaults.standard.object(forKey: Self.metalHUDEnabledKey) as? Bool ?? false
         forceThirtyFPSLockEnabled = UserDefaults.standard.object(forKey: Self.forceThirtyFPSLockEnabledKey) as? Bool ?? false
         depthClampEnabled = UserDefaults.standard.object(forKey: Self.depthClampEnabledKey) as? Bool ?? true
-        metalRendererEnabled = UserDefaults.standard.bool(forKey: Self.metalRendererEnabledKey)
         metalFrameAheadEnabled = UserDefaults.standard.bool(forKey: Self.metalFrameAheadEnabledKey)
         audioAllCoresEnabled = UserDefaults.standard.bool(forKey: Self.audioAllCoresEnabledKey)
         timerBusyWaitEnabled = UserDefaults.standard.bool(forKey: Self.timerBusyWaitEnabledKey)
@@ -818,7 +805,6 @@ final class EmulatorFileStore: ObservableObject {
             universalJITEnabled: universalJITEnabled,
             networkSettings: networkSettings,
             tbCacheSize: tbCacheSize,
-            shaderCacheURL: shaderCacheURL(for: selectedGame),
             xboxCameraEnabled: Self.xboxCameraPeripheralAvailable && xboxCameraPeripheralEnabled,
             xboxHeadsetMicEnabled: xboxHeadsetMicPeripheralEnabled,
             manicSkinPortraitURL: selectedPortraitSkin?.url ?? selectedSkin?.url,
@@ -840,7 +826,6 @@ final class EmulatorFileStore: ObservableObject {
             universalJITEnabled: universalJITEnabled,
             networkSettings: networkSettings,
             tbCacheSize: tbCacheSize,
-            shaderCacheURL: dashboardShaderCacheURL,
             xboxCameraEnabled: Self.xboxCameraPeripheralAvailable && xboxCameraPeripheralEnabled,
             xboxHeadsetMicEnabled: xboxHeadsetMicPeripheralEnabled,
             manicSkinPortraitURL: selectedPortraitSkin?.url ?? selectedSkin?.url,
@@ -914,17 +899,6 @@ final class EmulatorFileStore: ObservableObject {
         try refresh()
     }
 
-    func clearShaderCache(for game: LibraryFile) throws {
-        let url = shaderCacheURL(for: game)
-        if FileManager.default.fileExists(atPath: url.path) {
-            try FileManager.default.removeItem(at: url)
-        }
-        message = UserMessage(
-            title: "Shader Cache Cleared",
-            detail: "\(game.displayName)'s shader cache will be rebuilt next time it launches."
-        )
-    }
-
     func removeGame(_ game: LibraryFile) throws {
         let urls = [
             game.url,
@@ -932,8 +906,7 @@ final class EmulatorFileStore: ObservableObject {
             portableCoverURL(for: game),
             legacyCoverURL(forGameURL: game.url),
             customConfigURL(for: game),
-            legacyCustomConfigURL(forGameURL: game.url),
-            shaderCacheURL(for: game)
+            legacyCustomConfigURL(forGameURL: game.url)
         ]
 
         for url in urls where FileManager.default.fileExists(atPath: url.path) {
@@ -1450,18 +1423,6 @@ final class EmulatorFileStore: ObservableObject {
 
         try? FileManager.default.copyItemIfNeeded(from: legacyURL, to: canonicalURL)
         return FileManager.default.fileExists(atPath: canonicalURL.path) ? canonicalURL : legacyURL
-    }
-
-    private var dashboardShaderCacheURL: URL {
-        shaderCachesDirectoryURL.appendingPathComponent("dashboard-vulkan-pipeline-cache.bin")
-    }
-
-    private func shaderCacheURL(for game: LibraryFile) -> URL {
-        let url = shaderCachesDirectoryURL.appendingPathComponent("cache-\(gameAssetID(for: game))-vulkan-pipeline.bin")
-        let legacyURL = shaderCachesDirectoryURL
-            .appendingPathComponent("cache-\(Self.stableID(for: game.url.path))-vulkan-pipeline.bin")
-        try? FileManager.default.copyItemIfNeeded(from: legacyURL, to: url)
-        return url
     }
 
     private func gameAssetID(for game: LibraryFile) -> String {

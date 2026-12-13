@@ -32,16 +32,10 @@ enum MetalDiagnostics {
         setenv("MTL_HUD_ENCODER_TIMING_ENABLED", "1", 1)
         setenv("MTL_HUD_SHOW_ZERO_METRICS", "1", 1)
         setenv("MTL_HUD_OPACITY", "1.0", 1)
-        let enableMoltenVKDiagnostics =
-            ProcessInfo.processInfo.environment["XEMU_IOS_MVK_DIAGNOSTICS"] == "1"
-        setenv("MVK_CONFIG_PERFORMANCE_TRACKING", enableMoltenVKDiagnostics ? "1" : "0", 1)
-        setenv("MVK_CONFIG_PERFORMANCE_LOGGING_FRAME_COUNT", "120", 1)
-        setenv("MVK_CONFIG_ACTIVITY_PERFORMANCE_LOGGING_STYLE", "0", 1)
-        setenv("MVK_CONFIG_LOG_LEVEL", enableMoltenVKDiagnostics ? "3" : "2", 1)
         UserDefaults.standard.set(true, forKey: "MetalHudEnabled")
         UserDefaults.standard.set(true, forKey: "MetalHUDForceEnabled")
         UserDefaults.standard.set(true, forKey: "MetalForceHudEnabled")
         UserDefaults.standard.synchronize()
-        NSLog("Metal HUD requested; MoltenVK diagnostics %@", enableMoltenVKDiagnostics ? "enabled" : "disabled")
+        NSLog("Metal HUD requested")
     }
 }

@@ -45,7 +45,7 @@ That build produces:
   Swift app.
 
 The Xcode target runs `ios/scripts/embed-core-ios.sh`, then copies
-`libxemu-ios-core.dylib`, `libslirp.0.dylib`, and the local MoltenVK framework
+`libxemu-ios-core.dylib` and `libslirp.0.dylib`
 into `DukeX.app/Frameworks`. The Swift launch path uses `dlopen`, resolves
 `xemu_ios_main`, and passes `-config_path` with the generated
 `Documents/xemu-ios.toml`.

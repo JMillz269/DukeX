@@ -33,7 +33,6 @@ struct XemuLaunchPlan: Identifiable {
         universalJITEnabled: Bool,
         networkSettings: NetworkSettings,
         tbCacheSize: TBCacheSize,
-        shaderCacheURL: URL,
         xboxCameraEnabled: Bool,
         xboxHeadsetMicEnabled: Bool,
         manicSkinPortraitURL: URL?,
@@ -51,9 +50,6 @@ struct XemuLaunchPlan: Identifiable {
         let eepromPathLine = eeprom.map {
             "eeprom_path = \(tomlQuoted($0.url.path))\n"
         } ?? ""
-        let renderer = UserDefaults.standard.bool(forKey: EmulatorFileStore.metalRendererEnabledKey)
-            ? "METAL"
-            : "VULKAN"
         // xemu's "Real-time DSP processing": runs the audio chip's effects
         // processor (reverb, environmental effects); off by default as in xemu
         let useDSP = UserDefaults.standard.bool(forKey: EmulatorFileStore.audioDSPEnabledKey)
@@ -67,7 +63,7 @@ struct XemuLaunchPlan: Identifiable {
             games_dir = \(tomlQuoted(gamesPath))
 
             [display]
-            renderer = "\(renderer)"
+            renderer = "METAL"
 
             [display.ui]
             show_menubar = false
@@ -109,7 +105,6 @@ struct XemuLaunchPlan: Identifiable {
         }
         setenv("XEMU_IOS_UNIVERSAL_JIT", effectiveUniversalJITEnabled ? "1" : "0", 1)
         setenv("XEMU_IOS_JIT_MODE", jitMode.environmentValue, 1)
-        setenv("XEMU_IOS_VK_PIPELINE_CACHE_PATH", shaderCacheURL.path, 1)
         setenv("XEMU_IOS_FORCE_INSIGNIA_NAT", networkSettings.forceInsigniaNAT ? "1" : "0", 1)
         if let dnsServer = networkSettings.effectiveDNSServer {
             setenv("XEMU_IOS_NAT_DIRECT_DNS", dnsServer, 1)

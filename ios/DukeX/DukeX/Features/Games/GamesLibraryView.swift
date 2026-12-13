@@ -34,7 +34,6 @@ struct GamesLibraryView: View {
     let addCover: (LibraryFile) -> Void
     let copyLaunchLink: (LibraryFile) -> Void
     let importConfig: (LibraryFile) -> Void
-    let clearShaderCache: (LibraryFile) -> Void
     let editGameData: (LibraryFile) -> Void
     let requestRemoveGame: (LibraryFile) -> Void
     let launchManicEmu: (() -> Void)?
@@ -196,7 +195,6 @@ struct GamesLibraryView: View {
                                 addCover: { addCover(game) },
                                 copyLaunchLink: { copyLaunchLink(game) },
                                 importConfig: { importConfig(game) },
-                                clearShaderCache: { clearShaderCache(game) },
                                 editGameData: { editGameData(game) },
                                 toggleFavorite: { toggleFavorite(game) },
                                 requestRemoveGame: { requestRemoveGame(game) }
@@ -225,7 +223,6 @@ struct GamesLibraryView: View {
                                 addCover: { addCover(game) },
                                 copyLaunchLink: { copyLaunchLink(game) },
                                 importConfig: { importConfig(game) },
-                                clearShaderCache: { clearShaderCache(game) },
                                 toggleFavorite: { toggleFavorite(game) },
                                 requestRemoveGame: { requestRemoveGame(game) }
                             )
@@ -272,7 +269,6 @@ struct GamesLibraryView: View {
                                     addCover: { addCover(game) },
                                     copyLaunchLink: { copyLaunchLink(game) },
                                     importConfig: { importConfig(game) },
-                                    clearShaderCache: { clearShaderCache(game) },
                                     toggleFavorite: { toggleFavorite(game) },
                                     requestRemoveGame: { requestRemoveGame(game) }
                                 )

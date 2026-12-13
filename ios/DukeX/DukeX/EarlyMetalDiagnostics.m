@@ -19,7 +19,7 @@ static void xemu_ios_configure_metal_hud_early(void)
 {
     /*
      * Metal reads HUD environment very early. Keep this in a constructor so
-     * the variables exist before SwiftUI, MoltenVK, or CAMetalLayer startup.
+     * the variables exist before SwiftUI or CAMetalLayer startup.
      */
     if (!xemu_ios_metal_hud_requested()) {
         unsetenv("MTL_HUD_ENABLED");

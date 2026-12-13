@@ -81,7 +81,6 @@ struct ContentView: View {
                         addCover: beginCoverSelection,
                         copyLaunchLink: copyLaunchLink,
                         importConfig: beginConfigImport,
-                        clearShaderCache: clearShaderCache,
                         editGameData: { gameMetadataTarget = $0 },
                         requestRemoveGame: { removalConfirmationTarget = $0 },
                         launchManicEmu: store.themeMode == .manicFeelings ? openManicEmu : nil,
@@ -950,14 +949,6 @@ struct ContentView: View {
             }
 
             launchGame(game)
-        }
-    }
-
-    private func clearShaderCache(for game: LibraryFile) {
-        do {
-            try store.clearShaderCache(for: game)
-        } catch {
-            store.message = UserMessage(title: "Shader Cache Not Cleared", detail: error.localizedDescription)
         }
     }
 

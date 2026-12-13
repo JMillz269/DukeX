@@ -16,7 +16,7 @@
 #include "ui/xemu-widescreen.h"
 #include <math.h>
 
-bool xemu_ios_vulkan_presenter_enabled(void);
+bool xemu_ios_metal_presenter_enabled(void);
 void *xemu_ios_get_metal_layer(void);
 void *xemu_ios_copy_external_metal_layer(void);
 void xemu_ios_release_metal_layer(void *layer);
@@ -987,7 +987,7 @@ static void pgraph_mtl_init(NV2AState *d, Error **errp)
     PGRAPHState *pg = &d->pgraph;
     pg->mtl_renderer_state = NULL;
 
-    if (!xemu_ios_vulkan_presenter_enabled()) {
+    if (!xemu_ios_metal_presenter_enabled()) {
         error_setg(errp, "Metal renderer needs the CAMetalLayer presenter");
         return;
     }

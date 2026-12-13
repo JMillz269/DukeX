@@ -305,7 +305,7 @@ final class EmulatorCoreRuntime: ObservableObject {
     }
 
     /// Called when the player leaves a game. Only the Metal renderer can move to
-    /// a new display layer, so with Vulkan the session ends as before.
+    /// a new display layer; otherwise the session ends.
     private func parkAfterExit(_ park: XemuPark) {
         guard canSwitchDisc?() == true else {
             NSLog("Game switching needs the Metal renderer; ending the session")
@@ -732,9 +732,7 @@ final class EmulatorCoreRuntime: ObservableObject {
         // Always use the native CAMetalLayer presenter: this build has no working
         // OpenGL path on iOS. Don't decide by bundle ID, which changes when the
         // app is re-signed or run inside a container such as LiveContainer.
-        let useVulkanSwapchain = true
         fputs("xemu_ios: bundle id \(Bundle.main.bundleIdentifier ?? "unknown"), native presenter on\n", stderr)
-        let presentPacingMode = PresentPacingMode.current
         let forceThirtyFPSLock =
             UserDefaults.standard.object(forKey: EmulatorFileStore.forceThirtyFPSLockEnabledKey) as? Bool ?? false
         let depthClampEnabled =
@@ -797,10 +795,7 @@ final class EmulatorCoreRuntime: ObservableObject {
             UserDefaults.standard.object(forKey: EmulatorFileStore.presentOnChangeEnabledKey) as? Bool ?? true
         let presentUnlocked =
             UserDefaults.standard.object(forKey: EmulatorFileStore.presentUnlockedEnabledKey) as? Bool ?? true
-        let effectivePresentFPS = forceThirtyFPSLock ? "30" : presentPacingMode.presentFPS
-        let effectivePresentMode = forceThirtyFPSLock ? "fifo" : presentPacingMode.vulkanPresentMode
-        let effectiveDisplaySync = forceThirtyFPSLock ? true : presentPacingMode.displaySyncEnabled
-        let effectiveNominalFPS = forceThirtyFPSLock ? "30" : presentPacingMode.nominalFramesPerSecond
+        let presentFPS = forceThirtyFPSLock ? "30" : "60"
 
         setEnvironment([
             ("XEMU_IOS_JIT_MODE", jitMode.environmentValue),
@@ -808,8 +803,7 @@ final class EmulatorCoreRuntime: ObservableObject {
             ("XEMU_IOS_XBOX_CAMERA", xboxCameraEnabled ? "1" : "0"),
             ("XEMU_IOS_XBOX_HEADSET_MIC", xboxHeadsetMicEnabled ? "1" : "0"),
             ("XEMU_IOS_CAMERA_DEBUG", xboxCameraEnabled ? "1" : "0"),
-            ("XEMU_IOS_VK_SWAPCHAIN", useVulkanSwapchain ? "1" : "0"),
-            ("XEMU_IOS_NATIVE_METAL_PRESENTER", useVulkanSwapchain ? "1" : "0"),
+            ("XEMU_IOS_NATIVE_METAL_PRESENTER", "1"),
             ("XEMU_IOS_PRESENTER_PORTRAIT_SCALE", "1.0"),
             ("XEMU_IOS_PRESENTER_PORTRAIT_ALIGN_X", "0.5"),
             ("XEMU_IOS_PRESENTER_PORTRAIT_ALIGN_Y", "0.5"),
@@ -822,11 +816,7 @@ final class EmulatorCoreRuntime: ObservableObject {
             ("XEMU_IOS_PRESENTER_LINEAR_FILTER", "1"),
             ("XEMU_IOS_PRESENTER_FLIP_X", "0"),
             ("XEMU_IOS_PRESENTER_FLIP_Y", "1"),
-            ("XEMU_IOS_VK_PRESENT_FPS", effectivePresentFPS),
-            ("XEMU_IOS_VK_PRESENT_MODE", effectivePresentMode),
-            ("XEMU_IOS_DISPLAY_SYNC", effectiveDisplaySync ? "1" : "0"),
-            ("XEMU_IOS_NOMINAL_FPS", effectiveNominalFPS),
-            ("MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS", "0"),
+            ("XEMU_IOS_PRESENT_FPS", presentFPS),
             ("XEMU_IOS_HOST_DEPTH_INTERPOLATION", "0"),
             ("XEMU_IOS_HOST_DEPTH_INTERPOLATION_MODE", "perspective"),
             ("XEMU_IOS_DEPTH_CLAMP", depthClampEnabled ? "1" : "0"),
@@ -873,7 +863,6 @@ final class EmulatorCoreRuntime: ObservableObject {
         )
 
         setEnvironment([
-            ("XEMU_IOS_VK_SWAPCHAIN_TRACE", "0"),
             ("XEMU_IOS_DISPLAY_PERF_STATS", "0"),
             ("XEMU_IOS_SURFACE_STATS", "0"),
             ("XEMU_IOS_SURFACE_TEXTURE_TRACE", "0"),
@@ -888,15 +877,10 @@ final class EmulatorCoreRuntime: ObservableObject {
             ("XEMU_IOS_BLK_TRACE", "0"),
             ("XEMU_IOS_DMA_TRACE", "0"),
             ("XEMU_IOS_COROUTINE_TRACE", "0"),
-            ("XEMU_IOS_VK_SUBMIT_TRACE", "0"),
-            ("XEMU_IOS_GPU_WAIT_STATS", "1"),
             ("XEMU_IOS_RR_RETURN_TRACE", "0"),
             ("XEMU_IOS_IDE_TRACE", "0"),
             ("XEMU_IOS_PVIDEO_TRACE", xboxCameraEnabled ? "1" : "0"),
-            ("XEMU_IOS_VK_RENDERER_TRACE", "0"),
-            ("XEMU_IOS_VK_MEMORY_TRACE", "0"),
             ("XEMU_IOS_FRAMEBUFFER_TRACE", "0"),
-            ("XEMU_IOS_VK_TEXTURE_TRACE", "0"),
             ("XEMU_IOS_RENDER_TRACE", "0"),
             ("XEMU_IOS_IO_TRACE", "0"),
             ("XEMU_IOS_TCG_EXIT_TRACE", "0"),
@@ -921,16 +905,6 @@ final class EmulatorCoreRuntime: ObservableObject {
                 .appendingPathComponent("pvideo-frame-latest.bmp")
                 .path ?? "unset"
         )
-        NSLog("XEMU_IOS_VK_SWAPCHAIN=%@", useVulkanSwapchain ? "1" : "0")
-        NSLog(
-            "XEMU_IOS_PRESENT_PACING=%@ force30=%@ mode=%@ displaySync=%@ nominalFPS=%@ presentFPS=%@",
-            presentPacingMode.rawValue,
-            forceThirtyFPSLock ? "1" : "0",
-            effectivePresentMode,
-            effectiveDisplaySync ? "1" : "0",
-            effectiveNominalFPS,
-            effectivePresentFPS
-        )
         NSLog("XEMU_IOS_DEPTH_CLAMP=%@", depthClampEnabled ? "1" : "0")
         NSLog("Xemu core argv: %@", arguments.joined(separator: " "))
     }
@@ -952,7 +926,6 @@ final class EmulatorCoreRuntime: ObservableObject {
         parkCore: (() -> Void)?,
         session: NativeMetalPresenterSession
     ) -> Int32 {
-        let useVulkanSwapchain = true
         applyCoreEnvironment(
             arguments: arguments,
             jitMode: jitMode,
@@ -982,9 +955,7 @@ final class EmulatorCoreRuntime: ObservableObject {
                 }
             }
         )
-        if useVulkanSwapchain {
-            controller.show(session)
-        }
+        controller.show(session)
         Self.sessionController = controller
         Self.runningSignature = Self.sessionSignature(arguments: arguments)
         defer {
@@ -1123,8 +1094,6 @@ extension EmulatorCoreRuntime {
     // MARK: What the core was started with
 
     /// Variables that change with every launch or game and are not settings.
-    /// The pipeline cache path is per game but only used by the Vulkan
-    /// renderer, which cannot switch games anyway.
     private static let volatileEnvironmentKeys: Set<String> = [
         "XEMU_IOS_CAMERA_LOG_PATH",
         "XEMU_IOS_PVIDEO_DUMP_PATH",
@@ -1132,8 +1101,7 @@ extension EmulatorCoreRuntime {
         "XEMU_IOS_PRESENTER_ASPECT",
         "XEMU_IOS_PRESENTER_FIT",
         // Applied at each machine reset, which a game switch does
-        "XEMU_IOS_CONSOLE_VIDEO_MODE",
-        "XEMU_IOS_VK_PIPELINE_CACHE_PATH"
+        "XEMU_IOS_CONSOLE_VIDEO_MODE"
     ]
 
     fileprivate static func coreEnvironmentSnapshot() -> [String: String] {
@@ -1143,7 +1111,7 @@ extension EmulatorCoreRuntime {
             let item = String(cString: entry)
             if let equals = item.firstIndex(of: "=") {
                 let key = String(item[..<equals])
-                if key.hasPrefix("XEMU_") || key.hasPrefix("MVK_") {
+                if key.hasPrefix("XEMU_") {
                     result[key] = String(item[item.index(after: equals)...])
                 }
             }

@@ -48,7 +48,6 @@ final class NativeMetalPresenterView: UIView {
         layer.allowsNextDrawableTimeout = true
         layer.contentsGravity = .resizeAspect
         MetalHUDLayerConfigurator.apply(to: layer)
-        PresentPacingLayerConfigurator.apply(to: layer)
         updateDrawableSize()
     }
 

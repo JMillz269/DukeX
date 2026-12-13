@@ -1251,14 +1251,13 @@ final class ManicSkinGameImageBridge {
     /// Whether the controls are drawn by the renderer instead of UIKit.
     static var isActive: Bool {
         let defaults = UserDefaults.standard
-        let metal = defaults.bool(forKey: EmulatorFileStore.metalRendererEnabledKey)
         let fullScreen = defaults.object(
             forKey: EmulatorFileStore.displayFullScreenLayerEnabledKey
         ) as? Bool ?? true
         let inGame = defaults.object(
             forKey: EmulatorFileStore.touchSkinInGameImageEnabledKey
         ) as? Bool ?? true
-        return metal && fullScreen && inGame
+        return fullScreen && inGame
     }
 
     func reset() {

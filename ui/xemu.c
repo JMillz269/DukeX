@@ -100,7 +100,7 @@ static SDL_Window *m_window;
     fflush(stderr); \
 } while (0)
 
-bool xemu_ios_vulkan_presenter_enabled(void);
+bool xemu_ios_metal_presenter_enabled(void);
 void *xemu_ios_get_metal_layer(void);
 void xemu_ios_set_external_metal_layer(void *metal_layer);
 void *xemu_ios_copy_external_metal_layer(void);
@@ -116,12 +116,12 @@ typedef void (*XemuIOSGameplayTouchEventCallback)(int phase, int64_t touch_id, f
 void xemu_ios_set_gameplay_touch_callback(XemuIOSGameplayTouchCallback callback);
 void xemu_ios_set_gameplay_touch_event_callback(XemuIOSGameplayTouchEventCallback callback);
 
-bool xemu_ios_vulkan_presenter_enabled(void)
+bool xemu_ios_metal_presenter_enabled(void)
 {
     static int enabled = -1;
 
     if (enabled < 0) {
-        const char *env = getenv("XEMU_IOS_VK_SWAPCHAIN");
+        const char *env = getenv("XEMU_IOS_NATIVE_METAL_PRESENTER");
         enabled = env && strcmp(env, "0") != 0;
     }
 
@@ -229,7 +229,7 @@ static float xemu_ios_clamp_normalized_touch_coordinate(float value)
 
 static void xemu_ios_notify_gameplay_touch(int phase, int64_t touch_id, float x, float y)
 {
-    if (!xemu_ios_vulkan_presenter_enabled()) {
+    if (!xemu_ios_metal_presenter_enabled()) {
         return;
     }
 
@@ -418,12 +418,12 @@ static void ios_log_gl_error(const char *where)
 
 #define XEMU_GL_CHECK(where) ios_log_gl_error(where)
 
-static int64_t ios_vulkan_presenter_frame_interval_ns(void)
+static int64_t ios_metal_presenter_frame_interval_ns(void)
 {
     static int64_t interval_ns = -1;
 
     if (interval_ns < 0) {
-        const char *env = getenv("XEMU_IOS_VK_PRESENT_FPS");
+        const char *env = getenv("XEMU_IOS_PRESENT_FPS");
         char *end = NULL;
         long fps = env && *env ? strtol(env, &end, 10) : 0;
 
@@ -477,10 +477,10 @@ static void ios_parked_idle(void)
     }
 }
 
-static void ios_vulkan_presenter_wait(void)
+static void ios_metal_presenter_wait(void)
 {
     static int64_t last_frame_ns;
-    int64_t interval_ns = ios_vulkan_presenter_frame_interval_ns();
+    int64_t interval_ns = ios_metal_presenter_frame_interval_ns();
 
     if (interval_ns <= 0) {
         return;
@@ -1638,7 +1638,7 @@ static bool event_watch_callback(void *userdata, SDL_Event *event)
     struct xemu_console *scon = (struct xemu_console *)userdata;
 
 #ifdef CONFIG_IOS
-    if (xemu_ios_vulkan_presenter_enabled()) {
+    if (xemu_ios_metal_presenter_enabled()) {
         return true;
     }
 #endif
@@ -1672,7 +1672,7 @@ static void poll_events(struct xemu_console *scon)
 
     int kbd = 0, mouse = 0;
 #ifdef CONFIG_IOS
-    if (!xemu_ios_vulkan_presenter_enabled()) {
+    if (!xemu_ios_metal_presenter_enabled()) {
         xemu_hud_should_capture_kbd_mouse(&kbd, &mouse);
     }
 #else
@@ -1683,7 +1683,7 @@ static void poll_events(struct xemu_console *scon)
         xemu_main_loop_lock();
 
 #ifdef CONFIG_IOS
-        if (!xemu_ios_vulkan_presenter_enabled()) {
+        if (!xemu_ios_metal_presenter_enabled()) {
             xemu_hud_process_sdl_events(ev);
         }
 #else
@@ -1789,11 +1789,11 @@ static void display_very_early_init(DisplayOptions *o)
     SDL_SetHint(SDL_HINT_VIDEO_MINIMIZE_ON_FOCUS_LOSS, "0");
 
 #ifdef CONFIG_IOS
-    bool use_vulkan_presenter = xemu_ios_vulkan_presenter_enabled();
+    bool use_metal_presenter = xemu_ios_metal_presenter_enabled();
 #else
-    bool use_vulkan_presenter = false;
+    bool use_metal_presenter = false;
 #endif
-    if (!use_vulkan_presenter) {
+    if (!use_metal_presenter) {
         // Initialize rendering context
         SDL_GL_SetAttribute(SDL_GL_RED_SIZE, 8);
         SDL_GL_SetAttribute(SDL_GL_GREEN_SIZE, 8);
@@ -1858,10 +1858,10 @@ static void display_very_early_init(DisplayOptions *o)
     }
 
     SDL_WindowFlags window_flags = (SDL_WindowFlags)(
-        (use_vulkan_presenter ? SDL_WINDOW_METAL : SDL_WINDOW_OPENGL) |
+        (use_metal_presenter ? SDL_WINDOW_METAL : SDL_WINDOW_OPENGL) |
         SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
 #ifdef CONFIG_IOS
-    if (use_vulkan_presenter) {
+    if (use_metal_presenter) {
         window_flags = (SDL_WindowFlags)(window_flags | SDL_WINDOW_HIDDEN);
         IOS_LOG("native presenter: creating SDL UIKit window hidden from startup");
     }
@@ -1879,7 +1879,7 @@ static void display_very_early_init(DisplayOptions *o)
     g_free(title);
 
 #ifdef CONFIG_IOS
-    if (use_vulkan_presenter && !xemu_ios_get_metal_layer()) {
+    if (use_metal_presenter && !xemu_ios_get_metal_layer()) {
         fprintf(stderr, "Failed to create CAMetalLayer for iOS presenter\n");
         SDL_DestroyWindow(m_window);
         SDL_Quit();
@@ -1895,7 +1895,7 @@ static void display_very_early_init(DisplayOptions *o)
         SDL_SetWindowPosition(m_window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
     }
 
-    if (!use_vulkan_presenter) {
+    if (!use_metal_presenter) {
         m_context = SDL_GL_CreateContext(m_window);
     }
 
@@ -1907,7 +1907,7 @@ static void display_very_early_init(DisplayOptions *o)
     }
 #endif
 
-    if (!use_vulkan_presenter && m_context == NULL) {
+    if (!use_metal_presenter && m_context == NULL) {
 #ifdef CONFIG_IOS
         fprintf(stderr, "Unable to create OpenGL ES context: %s\n",
                 SDL_GetError());
@@ -1939,18 +1939,18 @@ static void display_very_early_init(DisplayOptions *o)
 
     fprintf(stderr, "CPU: %s\n", xemu_get_cpu_info());
     fprintf(stderr, "OS_Version: %s\n", xemu_get_os_info());
-    if (!use_vulkan_presenter) {
+    if (!use_metal_presenter) {
         fprintf(stderr, "GL_VENDOR: %s\n", glGetString(GL_VENDOR));
         fprintf(stderr, "GL_RENDERER: %s\n", glGetString(GL_RENDERER));
         fprintf(stderr, "GL_VERSION: %s\n", glGetString(GL_VERSION));
         fprintf(stderr, "GL_SHADING_LANGUAGE_VERSION: %s\n", glGetString(GL_SHADING_LANGUAGE_VERSION));
     } else {
-        IOS_LOG("using CAMetalLayer Vulkan swapchain presenter");
+        IOS_LOG("using CAMetalLayer presenter");
     }
 
     // Initialize offscreen rendering context now
     nv2a_context_init();
-    if (!use_vulkan_presenter) {
+    if (!use_metal_presenter) {
         SDL_GL_MakeCurrent(NULL, NULL);
     }
 }
@@ -1959,7 +1959,7 @@ static void display_early_init(DisplayOptions *o)
 {
     assert(o->type == DISPLAY_TYPE_XEMU);
 #ifdef CONFIG_IOS
-    if (xemu_ios_vulkan_presenter_enabled()) {
+    if (xemu_ios_metal_presenter_enabled()) {
         display_opengl = 0;
         return;
     }
@@ -1994,11 +1994,11 @@ static void display_init(DisplayState *ds, DisplayOptions *o)
 
     assert(o->type == DISPLAY_TYPE_XEMU);
 #ifdef CONFIG_IOS
-    bool use_vulkan_presenter = xemu_ios_vulkan_presenter_enabled();
+    bool use_metal_presenter = xemu_ios_metal_presenter_enabled();
 #else
-    bool use_vulkan_presenter = false;
+    bool use_metal_presenter = false;
 #endif
-    if (!use_vulkan_presenter) {
+    if (!use_metal_presenter) {
         SDL_GL_MakeCurrent(m_window, m_context);
     }
 
@@ -2045,7 +2045,7 @@ static void display_init(DisplayState *ds, DisplayOptions *o)
 
     // SDL_PollEvent may block during main window resize or drag operations.
     // Register event watch to handle rendering during these operations.
-    if (!use_vulkan_presenter) {
+    if (!use_metal_presenter) {
         SDL_AddEventWatch(event_watch_callback, &scon_list[0]);
     }
 
@@ -2058,7 +2058,7 @@ static void display_init(DisplayState *ds, DisplayOptions *o)
     }
 
     /* Tell main thread to go ahead and create the app and enter the run loop */
-    if (!use_vulkan_presenter) {
+    if (!use_metal_presenter) {
         SDL_GL_MakeCurrent(NULL, NULL);
     }
     qemu_sem_post(&display_init_sem);
@@ -2073,11 +2073,11 @@ static void display_finalize(void)
     }
 
 #ifdef CONFIG_IOS
-    bool use_vulkan_presenter = xemu_ios_vulkan_presenter_enabled();
+    bool use_metal_presenter = xemu_ios_metal_presenter_enabled();
 #else
-    bool use_vulkan_presenter = false;
+    bool use_metal_presenter = false;
 #endif
-    if (!use_vulkan_presenter) {
+    if (!use_metal_presenter) {
         SDL_RemoveEventWatch(event_watch_callback, &scon_list[0]);
 #ifdef _WIN32
         win32_dxgi_present_cleanup();
@@ -2086,7 +2086,7 @@ static void display_finalize(void)
         SDL_GL_DestroyContext(m_context);
     }
 #ifdef CONFIG_IOS
-    if (use_vulkan_presenter) {
+    if (use_metal_presenter) {
         xemu_ios_destroy_metal_view();
     }
 #endif
@@ -2411,11 +2411,11 @@ int main(int argc, char **argv)
             ios_parked_idle();
             continue;
         }
-        if (xemu_ios_vulkan_presenter_enabled()) {
+        if (xemu_ios_metal_presenter_enabled()) {
             ios_refresh_metal_layer_hud();
             nv2a_get_framebuffer_surface();
             nv2a_release_framebuffer_surface();
-            ios_vulkan_presenter_wait();
+            ios_metal_presenter_wait();
         } else
 #endif
         {

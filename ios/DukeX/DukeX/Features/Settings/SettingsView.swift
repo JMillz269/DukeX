@@ -124,18 +124,9 @@ struct SettingsView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 
-                Toggle(isOn: $store.metalRendererEnabled) {
-                    Label("Metal Renderer (Experimental)", systemImage: "hammer")
-                }
-
-                Text("In development: expect missing or wrong graphics and stutter. Leave off to play. Changes apply on the next launch.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-
                 Toggle(isOn: $store.metalFrameAheadEnabled) {
                     Label("Metal: CPU Runs One Frame Ahead (Test)", systemImage: "forward.frame")
                 }
-                .disabled(!store.metalRendererEnabled)
 
                 Text("Off: the CPU waits for the GPU to finish each frame. On: it starts the next frame without waiting. May be faster, or may cause uneven frame pacing, input delay or graphical glitches. Changes apply on the next launch.")
                     .font(.footnote)
@@ -144,17 +135,14 @@ struct SettingsView: View {
                 Toggle(isOn: $store.metalKeepDepthEnabled) {
                     Label("Metal: Keep Depth Between Draws", systemImage: "square.stack.3d.down.right")
                 }
-                .disabled(!store.metalRendererEnabled)
 
                 Toggle(isOn: $store.metalDeferSubmitEnabled) {
                     Label("Metal: Submit at Pass Breaks", systemImage: "tray.and.arrow.up")
                 }
-                .disabled(!store.metalRendererEnabled)
 
                 Toggle(isOn: $store.metalRelaxedMathEnabled) {
                     Label("Metal: Relaxed Shader Math", systemImage: "function")
                 }
-                .disabled(!store.metalRendererEnabled)
 
                 Text("On: game shaders are compiled with Metal's relaxed math (faster arithmetic; infinities and NaNs still behave). Off: strict IEEE math, as before. If colors, lighting or fog look different, turn this off. Changes apply on the next launch.")
                     .font(.footnote)
@@ -163,7 +151,6 @@ struct SettingsView: View {
                 Toggle(isOn: $store.metalFoldClearsEnabled) {
                     Label("Metal: Clear in Next Pass", systemImage: "eraser")
                 }
-                .disabled(!store.metalRendererEnabled)
 
                 Text("Keep Depth (on): draws without depth testing stay in the current render pass instead of splitting it. Clear in Next Pass (on): a full depth clear happens at the start of the next render pass instead of in a pass of its own. Submit at Pass Breaks (off by default): sends draws to the GPU only when a render pass ends; fewer passes, but it ran hotter in Hunter. Changes apply on the next launch.")
                     .font(.footnote)
@@ -172,7 +159,6 @@ struct SettingsView: View {
                 Toggle(isOn: $store.metalLatePresentEnabled) {
                     Label("Metal: Present After the Frame", systemImage: "square.stack.3d.forward.dottedline")
                 }
-                .disabled(!store.metalRendererEnabled)
 
                 Text("On (default): the screen image is only taken from iOS once the frame has finished on the GPU, and drawn from another thread. Each one is then held for much less time, which matters when iOS combines the game with the on-screen controls. Off: the old way. Changes apply on the next launch.")
                     .font(.footnote)
@@ -181,7 +167,6 @@ struct SettingsView: View {
                 Toggle(isOn: $store.metalQueriesEnabled) {
                     Label("Metal: Occlusion Queries", systemImage: "eye")
                 }
-                .disabled(!store.metalRendererEnabled)
 
                 Text("On: games learn how much of an object was visible, as on the console (used to hide things behind walls and for sun glare). Off: games are always told nothing was visible, as before. Changes apply on the next launch.")
                     .font(.footnote)
@@ -190,7 +175,6 @@ struct SettingsView: View {
                 Toggle(isOn: $store.depthWritebackEnabled) {
                     Label("Metal: Depth Buffer Write-back", systemImage: "square.3.layers.3d.down.right")
                 }
-                .disabled(!store.metalRendererEnabled)
 
                 Text("On: depth buffers are copied to the console's memory when a game reads them there (some fog, shadow and post effects, and depth formats the GPU cannot read directly). Off: depth stays on the GPU only, as before. Changes apply on the next launch.")
                     .font(.footnote)
@@ -199,7 +183,6 @@ struct SettingsView: View {
                 Toggle(isOn: $store.asyncShadersEnabled) {
                     Label("Metal: Build New Shaders in Background", systemImage: "hammer")
                 }
-                .disabled(!store.metalRendererEnabled)
 
                 Text("On: the first time something new is drawn, its shader is built on a separate thread, so the game and its audio keep running; the object may be missing for a frame or two. Off: the game pauses until the shader is built. Shaders built once are saved, so later visits are smooth either way. Changes apply on the next launch.")
                     .font(.footnote)
@@ -363,27 +346,6 @@ struct SettingsView: View {
                 }
 
                 Text("Samples where the emulated CPU thread spends its time and writes a summary to the log every 5 seconds. Uses a little CPU itself, so leave off when comparing heat. Changes apply on the next launch.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-
-                VStack(alignment: .leading, spacing: 4) {
-                    Label("Display Sync", systemImage: "display")
-                    Text("Default Accurate. Controls display synchronization and frame presentation timing; Accurate uses FIFO with display sync for the most compatible output. Changes apply on the next launch.")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
-
-                Picker(selection: $store.presentPacingMode) {
-                    ForEach(PresentPacingMode.allCases) { mode in
-                        Text(mode.title).tag(mode)
-                    }
-                } label: {
-                    Text("Display Sync")
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-
-                Text(store.presentPacingMode.detail)
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
