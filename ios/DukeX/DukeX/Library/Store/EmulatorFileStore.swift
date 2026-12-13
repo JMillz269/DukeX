@@ -169,6 +169,11 @@ final class EmulatorFileStore: ObservableObject {
             UserDefaults.standard.set(audioDSPEnabled, forKey: Self.audioDSPEnabledKey)
         }
     }
+    @Published var audioDSPJITEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(audioDSPJITEnabled, forKey: Self.audioDSPJITEnabledKey)
+        }
+    }
     @Published var touchSkinInGameImageEnabled: Bool {
         didSet {
             UserDefaults.standard.set(touchSkinInGameImageEnabled, forKey: Self.touchSkinInGameImageEnabledKey)
@@ -373,6 +378,7 @@ final class EmulatorFileStore: ObservableObject {
     static let displayFullScreenLayerEnabledKey = "DukeXDisplayFullScreenLayerEnabled"
     nonisolated static let touchSkinInGameImageEnabledKey = "DukeXTouchSkinInGameImageEnabled"
     static let audioDSPEnabledKey = "DukeXAudioDSPEnabled"
+    static let audioDSPJITEnabledKey = "DukeXAudioDSPJITEnabled"
     static let spinYieldEnabledKey = "DukeXSpinYieldEnabled"
     static let presentOnChangeEnabledKey = "DukeXPresentOnChangeEnabled"
     static let gpuMipTargetsEnabledKey = "DukeXGPUMipTargetsEnabled"
@@ -564,6 +570,7 @@ final class EmulatorFileStore: ObservableObject {
         displayFullScreenLayerEnabled = UserDefaults.standard.object(forKey: Self.displayFullScreenLayerEnabledKey) as? Bool ?? true
         touchSkinInGameImageEnabled = UserDefaults.standard.object(forKey: Self.touchSkinInGameImageEnabledKey) as? Bool ?? true
         audioDSPEnabled = UserDefaults.standard.bool(forKey: Self.audioDSPEnabledKey)
+        audioDSPJITEnabled = UserDefaults.standard.object(forKey: Self.audioDSPJITEnabledKey) as? Bool ?? true
         spinYieldEnabled = UserDefaults.standard.object(forKey: Self.spinYieldEnabledKey) as? Bool ?? true
         presentOnChangeEnabled = UserDefaults.standard.object(forKey: Self.presentOnChangeEnabledKey) as? Bool ?? true
         gpuMipTargetsEnabled = UserDefaults.standard.object(forKey: Self.gpuMipTargetsEnabledKey) as? Bool ?? true

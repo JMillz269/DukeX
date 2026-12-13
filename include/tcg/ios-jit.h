@@ -16,4 +16,12 @@ void *xemu_ios_universal_jit_prepare_region(void *addr, size_t size);
 bool xemu_ios_universal_jit_copy_code(void *dst, const void *src, size_t size);
 bool xemu_ios_universal_jit_probe_split(void *rw_addr, void *rx_addr);
 
+/*
+ * A second code region for the audio DSP's JIT. The broker detaches after
+ * preparing the TCG buffer, so it has to be part of that one allocation.
+ */
+size_t xemu_ios_dsp_jit_region_wanted(void);
+void xemu_ios_dsp_jit_set_region(void *rw, void *rx, size_t size);
+bool xemu_ios_dsp_jit_region(void **rw, void **rx, size_t *size);
+
 #endif /* TCG_IOS_JIT_H */

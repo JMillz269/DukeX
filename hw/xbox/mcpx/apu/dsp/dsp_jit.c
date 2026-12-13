@@ -24,6 +24,41 @@
 
 #include <dsp56300.h>
 
+#ifdef CONFIG_IOS
+#include <libkern/OSCacheControl.h>
+#include "tcg/ios-jit.h"
+
+static void jit_sync_code(const uint8_t *rw, const uint8_t *rx, uintptr_t len)
+{
+    sys_dcache_flush((void *)rw, len);
+    sys_icache_invalidate((void *)rx, len);
+}
+#endif
+
+bool dsp_jit_available(void)
+{
+#ifdef CONFIG_IOS
+    /* iOS: only with the region set aside next to TCG's code buffer */
+    static int available = -1;
+
+    if (available < 0) {
+        void *rw, *rx;
+        size_t size;
+
+        available = xemu_ios_dsp_jit_region(&rw, &rx, &size);
+        if (available) {
+            dsp56300_set_exec_region(rw, rx, size, jit_sync_code);
+        }
+        fprintf(stderr, "xemu_ios: dsp: %s\n",
+                available ? "JIT engine, code region ready"
+                          : "interpreter (no JIT code region)");
+    }
+    return available;
+#else
+    return true;
+#endif
+}
+
 /* Map C interpreter interrupt indices to architectural IVT slots.
  * Architectural slot = vectorAddr / 2 (per DSP56300FM Table 2-2). */
 static const int cinterp_to_arch[4] = {

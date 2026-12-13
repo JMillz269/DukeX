@@ -12,6 +12,7 @@ export PATH="${DEPS_DIR}/venv/bin:${PATH}"
 export VCPKG_ROOT="${DEPS_DIR}/vcpkg"
 export MOLTENVK_ROOT="${MVK}"
 
+"${SOURCE_DIR}/ios/ci/build-dsp56300.sh"
 "${SOURCE_DIR}/ios/scripts/build-core-ios.sh"
 
 xcodebuild \

@@ -23,6 +23,7 @@ GTAGS
 *.patch
 # vcpkg overlay port patches are part of the build
 !ios/ci/ports/**/*.patch
+!ios/ci/patches/*.patch
 *.gcov
 
 build.log

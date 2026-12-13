@@ -11,6 +11,7 @@
 
 #include "qemu/osdep.h"
 #include "qemu/error-report.h"
+#include "qemu/units.h"
 #include "tcg/ios-jit.h"
 
 #if defined(__APPLE__)
@@ -269,6 +270,33 @@ static bool ios_jit_try_direct_rx_copy(void *dst, const void *src, size_t size)
     return true;
 }
 #endif
+
+static void *dsp_jit_rw;
+static void *dsp_jit_rx;
+static size_t dsp_jit_size;
+
+size_t xemu_ios_dsp_jit_region_wanted(void)
+{
+    const char *env = getenv("XEMU_IOS_DSP_JIT");
+
+    /* The DSP library allows each of its two cores about 10 MiB */
+    return env != NULL && strcmp(env, "1") == 0 ? 32 * MiB : 0;
+}
+
+void xemu_ios_dsp_jit_set_region(void *rw, void *rx, size_t size)
+{
+    dsp_jit_rw = rw;
+    dsp_jit_rx = rx;
+    dsp_jit_size = size;
+}
+
+bool xemu_ios_dsp_jit_region(void **rw, void **rx, size_t *size)
+{
+    *rw = dsp_jit_rw;
+    *rx = dsp_jit_rx;
+    *size = dsp_jit_size;
+    return dsp_jit_size != 0;
+}
 
 void xemu_ios_universal_jit_set_enabled(bool enabled)
 {

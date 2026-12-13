@@ -57,6 +57,8 @@ struct XemuLaunchPlan: Identifiable {
         // xemu's "Real-time DSP processing": runs the audio chip's effects
         // processor (reverb, environmental effects); off by default as in xemu
         let useDSP = UserDefaults.standard.bool(forKey: EmulatorFileStore.audioDSPEnabledKey)
+        let useDSPJIT =
+            UserDefaults.standard.object(forKey: EmulatorFileStore.audioDSPJITEnabledKey) as? Bool ?? true
         if customConfigURL == nil {
             let toml = """
             [general]
@@ -77,6 +79,7 @@ struct XemuLaunchPlan: Identifiable {
 
             [audio]
             use_dsp = \(useDSP ? "true" : "false")
+            use_dsp_jit = \(useDSPJIT ? "true" : "false")
 
             [input]
             auto_bind = true

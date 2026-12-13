@@ -1,8 +1,17 @@
-# The JIT engine is a Rust library (dsp56300). There is no iOS build of it
-# yet, and its JIT needs executable memory that iOS only gives through the
-# app's own JIT path, so iOS builds the C interpreter only.
+# The JIT engine is a Rust library (dsp56300). On iOS it needs a patch to run
+# from the app's JIT mapping, so ios/ci/build-dsp56300.sh builds it ahead of
+# meson. Without that build, iOS uses the C interpreter only.
 if host_is_ios
-  dsp56300_emu_ffi = dependency('', required: false)
+  dsp56300_ios = meson.project_source_root() / 'build-ios-dsp56300'
+  if fs.exists(dsp56300_ios / 'lib' / 'libdsp56300_emu_ffi.a')
+    dsp56300_emu_ffi = declare_dependency(
+      link_args: [dsp56300_ios / 'lib' / 'libdsp56300_emu_ffi.a', '-liconv'],
+      include_directories: include_directories('../../../../../build-ios-dsp56300/include'),
+    )
+  else
+    warning('dsp56300 is not built for iOS: DSP interpreter only')
+    dsp56300_emu_ffi = dependency('', required: false)
+  endif
 else
   dsp56300_emu_ffi = dependency('dsp56300-emu-ffi', fallback: ['dsp56300', 'dsp56300_dep'])
 endif

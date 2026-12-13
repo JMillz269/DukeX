@@ -722,26 +722,29 @@ static int alloc_code_gen_buffer(size_t size, int splitwx, Error **errp)
         mach_vm_address_t remap_addr;
         vm_prot_t cur_prot, max_prot;
         kern_return_t ret;
+        size_t dsp_size = xemu_ios_dsp_jit_region_wanted();
+        /* TCG's buffer, followed by the audio DSP JIT's region if wanted */
+        size_t map_size = size + dsp_size;
 
         flags = MAP_PRIVATE | MAP_ANONYMOUS;
 
-        buf_rx = mmap(NULL, size, host_prot_read_exec(), flags, -1, 0);
+        buf_rx = mmap(NULL, map_size, host_prot_read_exec(), flags, -1, 0);
         if (buf_rx == MAP_FAILED) {
             error_setg_errno(errp, errno,
-                             "allocate %zu bytes for jit rx buffer", size);
+                             "allocate %zu bytes for jit rx buffer", map_size);
             return -1;
         }
 
         prepared_addr = xemu_ios_universal_jit_prepare_region(buf_rx,
-                                                              size);
+                                                              map_size);
         if (prepared_addr == NULL) {
-            munmap(buf_rx, size);
+            munmap(buf_rx, map_size);
             error_setg(errp, "Universal.js returned a null JIT region");
             return -1;
         }
 
         if (prepared_addr != buf_rx) {
-            munmap(buf_rx, size);
+            munmap(buf_rx, map_size);
             error_setg(errp, "Universal.js returned unexpected JIT region");
             return -1;
         }
@@ -749,7 +752,7 @@ static int alloc_code_gen_buffer(size_t size, int splitwx, Error **errp)
         remap_addr = 0;
         ret = mach_vm_remap(mach_task_self(),
                             &remap_addr,
-                            size,
+                            map_size,
                             0,
                             VM_FLAGS_ANYWHERE,
                             mach_task_self(),
@@ -759,17 +762,17 @@ static int alloc_code_gen_buffer(size_t size, int splitwx, Error **errp)
                             &max_prot,
                             VM_INHERIT_NONE);
         if (ret != KERN_SUCCESS) {
-            munmap(buf_rx, size);
+            munmap(buf_rx, map_size);
             error_setg(errp, "vm_remap for iOS Universal.js jit failed");
             return -1;
         }
 
         buf_rw = (void *)remap_addr;
-        if (mprotect(buf_rw, size, PROT_READ | PROT_WRITE) != 0) {
+        if (mprotect(buf_rw, map_size, PROT_READ | PROT_WRITE) != 0) {
             error_setg_errno(errp, errno,
                              "mprotect for iOS Universal.js jit rw alias");
-            munmap(buf_rw, size);
-            munmap(buf_rx, size);
+            munmap(buf_rw, map_size);
+            munmap(buf_rx, map_size);
             return -1;
         }
 
@@ -784,10 +787,15 @@ static int alloc_code_gen_buffer(size_t size, int splitwx, Error **errp)
 
         if (!xemu_ios_universal_jit_probe_split(buf_rw, buf_rx)) {
             xemu_ios_universal_jit_set_alias_backed(false);
-            munmap(buf_rx, region.total_size);
-            munmap(buf_rw, region.total_size);
+            munmap(buf_rx, map_size);
+            munmap(buf_rw, map_size);
             error_setg(errp, "Universal.js split JIT probe failed");
             return -1;
+        }
+
+        if (dsp_size != 0) {
+            xemu_ios_dsp_jit_set_region((char *)buf_rw + size,
+                                        (char *)buf_rx + size, dsp_size);
         }
 
         /*

@@ -1,0 +1,264 @@
+diff --git a/crates/emu-ffi/src/lib.rs b/crates/emu-ffi/src/lib.rs
+index bde6c77..6cb9c95 100644
+--- a/crates/emu-ffi/src/lib.rs
++++ b/crates/emu-ffi/src/lib.rs
+@@ -195,6 +195,26 @@ impl CMemSpace {
+     }
+ }
+ 
++/// Compile all code into one dual-mapped region supplied by the caller: `rw`
++/// and `rx` are writable and executable views of the same `size` bytes. `sync`
++/// must make freshly written bytes visible to instruction fetch. Call before
++/// creating any instance; only the first call has an effect. Allow at least
++/// 10 MiB for each instance.
++///
++/// # Safety
++/// Both views must stay valid for the rest of the process.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn dsp56300_set_exec_region(
++    rw: *mut u8,
++    rx: *const u8,
++    size: usize,
++    sync: Option<unsafe extern "C" fn(rw: *const u8, rx: *const u8, len: usize)>,
++) {
++    if let Some(sync) = sync {
++        unsafe { dsp56300_emu::exec_mem::set_exec_region(rw, rx, size, sync) };
++    }
++}
++
+ /// Create a new DSP JIT instance.
+ ///
+ /// The `info` parameter provides the memory map and callback configuration.
+diff --git a/crates/emu/src/exec_mem.rs b/crates/emu/src/exec_mem.rs
+new file mode 100644
+index 0000000..f913a9c
+--- /dev/null
++++ b/crates/emu/src/exec_mem.rs
+@@ -0,0 +1,119 @@
++//! Executable memory supplied by the embedder.
++//!
++//! Some hosts (iOS with a debugger-assisted JIT) cannot make new pages
++//! executable at run time. They hand out one region up front, mapped twice:
++//! a writable view and an executable view of the same pages. Cranelift writes
++//! through the writable view and the engine calls through the executable one.
++//! The generated code only uses indirect calls with immediate addresses, so
++//! it needs no relocations and runs unchanged from either address.
++
++use cranelift_jit::{BranchProtection, JITMemoryKind, JITMemoryProvider};
++use cranelift_module::ModuleResult;
++use std::io;
++use std::sync::{Mutex, OnceLock};
++
++/// Makes `len` bytes written at `rw` visible to instruction fetch at `rx`.
++pub type SyncFn = unsafe extern "C" fn(rw: *const u8, rx: *const u8, len: usize);
++
++const CHUNK: usize = 1 << 20;
++
++/// Code one engine may hold before it drops its translations and starts over.
++/// The region must hold this for every engine, plus one spare chunk each.
++pub(crate) const ENGINE_CODE_LIMIT: u64 = 8 << 20;
++
++struct Region {
++    rw: usize,
++    rx: usize,
++    sync: SyncFn,
++    free: Mutex<Vec<usize>>,
++}
++
++static REGION: OnceLock<Region> = OnceLock::new();
++
++/// Use this dual-mapped region for all code compiled from now on. Only the
++/// first call has an effect.
++///
++/// # Safety
++/// `rw` and `rx` must be writable and executable views of the same `size`
++/// bytes, valid for the rest of the process.
++pub unsafe fn set_exec_region(rw: *mut u8, rx: *const u8, size: usize, sync: SyncFn) {
++    let _ = REGION.set(Region {
++        rw: rw as usize,
++        rx: rx as usize,
++        sync,
++        free: Mutex::new((0..size / CHUNK).rev().map(|i| i * CHUNK).collect()),
++    });
++}
++
++pub(crate) fn active() -> bool {
++    REGION.get().is_some()
++}
++
++/// Translate a pointer returned by the module into the address to call.
++pub(crate) fn to_exec(ptr: *const u8) -> *const u8 {
++    match REGION.get() {
++        Some(r) => (r.rx + (ptr as usize - r.rw)) as *const u8,
++        None => ptr,
++    }
++}
++
++/// Bump allocator over whole chunks taken from the region.
++#[derive(Default)]
++pub(crate) struct RegionProvider {
++    chunks: Vec<usize>,
++    pos: usize,
++    end: usize,
++    unsynced: Vec<(usize, usize)>,
++}
++
++impl JITMemoryProvider for RegionProvider {
++    fn allocate(&mut self, size: usize, align: u64, kind: JITMemoryKind) -> io::Result<*mut u8> {
++        let region = REGION.get().expect("no exec region");
++        if !matches!(kind, JITMemoryKind::Executable) {
++            return Err(io::Error::other("exec region holds code only"));
++        }
++        let align = (align as usize).max(16);
++        let mut start = self.pos.next_multiple_of(align);
++        if self.chunks.is_empty() || start + size > self.end {
++            // A function never spans two chunks: chunks are not contiguous.
++            if size > CHUNK {
++                return Err(io::Error::other("function larger than a chunk"));
++            }
++            let chunk = region
++                .free
++                .lock()
++                .unwrap()
++                .pop()
++                .ok_or_else(|| io::Error::other("exec region exhausted"))?;
++            self.chunks.push(chunk);
++            start = chunk;
++            self.end = chunk + CHUNK;
++        }
++        self.pos = start + size;
++        self.unsynced.push((start, size));
++        Ok((region.rw + start) as *mut u8)
++    }
++
++    unsafe fn free_memory(&mut self) {
++        if let Some(region) = REGION.get() {
++            region.free.lock().unwrap().append(&mut self.chunks);
++        }
++        self.unsynced.clear();
++        self.pos = 0;
++        self.end = 0;
++    }
++
++    fn finalize(&mut self, _branch_protection: BranchProtection) -> ModuleResult<()> {
++        let region = REGION.get().expect("no exec region");
++        for (off, len) in self.unsynced.drain(..) {
++            unsafe {
++                (region.sync)(
++                    (region.rw + off) as *const u8,
++                    (region.rx + off) as *const u8,
++                    len,
++                )
++            };
++        }
++        Ok(())
++    }
++}
+diff --git a/crates/emu/src/jit.rs b/crates/emu/src/jit.rs
+index bd793c5..a574e34 100644
+--- a/crates/emu/src/jit.rs
++++ b/crates/emu/src/jit.rs
+@@ -260,6 +260,8 @@ pub struct JitEngine {
+     /// only thing that distinguishes a slow program from one whose code is
+     /// being rebuilt faster than it runs.
+     pub stats: JitStats,
++    /// Code bytes in the current module, to bound an embedder's exec region.
++    module_code_bytes: u64,
+ }
+ 
+ /// Translation counters.
+@@ -353,6 +355,7 @@ impl JitEngine {
+             loop_quantum: crate::emit::INLINE_LOOP_QUANTUM,
+             max_block_len: MAX_BLOCK_LEN,
+             stats: JitStats::default(),
++            module_code_bytes: 0,
+         }
+     }
+ 
+@@ -392,7 +395,10 @@ impl JitEngine {
+         let isa = isa_builder
+             .finish(settings::Flags::new(flag_builder))
+             .unwrap();
+-        let builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
++        let mut builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
++        if crate::exec_mem::active() {
++            builder.memory_provider(Box::new(crate::exec_mem::RegionProvider::default()));
++        }
+         JITModule::new(builder)
+     }
+ 
+@@ -466,6 +472,7 @@ impl JitEngine {
+ 
+     /// Invalidate all cached blocks and release compiled code memory.
+     pub fn invalidate_cache(&mut self) {
++        self.module_code_bytes = 0;
+         self.cache.invalidate_all();
+         self.instr_cache.clear();
+         // Retained translations point into the module's code memory, which
+@@ -691,6 +698,7 @@ impl JitEngine {
+         if let Some(&entry) = self.instr_cache.get(&key) {
+             return entry;
+         }
++        self.trim_exec_region();
+         let func = self.compile_instruction(&inst, pc, next_word, map);
+         self.instr_cache.insert(key, (func, inst_len));
+         (func, inst_len)
+@@ -833,6 +841,7 @@ impl JitEngine {
+             }
+         }
+ 
++        self.trim_exec_region();
+         let t0 = std::time::Instant::now();
+         let block = self.compile_block(start_pc, stop_pc, generation, map);
+         let dt = t0.elapsed().as_nanos() as u64;
+@@ -857,6 +866,16 @@ impl JitEngine {
+         block
+     }
+ 
++    /// With an embedder's exec region, start over before this engine's code
++    /// outgrows its share. Call only between blocks, before building IR.
++    fn trim_exec_region(&mut self) {
++        if crate::exec_mem::active()
++            && self.module_code_bytes >= crate::exec_mem::ENGINE_CODE_LIMIT
++        {
++            self.invalidate_cache();
++        }
++    }
++
+     fn compile_block(
+         &mut self,
+         start_pc: u32,
+@@ -906,7 +925,13 @@ impl JitEngine {
+             .unwrap();
+         let t_codegen = std::time::Instant::now();
+         module.define_function(func_id, &mut self.ctx).unwrap();
+-        let code_size = self.ctx.compiled_code().unwrap().code_buffer().len();
++        let compiled = self.ctx.compiled_code().unwrap();
++        // A relocation would be computed for the writable view, not the
++        // address the code runs at.
++        assert!(!crate::exec_mem::active() || compiled.buffer.relocs().is_empty());
++        let code_size = compiled.code_buffer().len();
++        // Rounded up for alignment.
++        self.module_code_bytes += (code_size as u64).next_multiple_of(64);
+         module.clear_context(&mut self.ctx);
+         let t_finalize = std::time::Instant::now();
+         module.finalize_definitions().unwrap();
+@@ -915,7 +940,7 @@ impl JitEngine {
+         self.stats.finalize_ns += (t_end - t_finalize).as_nanos() as u64;
+         self.stats.code_bytes += code_size as u64;
+ 
+-        let code_ptr = module.get_finalized_function(func_id);
++        let code_ptr = crate::exec_mem::to_exec(module.get_finalized_function(func_id));
+ 
+         #[cfg(target_os = "linux")]
+         if let Some(f) = &mut self.perf_map {
+diff --git a/crates/emu/src/lib.rs b/crates/emu/src/lib.rs
+index 74c9c4b..606735e 100644
+--- a/crates/emu/src/lib.rs
++++ b/crates/emu/src/lib.rs
+@@ -2,4 +2,5 @@
+ 
+ pub mod core;
+ pub mod emit;
++pub mod exec_mem;
+ pub mod jit;

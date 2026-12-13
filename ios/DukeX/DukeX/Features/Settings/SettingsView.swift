@@ -229,6 +229,14 @@ struct SettingsView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 
+                Toggle(isOn: $store.audioDSPJITEnabled) {
+                    Label("Audio: DSP JIT", systemImage: "bolt.badge.clock")
+                }
+
+                Text("Only matters with Real-time DSP on. On (default): the audio effects processor is translated to native code, which costs much less CPU. Off: the slower interpreter. Fully close and reopen DukeX after changing it.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
                 Toggle(isOn: $store.audioSampleClockEnabled) {
                     Label("Audio: Sample Clock Fix", systemImage: "waveform")
                 }

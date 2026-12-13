@@ -120,7 +120,7 @@ DSPState *dsp_init(void *rw_opaque, dsp_scratch_rw_func scratch_rw,
     dsp->dma.fifo_rw = fifo_rw;
 
 #ifdef XEMU_HAVE_DSP_JIT
-    if (g_config.audio.use_dsp_jit) {
+    if (g_config.audio.use_dsp_jit && dsp_jit_available()) {
         dsp_jit_init(dsp);
     } else {
         dsp_c_init(dsp);
@@ -217,11 +217,12 @@ void dsp_sync_from_vm(DSPState *dsp)
 void dsp_set_engine(DSPState *dsp, bool use_jit)
 {
 #ifndef XEMU_HAVE_DSP_JIT
-    /* Built without the JIT engine (iOS): always the interpreter */
+    /* Built without the JIT engine: always the interpreter */
     use_jit = false;
     bool currently_jit = false;
 #else
     bool currently_jit = (dsp->ops == &jit_dsp_ops);
+    use_jit = use_jit && dsp_jit_available();
 #endif
     if (use_jit == currently_jit) {
         return;
