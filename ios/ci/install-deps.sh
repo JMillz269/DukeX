@@ -75,14 +75,14 @@ if ! "${DEPS_DIR}/vcpkg/vcpkg" install \
 fi
 
 # Rust for the audio DSP JIT (ios/ci/build-dsp56300.sh), kept with the other
-# dependencies so CI caches it. 1.99.1 is what dsp56300 v1.0.0 pins.
+# dependencies so CI caches it. 1.98.1 is what dsp56300 v1.0.0 pins.
 export RUSTUP_HOME="${DEPS_DIR}/rustup"
 export CARGO_HOME="${DEPS_DIR}/cargo"
 if [[ ! -x "${CARGO_HOME}/bin/rustup" ]]; then
   curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs |
     sh -s -- -y --no-modify-path --profile minimal --default-toolchain none
 fi
-"${CARGO_HOME}/bin/rustup" toolchain install 1.99.1 --profile minimal \
+"${CARGO_HOME}/bin/rustup" toolchain install 1.98.1 --profile minimal \
   --target aarch64-apple-ios
 
 if [[ ! -d "${DEPS_DIR}/MoltenVK" ]]; then

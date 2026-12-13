@@ -30,7 +30,10 @@ git -C "${CHECKOUT}" checkout -q -- .
 git -C "${CHECKOUT}" clean -qfd -e target
 git -C "${CHECKOUT}" apply "${SOURCE_DIR}/ios/ci/patches/dsp56300-ios-jit.patch"
 
+# Run from the checkout so rustup uses the version its rust-toolchain.toml pins,
+# and add the iOS standard library to that version.
 (cd "${CHECKOUT}" &&
+  rustup target add aarch64-apple-ios &&
   IPHONEOS_DEPLOYMENT_TARGET="${IOS_DEPLOYMENT_TARGET:-16.0}" \
   cargo build --release --locked --target aarch64-apple-ios \
     -p dsp56300-emu-ffi --no-default-features)
