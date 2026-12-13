@@ -108,14 +108,45 @@ static void dsp_jit_reset(DSPState *dsp)
     dsp56300_reset(jit_be(dsp)->jit);
 }
 
+/*
+ * The DSP's hardware stack holds 16 levels. Code that sets OMR.SEN expects
+ * deeper calls to spill into data memory, which the JIT does not implement,
+ * so report (once per core) if a stack error ever actually happens. SP's
+ * error bit stays set until software rewrites SP, so looking between runs
+ * is enough. Underflow is reported too: popping after an overflow sets UF,
+ * so the two cannot be told apart here.
+ */
+static void dsp_jit_check_stack(DSPState *dsp)
+{
+    static bool reported[2];
+    Dsp56300State ss;
+
+    if (reported[dsp->is_gp]) {
+        return;
+    }
+    dsp56300_get_state(jit_be(dsp)->jit, &ss);
+
+    uint32_t sp = ss.registers[DSP_REG_SP];
+    if (sp & (1 << 4)) {
+        fprintf(stderr,
+                "dsp: %s stack error: overflow or underflow "
+                "(PC=$%06x SP=$%02x OMR=$%06x)\n",
+                dsp->is_gp ? "GP" : "EP", ss.pc, sp,
+                ss.registers[DSP_REG_OMR]);
+        reported[dsp->is_gp] = true;
+    }
+}
+
 static void dsp_jit_step(DSPState *dsp)
 {
     dsp56300_step(jit_be(dsp)->jit);
+    dsp_jit_check_stack(dsp);
 }
 
 static void dsp_jit_run(DSPState *dsp, int cycles)
 {
     dsp56300_run(jit_be(dsp)->jit, cycles);
+    dsp_jit_check_stack(dsp);
 }
 
 static void dsp_jit_bootstrap(DSPState *dsp)
