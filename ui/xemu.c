@@ -101,6 +101,11 @@ static SDL_Window *m_window;
 } while (0)
 
 bool xemu_ios_metal_presenter_enabled(void);
+/*
+ * Counts framebuffer downloads so the GL fallback can skip unchanged uploads.
+ * Only the Vulkan renderer counted them, so it stays 0 (filter off) on iOS.
+ */
+uint64_t xemu_ios_framebuffer_download_generation;
 void *xemu_ios_get_metal_layer(void);
 void xemu_ios_set_external_metal_layer(void *metal_layer);
 void *xemu_ios_copy_external_metal_layer(void);
