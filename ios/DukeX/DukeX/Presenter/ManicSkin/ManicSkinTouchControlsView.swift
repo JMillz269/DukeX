@@ -418,6 +418,10 @@ final class ManicSkinTouchControlsView: UIView {
 
         touchControlsActive = shouldUseTouchControls
         isHidden = !shouldUseTouchControls
+        if !previewMode {
+            // Hiding this view does not hide the artwork the renderer draws.
+            ManicSkinGameImageBridge.shared.setVisible(shouldUseTouchControls)
+        }
         isUserInteractionEnabled = shouldUseTouchControls
         if shouldUseTouchControls {
             if modeChanged {
@@ -545,7 +549,8 @@ final class ManicSkinTouchControlsView: UIView {
     /// Draw the artwork in the game frame, or show it with UIKit.
     private func sendArtworkToRenderer() {
         let bridge = ManicSkinGameImageBridge.shared
-        let inGame = ManicSkinGameImageBridge.isActive
+        // The settings preview has no game frame to draw into.
+        let inGame = !previewMode && ManicSkinGameImageBridge.isActive
         let wasInGame = drawsInGameImage
         drawsInGameImage = inGame
         itemLayerIDs.removeAll()
@@ -1240,6 +1245,7 @@ final class ManicSkinGameImageBridge {
 
     private var layers: [Int32: Layer] = [:]
     private var enabled = false
+    private var visible = true // false while a physical controller is used
     private var retryScheduled = false
 
     /// Whether the controls are drawn by the renderer instead of UIKit.
@@ -1264,13 +1270,21 @@ final class ManicSkinGameImageBridge {
         }
     }
 
+    /// Hides or shows the artwork without discarding it.
+    func setVisible(_ visible: Bool) {
+        self.visible = visible
+        if resolveIfNeeded() {
+            setEnabledFn?(enabled && visible ? 1 : 0)
+        }
+    }
+
     /// Starts a new set of artwork (after a skin layout).
     func begin() {
         layers.removeAll()
         enabled = true
         if resolveIfNeeded() {
             clearFn?()
-            setEnabledFn?(1)
+            setEnabledFn?(visible ? 1 : 0)
         } else {
             scheduleRetry()
         }
@@ -1322,7 +1336,7 @@ final class ManicSkinGameImageBridge {
         for (id, layer) in layers {
             push(id: id, layer: layer)
         }
-        setEnabledFn?(enabled ? 1 : 0)
+        setEnabledFn?(enabled && visible ? 1 : 0)
     }
 
     private func scheduleRetry() {
