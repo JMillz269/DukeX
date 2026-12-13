@@ -40,8 +40,12 @@ char *pgraph_mtl_cache_open(void)
         return NULL;
     }
 
-    char *dir = g_strdup_printf("%sshader_cache/metal",
-                                xemu_settings_get_base_path());
+    /* The iOS app names the folder, so that it can clear it */
+    const char *override = getenv("XEMU_IOS_METAL_SHADER_CACHE_DIR");
+    char *dir = override && override[0] ?
+                    g_strdup(override) :
+                    g_strdup_printf("%sshader_cache/metal",
+                                    xemu_settings_get_base_path());
     if (g_mkdir_with_parents(dir, 0755)) {
         g_free(dir);
         return NULL;

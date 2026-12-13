@@ -24,14 +24,93 @@ void xemu_ios_configure_presenter_metal_layer(void *metal_layer);
 void xemu_ios_set_metal_renderer_presenting(bool presenting);
 
 #define STATS_INTERVAL_US (5 * G_USEC_PER_SEC)
+#define HUD_INTERVAL_US (G_USEC_PER_SEC / 2)
+
+/* For the app's stats overlay; must match DukeXDisplayStats in Swift */
+typedef struct DukeXDisplayStats {
+    uint64_t sample_id;
+    double presenter_fps;
+    double guest_fps;
+    double frame_ms;
+    double gpu_busy; /* Percent */
+    double vertex_mib_per_s;
+    int32_t draws_per_frame;
+    int32_t surface_downloads_per_s;
+    int32_t surface_uploads_per_s;
+    int32_t surface_textures_per_s;
+    int32_t texture_uploads_per_s;
+    int32_t skipped_draws_per_s; /* Waiting for a shader being built */
+    int32_t pipelines;
+    int32_t shaders;
+} DukeXDisplayStats;
+
+static GMutex hud_lock;
+static DukeXDisplayStats hud_stats;
+
+int xemu_ios_copy_display_stats(DukeXDisplayStats *out_stats);
+
+/* Called from the app's main thread */
+int xemu_ios_copy_display_stats(DukeXDisplayStats *out_stats)
+{
+    g_mutex_lock(&hud_lock);
+    bool valid = out_stats && hud_stats.sample_id;
+    if (valid) {
+        *out_stats = hud_stats;
+    }
+    g_mutex_unlock(&hud_lock);
+    return valid;
+}
+
+/* Publishes what happened since the last call */
+static void publish_hud_stats(PGRAPHMtlState *r, int64_t elapsed)
+{
+    const MtlStats *s = &r->stats, *b = &r->hud_base;
+    double seconds = elapsed / (double)G_USEC_PER_SEC;
+    unsigned int flips = s->flips - b->flips;
+    double guest_fps = flips / seconds;
+
+    g_mutex_lock(&hud_lock);
+    hud_stats = (DukeXDisplayStats){
+        .sample_id = hud_stats.sample_id + 1,
+        .presenter_fps = (s->presents - b->presents) / seconds,
+        .guest_fps = guest_fps,
+        .frame_ms = flips ? 1000.0 / guest_fps : 0.0,
+        .gpu_busy = (s->gpu_ns - b->gpu_ns) / (elapsed * 10.0),
+        .vertex_mib_per_s = (s->vertex_bytes - b->vertex_bytes) /
+                            (1024.0 * 1024.0) / seconds,
+        .draws_per_frame = flips ? (s->draws - b->draws) / flips : 0,
+        .surface_downloads_per_s = (s->downloads - b->downloads) / seconds,
+        .surface_uploads_per_s = (s->uploads - b->uploads) / seconds,
+        .surface_textures_per_s =
+            (s->surface_textures - b->surface_textures) / seconds,
+        .texture_uploads_per_s =
+            (s->texture_uploads - b->texture_uploads) / seconds,
+        .skipped_draws_per_s =
+            (s->waiting_draws - b->waiting_draws) / seconds,
+        .pipelines = g_hash_table_size(r->pipelines),
+        .shaders = g_hash_table_size(r->programs),
+    };
+    g_mutex_unlock(&hud_lock);
+}
 
 static void pgraph_mtl_log_stats(PGRAPHMtlState *r)
 {
     MtlStats *s = &r->stats;
     int64_t now = g_get_monotonic_time();
     int64_t elapsed = now - s->start_us;
+    bool log_due = elapsed >= STATS_INTERVAL_US;
 
-    if (elapsed < STATS_INTERVAL_US) {
+    if (log_due || now - r->hud_start_us >= HUD_INTERVAL_US) {
+        s->gpu_ns += mtl_backend_take_gpu_ns(r->backend);
+        /* Skip a first or very short window: its rates would be noise */
+        if (r->hud_start_us && now - r->hud_start_us >= HUD_INTERVAL_US / 2) {
+            publish_hud_stats(r, now - r->hud_start_us);
+        }
+        r->hud_base = *s;
+        r->hud_start_us = now;
+    }
+
+    if (!log_due) {
         return;
     }
     /* Count the compiler thread's finished work in this window */
@@ -49,15 +128,14 @@ static void pgraph_mtl_log_stats(PGRAPHMtlState *r)
             s->failed_presents, r->frame_ahead);
     unsigned int requests = qatomic_xchg(&r->present_requests, 0);
     unsigned int coalesced = qatomic_xchg(&r->present_coalesced, 0);
-    uint64_t gpu_ns = mtl_backend_take_gpu_ns(r->backend);
     fprintf(stderr,
             "xemu_ios: metal: pacing: requests=%.1f/s coalesced=%.1f/s "
             "acquire=%.0fms no_drawable=%.1f/s paced=%.1f/s gpu_busy=%.1f%% "
             "gpu_per_flip=%.2fms\n",
             requests / seconds, coalesced / seconds, s->acquire_us / 1000.0,
             s->no_drawable / seconds, s->paced_presents / seconds,
-            100.0 * gpu_ns / 1000.0 / elapsed,
-            s->flips ? gpu_ns / 1e6 / s->flips : 0.0);
+            100.0 * s->gpu_ns / 1000.0 / elapsed,
+            s->flips ? s->gpu_ns / 1e6 / s->flips : 0.0);
     MtlShownStats shown;
     mtl_backend_take_shown_stats(r->backend, &shown);
     unsigned int late_done, late_skipped;
@@ -143,6 +221,7 @@ static void pgraph_mtl_log_stats(PGRAPHMtlState *r)
             s->compile_us / 1000.0);
 
     memset(s, 0, sizeof(*s));
+    memset(&r->hud_base, 0, sizeof(r->hud_base));
     s->start_us = now;
 }
 

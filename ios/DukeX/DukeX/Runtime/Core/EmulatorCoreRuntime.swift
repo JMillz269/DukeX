@@ -817,6 +817,7 @@ final class EmulatorCoreRuntime: ObservableObject {
             ("XEMU_IOS_PRESENTER_FLIP_X", "0"),
             ("XEMU_IOS_PRESENTER_FLIP_Y", "1"),
             ("XEMU_IOS_PRESENT_FPS", presentFPS),
+            ("XEMU_IOS_METAL_SHADER_CACHE_DIR", EmulatorFileStore.metalShaderCacheURL.path),
             ("XEMU_IOS_HOST_DEPTH_INTERPOLATION", "0"),
             ("XEMU_IOS_HOST_DEPTH_INTERPOLATION_MODE", "perspective"),
             ("XEMU_IOS_DEPTH_CLAMP", depthClampEnabled ? "1" : "0"),

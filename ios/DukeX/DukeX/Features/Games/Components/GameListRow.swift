@@ -15,6 +15,7 @@ struct GameListRow: View {
     let addCover: () -> Void
     let copyLaunchLink: () -> Void
     let importConfig: () -> Void
+    let clearShaderCache: () -> Void
     let editGameData: () -> Void
     let toggleFavorite: () -> Void
     let requestRemoveGame: () -> Void
@@ -218,6 +219,10 @@ struct GameListRow: View {
         Button(action: importConfig) {
             Label(game.customConfigURL == nil ? "Import Config" : "Replace Config",
                   systemImage: "gearshape")
+        }
+
+        Button(action: clearShaderCache) {
+            Label("Clear Shader Cache", systemImage: "xmark.bin")
         }
 
         Button(action: editGameData) {

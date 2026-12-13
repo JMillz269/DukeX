@@ -899,6 +899,28 @@ final class EmulatorFileStore: ObservableObject {
         try refresh()
     }
 
+    /// Where the Metal renderer keeps translated shaders. All games share it.
+    nonisolated static var metalShaderCacheURL: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("xemu/xemu/shader_cache/metal", isDirectory: true)
+    }
+
+    func clearShaderCache() throws {
+        let fileManager = FileManager.default
+        // The folders stay: a parked core still writes into the Metal one.
+        // ShaderCaches holds what the removed Vulkan renderer left behind.
+        for directory in [Self.metalShaderCacheURL, shaderCachesDirectoryURL]
+        where fileManager.fileExists(atPath: directory.path) {
+            for file in try fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
+                try fileManager.removeItem(at: file)
+            }
+        }
+        message = UserMessage(
+            title: "Shader Cache Cleared",
+            detail: "Shaders for all games will be rebuilt as they are needed. If a game has already run, restart DukeX first."
+        )
+    }
+
     func removeGame(_ game: LibraryFile) throws {
         let urls = [
             game.url,

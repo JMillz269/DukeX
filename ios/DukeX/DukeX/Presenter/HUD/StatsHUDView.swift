@@ -86,31 +86,29 @@ final class StatsHUDView: UIVisualEffectView {
 
         if let displayStats {
             fpsLabel.text = String(
-                format: "FPS %.1f  NV2A %u  %d ms",
+                format: "FPS %.1f  game %.1f  %.1f ms",
                 displayStats.presenterFPS,
-                displayStats.nv2aFPS,
-                displayStats.mspf
+                displayStats.guestFPS,
+                displayStats.frameMS
             )
             geometryLabel.text = String(
-                format: "geom %d  ram/idx/inl %d/%d/%d",
-                displayStats.geometryUpdates,
-                displayStats.geometryRAMUpdates,
-                displayStats.geometryIndexUpdates,
-                displayStats.geometryInlineUpdates
+                format: "GPU %.0f%%  draws %d  vtx %.1f MiB/s",
+                displayStats.gpuBusy,
+                displayStats.drawsPerFrame,
+                displayStats.vertexMiBPerSecond
             )
             detailLabel.text = String(
-                format: "miss %llu  surf dl/up/to %d/%d/%d  pipe/shd/tex %d/%d/%d",
-                displayStats.presentMissedFrames,
-                displayStats.surfaceDownloads,
-                displayStats.surfaceUploads,
-                displayStats.surfaceToTexture,
-                displayStats.pipelineGenerations,
-                displayStats.shaderGenerations,
-                displayStats.textureUploads
+                format: "surf dl/up %d/%d  tex %d  pipe/shd %d/%d  skip %d",
+                displayStats.surfaceDownloadsPerSecond,
+                displayStats.surfaceUploadsPerSecond,
+                displayStats.textureUploadsPerSecond,
+                displayStats.pipelines,
+                displayStats.shaders,
+                displayStats.skippedDrawsPerSecond
             )
         } else {
-            fpsLabel.text = "FPS --  NV2A --"
-            geometryLabel.text = "geom --"
+            fpsLabel.text = "FPS --  game --"
+            geometryLabel.text = "GPU --"
             detailLabel.text = "waiting for renderer"
         }
 

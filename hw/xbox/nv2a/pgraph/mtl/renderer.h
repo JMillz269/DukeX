@@ -179,6 +179,7 @@ typedef struct MtlStats {
     unsigned int wrap_draws; /* Textures with cylindrical wrapping */
     uint64_t vertex_bytes;
     int64_t draw_us;
+    uint64_t gpu_ns; /* Time the GPU was busy */
 } MtlStats;
 
 /* A GET_REPORT or CLEAR_REPORT_VALUE, resolved once its queries are done */
@@ -275,6 +276,8 @@ struct PGRAPHMtlState {
 
     uint64_t guest_flips;
     MtlStats stats;
+    MtlStats hud_base; /* stats at the last stats overlay update */
+    int64_t hud_start_us;
     /* From the UI thread: present requests, and those already pending */
     unsigned int present_requests, present_coalesced;
 

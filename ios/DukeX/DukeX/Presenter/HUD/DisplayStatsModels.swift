@@ -1,35 +1,21 @@
 import Foundation
 
+/// Must match DukeXDisplayStats in pgraph/mtl/renderer.c
 struct DukeXDisplayStats {
     var sampleID: UInt64 = 0
     var presenterFPS: Double = 0
-    var nv2aFPS: UInt32 = 0
-    var mspf: Int32 = 0
-    var frames: UInt64 = 0
-    var presentReadyFrames: UInt64 = 0
-    var presentMissedFrames: UInt64 = 0
-    var nativePresentFrames: UInt64 = 0
-    var pvideoFrames: UInt64 = 0
-    var surfaceUploadPendingFrames: UInt64 = 0
-    var finishPresentingFrames: UInt64 = 0
-    var avgTotalUS: Int64 = 0
-    var avgWaitPresentUS: Int64 = 0
-    var avgSubmitUS: Int64 = 0
-    var avgPresentUS: Int64 = 0
-    var queueSubmits: Int32 = 0
-    var auxSubmits: Int32 = 0
-    var displaySubmits: Int32 = 0
-    var shaderBinds: Int32 = 0
-    var surfaceDownloads: Int32 = 0
-    var surfaceToTexture: Int32 = 0
-    var geometryUpdates: Int32 = 0
-    var geometryRAMUpdates: Int32 = 0
-    var geometryIndexUpdates: Int32 = 0
-    var geometryInlineUpdates: Int32 = 0
-    var pipelineGenerations: Int32 = 0
-    var shaderGenerations: Int32 = 0
-    var textureUploads: Int32 = 0
-    var surfaceUploads: Int32 = 0
+    var guestFPS: Double = 0
+    var frameMS: Double = 0
+    var gpuBusy: Double = 0
+    var vertexMiBPerSecond: Double = 0
+    var drawsPerFrame: Int32 = 0
+    var surfaceDownloadsPerSecond: Int32 = 0
+    var surfaceUploadsPerSecond: Int32 = 0
+    var surfaceTexturesPerSecond: Int32 = 0
+    var textureUploadsPerSecond: Int32 = 0
+    var skippedDrawsPerSecond: Int32 = 0
+    var pipelines: Int32 = 0
+    var shaders: Int32 = 0
 }
 
 struct AppResourceStats {
