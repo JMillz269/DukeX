@@ -867,11 +867,26 @@ int mem_access_callback_address_matches(CPUState *cpu, hwaddr addr, hwaddr len)
     return ret;
 }
 
+/*
+ * The list is changed only on the vCPU thread, as exclusive work, so that
+ * thread reads it freely. Exclusive work does not stop other threads, and
+ * their DMA (address_space_read and _write) walks the list too: they take
+ * this lock, as does every change. Recursive, for a callback that does DMA.
+ */
+static QemuRecMutex access_callback_lock;
+
+static void __attribute__((constructor)) access_callback_lock_init(void)
+{
+    qemu_rec_mutex_init(&access_callback_lock);
+}
+
 static void do_mem_access_callback_insert(CPUState *cpu, run_on_cpu_data data)
 
 {
     MemAccessCallback *cb = (MemAccessCallback *)data.host_ptr;
+    qemu_rec_mutex_lock(&access_callback_lock);
     QTAILQ_INSERT_TAIL(&cpu->mem_access_callbacks, cb, entry);
+    qemu_rec_mutex_unlock(&access_callback_lock);
 }
 
 MemAccessCallback *mem_access_callback_insert(CPUState *cpu, MemoryRegion *mr,
@@ -901,8 +916,10 @@ static void do_mem_access_callback_remove_by_ref(CPUState *cpu,
                                                  run_on_cpu_data data)
 {
     MemAccessCallback *cb = (MemAccessCallback *)data.host_ptr;
+    qemu_rec_mutex_lock(&access_callback_lock);
     QTAILQ_REMOVE(&cpu->mem_access_callbacks, cb, entry);
     g_free(cb);
+    qemu_rec_mutex_unlock(&access_callback_lock);
 }
 
 void mem_access_callback_remove_by_ref(CPUState *cpu, MemAccessCallback *cb)
@@ -931,6 +948,11 @@ void mem_check_access_callback_ramaddr(CPUState *cpu,
                                        hwaddr ram_addr, vaddr len, int flags)
 {
     MemAccessCallback *cb;
+    bool other_thread = !current_cpu;
+
+    if (other_thread) {
+        qemu_rec_mutex_lock(&access_callback_lock);
+    }
     QTAILQ_FOREACH(cb, &cpu->mem_access_callbacks, entry) {
         if (access_callback_address_matches(cb, ram_addr, len)) {
             ram_addr_t ram_addr_base = memory_region_get_ram_addr(cb->mr);
@@ -940,6 +962,9 @@ void mem_check_access_callback_ramaddr(CPUState *cpu,
             bool is_write = (flags & BP_MEM_WRITE) != 0;
             cb->func(cb->opaque, cb->mr, mr_offset, len, is_write);
         }
+    }
+    if (other_thread) {
+        qemu_rec_mutex_unlock(&access_callback_lock);
     }
 }
 
