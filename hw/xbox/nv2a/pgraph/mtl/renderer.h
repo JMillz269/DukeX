@@ -263,7 +263,7 @@ struct PGRAPHMtlState {
     MtlProgram *program; /* Current, owned by the table */
     unsigned int total_failed_shaders, total_failed_pipelines;
     unsigned int total_direct_failed;
-    bool direct_psh; /* Write pixel shaders as MSL directly */
+    bool direct_msl; /* Write pixel shaders as MSL directly */
     unsigned int logged_shader_failures;
 
     GHashTable *pipelines; /* MtlPipelineDesc -> MtlPipelineSlot */

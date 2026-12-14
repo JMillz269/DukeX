@@ -1,8 +1,8 @@
 /*
  * Geforce NV2A PGRAPH Metal Renderer: shader translation
  *
- * GLSL to SPIR-V with glslang, then SPIR-V to MSL with SPIRV-Cross. Pixel
- * shaders can also be written in MSL directly (see glsl/psh-msl.h).
+ * GLSL to SPIR-V with glslang, then SPIR-V to MSL with SPIRV-Cross. Shaders
+ * can also be written in MSL directly (see glsl/psh-msl.h and vsh-msl.h).
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -16,7 +16,7 @@
 
 #include "glslang-limits.h"
 #include "translate.h"
-#include "translate-psh.h"
+#include "translate-msl.h"
 
 void pgraph_mtl_translate_init(void)
 {
@@ -265,19 +265,25 @@ char *pgraph_mtl_translate_glsl(bool fragment, const char *glsl,
                    NULL;
 }
 
-/* The uniform struct is laid out as MSL lays out its own types */
-static void psh_msl_layout(const char *const samplers[],
-                           MtlShaderLayout *layout)
+/*
+ * Directly written shaders declare the uniform struct with MSL's own types,
+ * laid out as MSL lays those out. skip is a member left out, or -1.
+ */
+static void msl_layout(const UniformInfo *infos, int num_infos, int skip,
+                       MtlShaderLayout *layout)
 {
     uint32_t offset = 0;
 
-    QEMU_BUILD_BUG_ON(PshUniform__COUNT > MTL_MAX_UNIFORMS);
     memset(layout, 0, sizeof(*layout));
 
-    for (int i = 0; i < PshUniform__COUNT; i++) {
-        const UniformInfo *info = &PshUniformInfo[i];
-        MtlUniform *u = &layout->uniforms[layout->num_uniforms++];
+    for (int i = 0; i < num_infos; i++) {
+        const UniformInfo *info = &infos[i];
         uint32_t columns = 1, size, align;
+
+        if (i == skip) {
+            continue;
+        }
+        MtlUniform *u = &layout->uniforms[layout->num_uniforms++];
 
         switch (info->type) {
         case UniformElementType_float:
@@ -289,6 +295,10 @@ static void psh_msl_layout(const char *const samplers[],
         case UniformElementType_vec2:
             u->components = 2;
             size = align = 8;
+            break;
+        case UniformElementType_vec3:
+            u->components = 3;
+            size = align = 16;
             break;
         case UniformElementType_vec4:
         case UniformElementType_ivec4:
@@ -302,7 +312,6 @@ static void psh_msl_layout(const char *const samplers[],
             align = 8;
             break;
         default:
-            /* MSL pads vec3; no pixel shader uniform is one */
             g_assert_not_reached();
         }
 
@@ -313,6 +322,21 @@ static void psh_msl_layout(const char *const samplers[],
         offset = u->offset + size * info->count;
     }
     layout->uniform_size = ROUND_UP(offset, 16);
+}
+
+char *pgraph_mtl_gen_vsh_msl(const VshState *state, GenVshGlslOptions opts,
+                             MtlShaderLayout *layout)
+{
+    QEMU_BUILD_BUG_ON(VshUniform__COUNT > MTL_MAX_UNIFORMS);
+
+    opts.msl = true;
+    MString *code = pgraph_glsl_gen_vsh(state, opts);
+    char *msl = g_strdup(mstring_get_str(code));
+    mstring_unref(code);
+
+    msl_layout(VshUniformInfo, VshUniform__COUNT,
+               state->uniform_attrs ? -1 : VshUniform_inlineValue, layout);
+    return msl;
 }
 
 char *pgraph_mtl_gen_psh_msl(const PshState *state, GenPshGlslOptions opts,
@@ -329,7 +353,8 @@ char *pgraph_mtl_gen_psh_msl(const PshState *state, GenPshGlslOptions opts,
     char *msl = g_strdup(mstring_get_str(code));
     mstring_unref(code);
 
-    psh_msl_layout(samplers, layout);
+    QEMU_BUILD_BUG_ON(PshUniform__COUNT > MTL_MAX_UNIFORMS);
+    msl_layout(PshUniformInfo, PshUniform__COUNT, -1, layout);
     for (int i = 0; i < MTL_NUM_TEXTURES; i++) {
         if (!samplers[i]) {
             continue;

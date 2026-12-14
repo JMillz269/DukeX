@@ -23,6 +23,7 @@
 #include "hw/xbox/nv2a/pgraph/pgraph.h"
 #include "vsh.h"
 #include "vsh-ff.h"
+#include "vsh-msl.h"
 #include "vsh-prog.h"
 
 DEF_UNIFORM_INFO_ARR(VshUniform, VSH_UNIFORM_DECL_X)
@@ -183,10 +184,110 @@ void pgraph_glsl_set_vsh_state(PGRAPHState *pg, VshState *vsh)
     }
 }
 
+static const struct {
+    const char *type, *name;
+} vsh_msl_outputs[] = {
+    /* Matched to the pixel shader's inputs by location */
+    { "float4", "vtxD0" },   { "float4", "vtxD1" },   { "float4", "vtxB0" },
+    { "float4", "vtxB1" },   { "float", "vtxFog" },   { "float4", "vtxT0" },
+    { "float4", "vtxT1" },   { "float4", "vtxT2" },   { "float4", "vtxT3" },
+    { "float4", "vtxPos0" }, { "float4", "vtxPos1" }, { "float4", "vtxPos2" },
+    { "float", "triMZ" },
+};
+
+/*
+ * MSL has no global variables, so the shared code, its globals included, goes
+ * inside a struct, and main() becomes the member function run().
+ */
+static MString *vsh_msl_assemble(const VshState *state, GenVshGlslOptions opts,
+                                 const char *uniforms, const char *header,
+                                 const char *body)
+{
+    MString *out = mstring_from_str(vsh_msl_preamble);
+    uint16_t attributes = ~state->uniform_attrs;
+
+    mstring_append_fmt(out, "struct VshUniforms {\n%s};\n", uniforms);
+
+    mstring_append(out, "struct VshOut {\n");
+    for (int i = 0; i < ARRAY_SIZE(vsh_msl_outputs); i++) {
+        mstring_append_fmt(out, "%s %s [[user(locn%d)]];\n",
+                           vsh_msl_outputs[i].type, vsh_msl_outputs[i].name, i);
+    }
+    mstring_append(out, "float4 gl_Position [[position]];\n"
+                        "float gl_PointSize [[point_size]];\n"
+                        "};\n");
+
+    if (attributes) {
+        mstring_append(out, "struct VshIn {\n");
+        for (int i = 0; i < NV2A_VERTEXSHADER_ATTRIBUTES; i++) {
+            if (!(attributes & (1 << i))) {
+                continue;
+            }
+            bool is_compressed = state->compressed_attrs & (1 << i);
+            bool is_swizzled = state->swizzle_attrs & (1 << i);
+            mstring_append_fmt(out, "%s v%d%s [[attribute(%d)]];\n",
+                               is_compressed ? "int" : "float4", i,
+                               is_compressed ? "_cmp" :
+                               is_swizzled ? "_sw" : "",
+                               i);
+        }
+        mstring_append(out, "};\n");
+    }
+
+    /* Only now: these names are also struct members above */
+    for (int i = 0; i < ARRAY_SIZE(VshUniformInfo); i++) {
+        mstring_append_fmt(out, "#define %s vsh_u->%s\n",
+                           VshUniformInfo[i].name, VshUniformInfo[i].name);
+    }
+
+    mstring_append(out, "struct VshMain {\n"
+                        "constant VshUniforms *vsh_u;\n"
+                        "float4 gl_Position;\n"
+                        "float gl_PointSize;\n");
+    for (int i = 0; i < ARRAY_SIZE(vsh_msl_outputs); i++) {
+        mstring_append_fmt(out, "%s %s;\n", vsh_msl_outputs[i].type,
+                           vsh_msl_outputs[i].name);
+    }
+    mstring_append(out, header);
+    mstring_append(out, body);
+    mstring_append(out, "};\n");
+
+    mstring_append_fmt(out,
+                       "vertex VshOut main0(%s\n"
+                       "    constant VshUniforms &ubo [[buffer(%d)]])\n"
+                       "{\n"
+                       "VshMain m;\n"
+                       "m.vsh_u = &ubo;\n",
+                       attributes ? "VshIn in [[stage_in]]," : "",
+                       opts.ubo_binding);
+    for (int i = 0; i < NV2A_VERTEXSHADER_ATTRIBUTES; i++) {
+        if (!(attributes & (1 << i))) {
+            continue;
+        }
+        const char *suffix =
+            (state->compressed_attrs & (1 << i)) ? "_cmp" :
+            (state->swizzle_attrs & (1 << i)) ? "_sw" : "";
+        mstring_append_fmt(out, "m.v%d%s = in.v%d%s;\n", i, suffix, i, suffix);
+    }
+    mstring_append(out, "m.run();\n"
+                        "VshOut out;\n");
+    for (int i = 0; i < ARRAY_SIZE(vsh_msl_outputs); i++) {
+        mstring_append_fmt(out, "out.%s = m.%s;\n", vsh_msl_outputs[i].name,
+                           vsh_msl_outputs[i].name);
+    }
+    /* The shared code produces Vulkan clip space, which has Y pointing down */
+    mstring_append(out, "out.gl_Position = m.gl_Position;\n"
+                        "out.gl_Position.y = -out.gl_Position.y;\n"
+                        "out.gl_PointSize = m.gl_PointSize;\n"
+                        "return out;\n"
+                        "}\n");
+    return out;
+}
+
 MString *pgraph_glsl_gen_vsh(const VshState *state, GenVshGlslOptions opts)
 {
     MString *uniforms = mstring_new();
-    const char *u = opts.vulkan ? "" : "uniform ";
+    const char *u = opts.vulkan || opts.msl ? "" : "uniform ";
     for (int i = 0; i < ARRAY_SIZE(VshUniformInfo); i++) {
         const UniformInfo *info = &VshUniformInfo[i];
         const char *type_str = uniform_element_type_to_str[info->type];
@@ -257,8 +358,10 @@ MString *pgraph_glsl_gen_vsh(const VshState *state, GenVshGlslOptions opts)
         "  return trunc(pos * 16.0f) / 16.0f;\n"
         "}\n");
 
-    pgraph_glsl_get_vtx_header(header, opts.vulkan, state->smooth_shading,
-                               false, opts.prefix_outputs, false);
+    if (!opts.msl) {
+        pgraph_glsl_get_vtx_header(header, opts.vulkan, state->smooth_shading,
+                                   false, opts.prefix_outputs, false);
+    }
 
     if (opts.prefix_outputs) {
         mstring_append(header,
@@ -280,6 +383,8 @@ MString *pgraph_glsl_gen_vsh(const VshState *state, GenVshGlslOptions opts)
     mstring_append(header, "\n");
 
     int num_uniform_attrs = 0;
+    /* In MSL a member cannot start from the uniform block; run() sets it */
+    MString *uniform_attr_values = mstring_new();
 
     for (int i = 0; i < NV2A_VERTEXSHADER_ATTRIBUTES; i++) {
         bool is_uniform = state->uniform_attrs & (1 << i);
@@ -289,10 +394,21 @@ MString *pgraph_glsl_gen_vsh(const VshState *state, GenVshGlslOptions opts)
         assert(!(is_uniform && is_compressed));
         assert(!(is_uniform && is_swizzled));
 
-        if (is_uniform) {
+        if (is_uniform && opts.msl) {
+            mstring_append_fmt(header, "vec4 v%d;\n", i);
+            mstring_append_fmt(uniform_attr_values,
+                               "v%d = inlineValue[%d];\n", i,
+                               num_uniform_attrs);
+            num_uniform_attrs += 1;
+        } else if (is_uniform) {
             mstring_append_fmt(header, "vec4 v%d = inlineValue[%d];\n", i,
                                num_uniform_attrs);
             num_uniform_attrs += 1;
+        } else if (opts.msl) {
+            mstring_append_fmt(header, "%s v%d%s;\n",
+                               is_compressed ? "int" : "vec4", i,
+                               is_compressed ? "_cmp" :
+                               is_swizzled ? "_sw" : "");
         } else {
             if (state->compressed_attrs & (1 << i)) {
                 mstring_append_fmt(header,
@@ -309,7 +425,10 @@ MString *pgraph_glsl_gen_vsh(const VshState *state, GenVshGlslOptions opts)
 
     mstring_append(header, "\n");
 
-    MString *body = mstring_from_str("void main() {\n");
+    MString *body = mstring_from_str(opts.msl ? "void run() {\n" :
+                                                "void main() {\n");
+    mstring_append(body, mstring_get_str(uniform_attr_values));
+    mstring_unref(uniform_attr_values);
 
     for (int i = 0; i < NV2A_VERTEXSHADER_ATTRIBUTES; i++) {
         if (state->compressed_attrs & (1 << i)) {
@@ -458,7 +577,7 @@ MString *pgraph_glsl_gen_vsh(const VshState *state, GenVshGlslOptions opts)
         );
     }
 
-    if (opts.vulkan) {
+    if (opts.vulkan || opts.msl) {
         mstring_append(body,
                    "  gl_Position = oPos;\n"
         );
@@ -469,6 +588,16 @@ MString *pgraph_glsl_gen_vsh(const VshState *state, GenVshGlslOptions opts)
     }
 
     mstring_append(body, "}\n");
+
+    if (opts.msl) {
+        MString *msl = vsh_msl_assemble(state, opts, mstring_get_str(uniforms),
+                                        mstring_get_str(header),
+                                        mstring_get_str(body));
+        mstring_unref(uniforms);
+        mstring_unref(header);
+        mstring_unref(body);
+        return msl;
+    }
 
     /* Return combined header + source */
     MString *output =

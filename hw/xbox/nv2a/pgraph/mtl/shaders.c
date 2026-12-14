@@ -12,7 +12,7 @@
 
 #include "renderer.h"
 #include "cache.h"
-#include "translate-psh.h"
+#include "translate-msl.h"
 #include "qemu/fast-hash.h"
 #include "qemu/mstring.h"
 #ifdef CONFIG_IOS
@@ -116,9 +116,9 @@ void pgraph_mtl_init_shaders(PGRAPHState *pg)
                                                 g_free, destroy_guest_shader);
 
     const char *direct = getenv("XEMU_IOS_METAL_DIRECT_MSL");
-    r->direct_psh = direct && !strcmp(direct, "1");
+    r->direct_msl = direct && !strcmp(direct, "1");
     fprintf(stderr, "xemu_ios: metal: pixel shaders %s\n",
-            r->direct_psh ? "written as MSL directly" :
+            r->direct_msl ? "written as MSL directly" :
                             "translated through SPIR-V");
 
     const char *async = getenv("XEMU_IOS_ASYNC_SHADERS");
@@ -521,12 +521,20 @@ static void build_program(PGRAPHMtlState *r, MtlProgram *program)
 
     MtlShaderLayout direct_layout;
     g_autofree char *psh_direct = NULL;
-    if (r->direct_psh) {
+    if (r->direct_msl) {
         psh_direct = pgraph_mtl_gen_psh_msl(&program->state.psh, psh_opts,
                                             &direct_layout);
     }
 
-    program->vsh = get_shader(r, false, vsh_code, NULL, NULL);
+    MtlShaderLayout direct_vsh_layout;
+    g_autofree char *vsh_direct = NULL;
+    if (r->direct_msl) {
+        vsh_direct = pgraph_mtl_gen_vsh_msl(&program->state.vsh, vsh_opts,
+                                            &direct_vsh_layout);
+    }
+
+    program->vsh = get_shader(r, false, vsh_code, vsh_direct,
+                              &direct_vsh_layout);
     program->psh = get_shader(r, true, psh_code, psh_direct, &direct_layout);
 
     mstring_unref(vsh_code);

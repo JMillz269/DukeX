@@ -202,10 +202,10 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
 
                 Toggle(isOn: $store.metalDirectShadersEnabled) {
-                    Label("Metal: Direct Pixel Shaders (experimental)", systemImage: "bolt")
+                    Label("Metal: Direct Shaders (experimental)", systemImage: "bolt")
                 }
 
-                Text("Off (default): shaders are translated to Metal through SPIR-V. On: pixel shaders are written as Metal code directly, which shortens first-time shader building a little. A shader that fails to build this way uses the old path and is noted in the log. Changes apply on the next launch.")
+                Text("Off (default): shaders are translated to Metal through SPIR-V. On: vertex and pixel shaders are written as Metal code directly, skipping the translation step when a shader is first built. A shader that fails to build this way uses the old path and is noted in the log. Changes apply on the next launch.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 
