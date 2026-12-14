@@ -756,9 +756,27 @@ static bool has_zeta_format(PGRAPHState *pg)
                NV097_SET_SURFACE_FORMAT_ZETA_Z24S8;
 }
 
+static bool is_shadow_map(const PGRAPHMtlState *r, hwaddr addr)
+{
+    for (int i = 0; i < ARRAY_SIZE(r->shadow_maps); i++) {
+        if (r->shadow_maps[i] == addr) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void pgraph_mtl_note_shadow_map(PGRAPHMtlState *r, hwaddr addr)
+{
+    if (!is_shadow_map(r, addr)) {
+        r->shadow_maps[r->next_shadow_map++ % ARRAY_SIZE(r->shadow_maps)] =
+            addr;
+    }
+}
+
 /* Find or create the current depth buffer, at least width by height. */
 static MtlDepthSurface *depth_surface(NV2AState *d, unsigned int width,
-                                      unsigned int height)
+                                      unsigned int height, bool has_color)
 {
     PGRAPHState *pg = &d->pgraph;
     PGRAPHMtlState *r = pg->mtl_renderer_state;
@@ -786,6 +804,15 @@ static MtlDepthSurface *depth_surface(NV2AState *d, unsigned int width,
     }
 
     unsigned int half_scale = target_half_scale(pg, swizzled, width, height);
+    /*
+     * A shadow map drawn alone can stay at guest size. A color target beside
+     * it needs the same scale, and games read the screen's own depth buffer
+     * the same way, so only square ones count.
+     */
+    if (!has_color && width == height && pgraph_mtl_native_shadows() &&
+        is_shadow_map(r, addr)) {
+        half_scale = 2;
+    }
 
     /* A swizzled layout depends on the exact size */
     if (surface &&
@@ -890,7 +917,8 @@ bool pgraph_mtl_bind_targets(NV2AState *d, bool want_color, bool want_zeta,
 
     pg->mtl_renderer_state->bound_depth = NULL;
     if (want_zeta) {
-        MtlDepthSurface *zeta = depth_surface(d, *width, *height);
+        MtlDepthSurface *zeta = depth_surface(d, *width, *height,
+                                              *color != NULL);
         if (zeta) {
             *depth = zeta->image;
             pg->mtl_renderer_state->bound_depth = zeta;
@@ -1036,7 +1064,8 @@ static bool clear_zeta(NV2AState *d, uint32_t parameter,
         return false;
     }
 
-    MtlDepthSurface *surface = depth_surface(d, target_width, target_height);
+    MtlDepthSurface *surface = depth_surface(d, target_width, target_height,
+                                            color != NULL);
     if (!surface || !clear_rect(pg, target_width, target_height, &x, &y,
                                 &width, &height)) {
         return false;

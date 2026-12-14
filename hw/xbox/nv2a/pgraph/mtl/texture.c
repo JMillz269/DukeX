@@ -834,6 +834,7 @@ static void look_up(NV2AState *d, int i, MtlTextureSlot *slot)
         int pack = depth_pack_for(depth, &s, swizzle);
         if (pack >= 0) {
             if (pack != MTL_DEPTH_PACK_BYTES) {
+                pgraph_mtl_note_shadow_map(r, addr);
                 uint32_t filter =
                     pgraph_reg_r(pg, NV_PGRAPH_TEXFILTER0 + i * 4);
                 pgraph_mtl_note(

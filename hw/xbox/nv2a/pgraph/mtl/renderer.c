@@ -1102,6 +1102,21 @@ static void pgraph_mtl_surface_update(NV2AState *d, bool upload,
 }
 
 /* On failure PGRAPH falls back to the default renderer. */
+static int native_shadows;
+
+void xemu_ios_set_metal_native_shadows(int enabled)
+{
+    if (qatomic_xchg(&native_shadows, !!enabled) != !!enabled) {
+        fprintf(stderr, "xemu_ios: metal: shadows at original size: %s\n",
+                enabled ? "on" : "off");
+    }
+}
+
+bool pgraph_mtl_native_shadows(void)
+{
+    return qatomic_read(&native_shadows);
+}
+
 static void pgraph_mtl_init(NV2AState *d, Error **errp)
 {
     PGRAPHState *pg = &d->pgraph;
@@ -1149,6 +1164,9 @@ static void pgraph_mtl_init(NV2AState *d, Error **errp)
             r->async_reports ? "async" : "wait");
     const char *depth_writeback = getenv("XEMU_IOS_DEPTH_WRITEBACK");
     r->depth_writeback = !depth_writeback || strcmp(depth_writeback, "0");
+    const char *shadows_env = getenv("XEMU_IOS_METAL_NATIVE_SHADOWS");
+    xemu_ios_set_metal_native_shadows(shadows_env &&
+                                      !strcmp(shadows_env, "1"));
     const char *keep_depth = getenv("XEMU_IOS_METAL_KEEP_DEPTH");
     r->keep_pass_depth = !keep_depth || strcmp(keep_depth, "0");
     /*

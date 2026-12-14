@@ -85,6 +85,14 @@ struct SettingsView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 
+                Toggle(isOn: $store.metalNativeShadows) {
+                    Label("Original-Size Shadows", systemImage: "shadow")
+                }
+
+                Text("Off by default. Draws shadow maps at 1x while the rest stays at the chosen resolution, which saves GPU work. Applies right away, also from the in-game menu. No effect at 1x resolution.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
                 Toggle(isOn: $store.metalFXAAEnabled) {
                     Label("Anti-aliasing (FXAA)", systemImage: "wand.and.stars")
                 }

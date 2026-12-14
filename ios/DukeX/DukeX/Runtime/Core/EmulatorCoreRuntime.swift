@@ -820,6 +820,8 @@ final class EmulatorCoreRuntime: ObservableObject {
             ("XEMU_IOS_METAL_SCALE", ResolutionScale.current.environmentValue),
             ("XEMU_IOS_METAL_FXAA",
              UserDefaults.standard.bool(forKey: EmulatorFileStore.metalFXAAEnabledKey) ? "1" : "0"),
+            ("XEMU_IOS_METAL_NATIVE_SHADOWS",
+             UserDefaults.standard.bool(forKey: EmulatorFileStore.metalNativeShadowsKey) ? "1" : "0"),
             ("XEMU_IOS_PRESENTER_LINEAR_FILTER", "1"),
             ("XEMU_IOS_PRESENTER_FLIP_X", "0"),
             ("XEMU_IOS_PRESENTER_FLIP_Y", "1"),
