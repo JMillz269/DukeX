@@ -805,13 +805,16 @@ static MtlDepthSurface *depth_surface(NV2AState *d, unsigned int width,
 
     unsigned int half_scale = target_half_scale(pg, swizzled, width, height);
     /*
-     * A shadow map drawn alone can stay at guest size. A color target beside
-     * it needs the same scale, and games read the screen's own depth buffer
-     * the same way, so only square ones count.
+     * A shadow map drawn alone stays at guest size: scaled up it looks the
+     * same and costs much more. A color target beside it needs the same
+     * scale, and games read the screen's own depth buffer the same way, so
+     * only square ones count.
      */
-    if (!has_color && width == height && pgraph_mtl_native_shadows() &&
+    if (!has_color && width == height && half_scale > 2 &&
         is_shadow_map(r, addr)) {
         half_scale = 2;
+        pgraph_mtl_note(r, "shadow map %08x %ux%u drawn at guest size",
+                        (unsigned)addr, width, height);
     }
 
     /* A swizzled layout depends on the exact size */

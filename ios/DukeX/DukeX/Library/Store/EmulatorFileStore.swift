@@ -72,13 +72,6 @@ final class EmulatorFileStore: ObservableObject {
             XemuDisplayFramingBridge.shared.apply()
         }
     }
-    nonisolated static let metalNativeShadowsKey = "DukeXMetalNativeShadows"
-    @Published var metalNativeShadows: Bool {
-        didSet {
-            UserDefaults.standard.set(metalNativeShadows, forKey: Self.metalNativeShadowsKey)
-            XemuDisplayFramingBridge.shared.apply()
-        }
-    }
     @Published var resolutionScale: ResolutionScale {
         didSet {
             UserDefaults.standard.set(resolutionScale.rawValue, forKey: ResolutionScale.defaultsKey)
@@ -574,7 +567,6 @@ final class EmulatorFileStore: ObservableObject {
         displayAspectMode = DisplayAspectMode.current
         displayFitMode = DisplayFitMode.current
         resolutionScale = ResolutionScale.current
-        metalNativeShadows = UserDefaults.standard.bool(forKey: Self.metalNativeShadowsKey)
         metalFXAAEnabled = UserDefaults.standard.bool(forKey: Self.metalFXAAEnabledKey)
         consoleVideoMode = ConsoleVideoMode.current
         metalHUDEnabled = UserDefaults.standard.object(forKey: Self.metalHUDEnabledKey) as? Bool ?? false
@@ -659,10 +651,6 @@ final class EmulatorFileStore: ObservableObject {
         }
         if displayFitMode != DisplayFitMode.current {
             displayFitMode = DisplayFitMode.current
-        }
-        let shadows = UserDefaults.standard.bool(forKey: Self.metalNativeShadowsKey)
-        if metalNativeShadows != shadows {
-            metalNativeShadows = shadows
         }
     }
 

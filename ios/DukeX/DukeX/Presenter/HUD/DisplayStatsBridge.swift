@@ -54,7 +54,6 @@ final class XemuDisplayFramingBridge {
     private var setAspect: SetMode?
     private var setFit: SetMode?
     private var setConsoleVideoMode: SetMode?
-    private var setNativeShadows: SetMode?
 
     func apply() {
         if setAspect == nil || setFit == nil {
@@ -67,7 +66,6 @@ final class XemuDisplayFramingBridge {
         setFit(DisplayFitMode.current.coreValue)
         // Takes effect at the next machine reset (restart or game switch)
         setConsoleVideoMode?(ConsoleVideoMode.current.coreValue)
-        setNativeShadows?(UserDefaults.standard.bool(forKey: EmulatorFileStore.metalNativeShadowsKey) ? 1 : 0)
     }
 
     /*
@@ -127,9 +125,6 @@ final class XemuDisplayFramingBridge {
         }
         if let videoModeSymbol = dlsym(handle, "xemu_ios_set_console_video_mode") {
             setConsoleVideoMode = unsafeBitCast(videoModeSymbol, to: SetMode.self)
-        }
-        if let shadowsSymbol = dlsym(handle, "xemu_ios_set_metal_native_shadows") {
-            setNativeShadows = unsafeBitCast(shadowsSymbol, to: SetMode.self)
         }
     }
 }

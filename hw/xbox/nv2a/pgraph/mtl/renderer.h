@@ -324,11 +324,7 @@ struct PGRAPHMtlState {
 void pgraph_mtl_wait(NV2AState *d);
 /* The wait at a guest flip */
 void pgraph_mtl_end_frame(NV2AState *d);
-/* Whether shadow maps are to be drawn at the guest's own size */
-bool pgraph_mtl_native_shadows(void);
 void pgraph_mtl_note_shadow_map(PGRAPHMtlState *r, hwaddr addr);
-/* Called by the app, at any time and from any thread */
-void xemu_ios_set_metal_native_shadows(int enabled);
 void pgraph_mtl_init_surfaces(PGRAPHState *pg);
 void pgraph_mtl_finalize_surfaces(PGRAPHState *pg);
 void pgraph_mtl_clear_surface(NV2AState *d, uint32_t parameter);

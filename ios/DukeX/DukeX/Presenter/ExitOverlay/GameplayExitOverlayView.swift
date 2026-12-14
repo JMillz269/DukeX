@@ -12,12 +12,10 @@ final class GameplayExitOverlayView: UIView {
     private let cancelButton = UIButton(type: .system)
     private let aspectButton = UIButton(type: .system)
     private let fitButton = UIButton(type: .system)
-    private let shadowsButton = UIButton(type: .system)
     // One tap can arrive by several paths (button action, window touch,
     // bridged touch); each cycles the mode only once.
     private var lastAspectCycle: CFTimeInterval = 0
     private var lastFitCycle: CFTimeInterval = 0
-    private var lastShadowsToggle: CFTimeInterval = 0
     private var actionHasBeenRequested = false
     private var suppressShowUntil: CFTimeInterval = 0
     private var suppressRawTouchHandlingUntil: CFTimeInterval = 0
@@ -160,7 +158,6 @@ final class GameplayExitOverlayView: UIView {
         // Not widened: they sit next to each other
         let aspectFrame = aspectButton.convert(aspectButton.bounds, to: self)
         let fitFrame = fitButton.convert(fitButton.bounds, to: self)
-        let shadowsFrame = shadowsButton.convert(shadowsButton.bounds, to: self)
         let panelFrame = panelView.convert(panelView.bounds, to: self)
         NativeMetalDiagnostics.log(
             "EXIT_HIT_TEST",
@@ -173,10 +170,6 @@ final class GameplayExitOverlayView: UIView {
         }
         if fitFrame.contains(point) {
             cycleFit()
-            return true
-        }
-        if shadowsFrame.contains(point) {
-            toggleShadows()
             return true
         }
         if restartFrame.contains(point) {
@@ -228,7 +221,7 @@ final class GameplayExitOverlayView: UIView {
         displayStack.distribution = .fillEqually
         displayStack.spacing = 8
 
-        let stack = UIStackView(arrangedSubviews: [titleLabel, messageLabel, actionStack, displayStack, shadowsButton, cancelButton])
+        let stack = UIStackView(arrangedSubviews: [titleLabel, messageLabel, actionStack, displayStack, cancelButton])
         stack.axis = .vertical
         stack.alignment = .fill
         stack.spacing = 8
@@ -264,7 +257,6 @@ final class GameplayExitOverlayView: UIView {
 
         aspectButton.addTarget(self, action: #selector(cycleAspect), for: .touchUpInside)
         fitButton.addTarget(self, action: #selector(cycleFit), for: .touchUpInside)
-        shadowsButton.addTarget(self, action: #selector(toggleShadows), for: .touchUpInside)
         updateDisplayButtons()
 
         cancelButton.configuration = secondaryButtonConfiguration(title: "Cancel")
@@ -290,7 +282,6 @@ final class GameplayExitOverlayView: UIView {
             cancelButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 36),
             aspectButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 36),
             fitButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 36),
-            shadowsButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 36),
         ])
 
         accessibilityLabel = session.isDashboard ? "Exit Dashboard Menu" : "Exit Gameplay Menu"
@@ -307,22 +298,6 @@ final class GameplayExitOverlayView: UIView {
             title: "Fit: \(DisplayFitMode.current.title)"
         )
         fitButton.accessibilityHint = "Switches between Scale and Stretch"
-        let originalShadows = UserDefaults.standard.bool(forKey: EmulatorFileStore.metalNativeShadowsKey)
-        shadowsButton.configuration = secondaryButtonConfiguration(
-            title: originalShadows ? "Shadows: 1x" : "Shadows: Upscaled"
-        )
-        shadowsButton.accessibilityHint = "Switches shadow maps between 1x and the chosen resolution"
-    }
-
-    @objc private func toggleShadows() {
-        let now = CACurrentMediaTime()
-        guard now - lastShadowsToggle > 0.3 else {
-            return
-        }
-        lastShadowsToggle = now
-        let key = EmulatorFileStore.metalNativeShadowsKey
-        UserDefaults.standard.set(!UserDefaults.standard.bool(forKey: key), forKey: key)
-        displayFramingChanged()
     }
 
     @objc private func cycleAspect() {
