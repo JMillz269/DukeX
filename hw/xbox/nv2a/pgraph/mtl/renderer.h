@@ -268,6 +268,8 @@ struct PGRAPHMtlState {
 
     GHashTable *pipelines; /* MtlPipelineDesc -> MtlPipelineSlot */
     MtlCompiler *compiler; /* NULL: everything is built on this thread */
+    /* Virtual time before which draws wait for builds instead of skipping */
+    int64_t boot_builds_until_ns;
     GHashTable *depth_states;
     PrimRewriteBuf rewrite_buf;
     /* Depth buffer of the last draw that used one (keep_pass_depth) */

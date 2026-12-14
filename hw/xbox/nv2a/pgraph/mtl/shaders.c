@@ -15,11 +15,15 @@
 #include "translate-msl.h"
 #include "qemu/fast-hash.h"
 #include "qemu/mstring.h"
+#include "qemu/timer.h"
 #ifdef CONFIG_IOS
 #include "ui/xemu-ios-tcg-profile.h"
 #endif
 
 #define MAX_LOGGED_FAILURES 4
+
+/* Kernel startup and the boot animation, with room to spare */
+#define BOOT_INTRO_NS (15 * NANOSECONDS_PER_SECOND)
 
 /*
  * Shaders that are not in the disk cache take tens of milliseconds to
@@ -28,6 +32,10 @@
  * BQL its register accesses hold, other devices such as audio). With the
  * compiler thread the work happens there; draws that need it are skipped
  * until it is done.
+ *
+ * Not during the boot intro: it builds on the PFIFO thread so that no draw is
+ * skipped. The animation makes some of its textures once, and a skipped draw
+ * leaves them wrong until it ends.
  */
 typedef enum CompileJobKind {
     JOB_SHADER,
@@ -136,14 +144,24 @@ void pgraph_mtl_init_shaders(PGRAPHState *pg)
                                QEMU_THREAD_JOINABLE);
         }
         r->compiler = compiler;
+        r->boot_builds_until_ns =
+            qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + BOOT_INTRO_NS;
     }
     if (r->compiler) {
         fprintf(stderr, "xemu_ios: metal: shader builds on %d background "
-                "thread(s)\n", r->compiler->num_threads);
+                "thread(s), after %d s of boot intro on the PFIFO thread\n",
+                r->compiler->num_threads,
+                (int)(BOOT_INTRO_NS / NANOSECONDS_PER_SECOND));
     } else {
         fprintf(stderr, "xemu_ios: metal: shader builds on the PFIFO "
                 "thread\n");
     }
+}
+
+static bool build_in_background(const PGRAPHMtlState *r)
+{
+    return r->compiler && qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) >=
+                              r->boot_builds_until_ns;
 }
 
 void pgraph_mtl_finalize_shaders(PGRAPHState *pg)
@@ -397,7 +415,7 @@ void pgraph_mtl_build_pipeline(PGRAPHMtlState *r, MtlPipelineSlot *slot,
     job->slot = slot;
     job->desc = *desc;
 
-    if (async && r->compiler) {
+    if (async && build_in_background(r)) {
         job->async = true;
         r->stats.async_pipelines++;
         g_async_queue_push(r->compiler->jobs, job);
@@ -485,7 +503,7 @@ static MtlGuestShader *get_shader(PGRAPHMtlState *r, bool fragment,
         job->direct_layout = *direct_layout;
     }
 
-    if (r->compiler) {
+    if (build_in_background(r)) {
         job->async = true;
         r->stats.async_shaders++;
         g_async_queue_push(r->compiler->jobs, job);
