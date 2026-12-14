@@ -12,6 +12,7 @@
 
 #include "renderer.h"
 #include "cache.h"
+#include "translate-psh.h"
 #include "qemu/fast-hash.h"
 #include "qemu/mstring.h"
 #ifdef CONFIG_IOS

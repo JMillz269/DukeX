@@ -16,6 +16,7 @@
 
 #include "glslang-limits.h"
 #include "translate.h"
+#include "translate-psh.h"
 
 void pgraph_mtl_translate_init(void)
 {
