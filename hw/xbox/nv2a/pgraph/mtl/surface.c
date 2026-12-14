@@ -16,7 +16,6 @@
  */
 
 #include "renderer.h"
-#include "hw/xbox/nv2a/pgraph/swizzle.h"
 #include "system/tcg.h"
 
 #define MAX_SURFACE_FRAME_AGE 5
@@ -137,18 +136,10 @@ void pgraph_mtl_surface_upload_if_pending(NV2AState *d, MtlSurface *surface)
     }
 
     int64_t start = g_get_monotonic_time();
+    /* Queued after any write back to the same memory, so nothing to wait for */
     if (surface->swizzled) {
-        if (overlaps_retired(r, surface->vram_addr, surface->size)) {
-            r->stats.store_waits++;
-            pgraph_mtl_wait(d);
-        }
-        uint8_t *linear = g_malloc(surface->size);
-        unswizzle_rect(d->vram_ptr + surface->vram_addr, surface->width,
-                       surface->height, linear, surface->pitch,
-                       surface->bytes_per_pixel);
-        mtl_image_load_pixels(r->backend, surface->image, linear,
-                              surface->pitch);
-        g_free(linear);
+        mtl_image_load_swizzled(r->backend, surface->image, surface->vram_addr,
+                                surface->bytes_per_pixel);
     } else {
         mtl_image_load(r->backend, surface->image, surface->vram_addr,
                        surface->pitch);
@@ -162,8 +153,8 @@ void pgraph_mtl_surface_upload_if_pending(NV2AState *d, MtlSurface *surface)
 }
 
 /*
- * Copy a surface to video memory. A linear one can be left to the GPU; the CPU
- * must then wait before it looks there. A swizzled one is rearranged by the CPU.
+ * Copy a surface to video memory. It can be left to the GPU; the CPU must then
+ * wait before it looks there.
  */
 static void download_surface(NV2AState *d, MtlSurface *surface, bool wait)
 {
@@ -174,19 +165,14 @@ static void download_surface(NV2AState *d, MtlSurface *surface, bool wait)
                      surface->width, surface->height);
 
     if (surface->swizzled) {
-        uint8_t *linear = g_malloc0(surface->size);
-        mtl_image_store_pixels(r->backend, surface->image, linear,
-                               surface->pitch);
-        swizzle_rect(linear, surface->width, surface->height,
-                     d->vram_ptr + surface->vram_addr, surface->pitch,
-                     surface->bytes_per_pixel);
-        g_free(linear);
+        mtl_image_store_swizzled(r->backend, surface->image,
+                                 surface->vram_addr, surface->bytes_per_pixel);
     } else {
         mtl_image_store(r->backend, surface->image, surface->vram_addr,
                         surface->pitch);
-        if (wait) {
-            pgraph_mtl_wait(d);
-        }
+    }
+    if (wait) {
+        pgraph_mtl_wait(d);
     }
 
     memory_region_set_client_dirty(d->vram, surface->vram_addr,
@@ -197,7 +183,7 @@ static void download_surface(NV2AState *d, MtlSurface *surface, bool wait)
                                    DIRTY_MEMORY_NV2A_TEX);
 
     r->stats.download_us += g_get_monotonic_time() - start;
-    if (wait || surface->swizzled) {
+    if (wait) {
         r->stats.downloads++;
     } else {
         r->stats.queued_stores++;
@@ -215,7 +201,7 @@ static bool depth_overlaps(const MtlDepthSurface *depth, hwaddr start,
 
 /*
  * Pack a depth buffer as the guest stores it and copy that to video memory.
- * As with color, a linear one can be left to the GPU unless wait is set.
+ * As with color, it can be left to the GPU unless wait is set.
  */
 static void download_depth(NV2AState *d, MtlDepthSurface *depth, bool wait)
 {
@@ -256,18 +242,14 @@ static void download_depth(NV2AState *d, MtlDepthSurface *depth, bool wait)
     mtl_image_pack_depth(r->backend, depth->writeback, depth->image,
                          depth->float_depth);
     if (depth->swizzled) {
-        uint8_t *linear = g_malloc0((size_t)width * height * bpp);
-        mtl_image_store_pixels(r->backend, depth->writeback, linear,
-                               width * bpp);
-        swizzle_rect(linear, width, height, d->vram_ptr + depth->vram_addr,
-                     depth->pitch, bpp);
-        g_free(linear);
+        mtl_image_store_swizzled(r->backend, depth->writeback,
+                                 depth->vram_addr, bpp);
     } else {
         mtl_image_store(r->backend, depth->writeback, depth->vram_addr,
                         depth->pitch);
-        if (wait) {
-            pgraph_mtl_wait(d);
-        }
+    }
+    if (wait) {
+        pgraph_mtl_wait(d);
     }
 
     memory_region_set_client_dirty(d->vram, depth->vram_addr, depth->size,
@@ -465,7 +447,7 @@ static void evict_surface(NV2AState *d, MtlSurface *surface)
                      surface->draw_dirty ? " drawn" : "");
     if (surface->draw_dirty) {
         r->stats.evict_downloads += surface->swizzled;
-        queued = !surface->swizzled;
+        queued = true;
         download_surface(d, surface, false);
     }
     remove_surface(d, surface, queued);
@@ -535,7 +517,7 @@ static void remove_depth_surface(NV2AState *d, MtlDepthSurface *surface)
     }
     if (surface->draw_dirty) {
         r->stats.evict_downloads++;
-        queued = !surface->swizzled;
+        queued = true;
         download_depth(d, surface, false);
     }
 

@@ -88,11 +88,14 @@ void mtl_image_load(MtlBackend *backend, MtlImage *image, size_t vram_offset,
 void mtl_image_store(MtlBackend *backend, MtlImage *image, size_t vram_offset,
                      size_t pitch);
 
-/* The same, to and from ordinary memory holding rows pitch bytes apart. */
-void mtl_image_load_pixels(MtlBackend *backend, MtlImage *image,
-                           const void *pixels, size_t pitch);
-void mtl_image_store_pixels(MtlBackend *backend, MtlImage *image, void *pixels,
-                            size_t pitch);
+/*
+ * The same with video memory in the guest's swizzled layout, rearranged by the
+ * GPU. The image's guest size must be powers of two, and its pixels bpp bytes.
+ */
+void mtl_image_load_swizzled(MtlBackend *backend, MtlImage *image,
+                             size_t vram_offset, unsigned int bpp);
+void mtl_image_store_swizzled(MtlBackend *backend, MtlImage *image,
+                              size_t vram_offset, unsigned int bpp);
 
 /* Queued; the rectangle must lie within the image. */
 void mtl_image_clear(MtlBackend *backend, MtlImage *image, unsigned int x,

@@ -38,6 +38,33 @@ static NSString *const shader_source =
      "    out.uv = uv;\n"
      "    return out;\n"
      "}\n"
+     /* Swizzled layout: the bits of x and y interleaved, as in swizzle.c */
+     "struct SwizzleParams { uint offset, width, bpp, mask_x, mask_y; };\n"
+     "static uint deposit(uint value, uint mask) {\n"
+     "    uint result = 0;\n"
+     "    for (; mask; mask &= mask - 1, value >>= 1) {\n"
+     "        if (value & 1) result |= mask & -mask;\n"
+     "    }\n"
+     "    return result;\n"
+     "}\n"
+     "kernel void swizzle_cs(device const uchar *rows [[buffer(0)]],\n"
+     "        device uchar *vram [[buffer(1)]],\n"
+     "        constant SwizzleParams &p [[buffer(2)]],\n"
+     "        uint2 id [[thread_position_in_grid]]) {\n"
+     "    uint from = (id.y * p.width + id.x) * p.bpp;\n"
+     "    uint to = p.offset +\n"
+     "        (deposit(id.x, p.mask_x) | deposit(id.y, p.mask_y)) * p.bpp;\n"
+     "    for (uint i = 0; i < p.bpp; i++) vram[to + i] = rows[from + i];\n"
+     "}\n"
+     "kernel void unswizzle_cs(device const uchar *vram [[buffer(0)]],\n"
+     "        device uchar *rows [[buffer(1)]],\n"
+     "        constant SwizzleParams &p [[buffer(2)]],\n"
+     "        uint2 id [[thread_position_in_grid]]) {\n"
+     "    uint to = (id.y * p.width + id.x) * p.bpp;\n"
+     "    uint from = p.offset +\n"
+     "        (deposit(id.x, p.mask_x) | deposit(id.y, p.mask_y)) * p.bpp;\n"
+     "    for (uint i = 0; i < p.bpp; i++) rows[to + i] = vram[from + i];\n"
+     "}\n"
      "vertex float4 depth_fill_vs(uint vid [[vertex_id]],\n"
      "                            constant float &depth [[buffer(0)]]) {\n"
      "    float2 uv = float2((vid << 1) & 2, vid & 2);\n"
@@ -359,6 +386,9 @@ struct MtlBackend {
      */
     id<MTLCommandQueue> present_queue;
     id<MTLBuffer> vram;
+    /* Linear rows on their way to or from a swizzled layout */
+    id<MTLBuffer> swizzle_scratch;
+    id<MTLComputePipelineState> swizzle_pipeline, unswizzle_pipeline;
     id<MTLLibrary> library;
     id<MTLRenderPipelineState> display_pipeline;
     id<MTLRenderPipelineState> skin_pipeline; /* blended, premultiplied */
@@ -391,10 +421,6 @@ struct MtlBackend {
 
     bool supports_bc;
     bool supports_border_color;
-
-    /* For image copies that need the CPU to rearrange pixels */
-    id<MTLBuffer> staging;
-    size_t staging_size;
 
     /* Stand-ins for textures that cannot be provided, by MtlSamplerKind */
     id<MTLTexture> dummy_textures[MTL_SAMPLER_CUBE + 1];
@@ -1166,6 +1192,30 @@ static bool create_dummy_textures(MtlBackend *backend)
     return backend->dummy_sampler != nil;
 }
 
+static id<MTLComputePipelineState> new_compute_pipeline(MtlBackend *backend,
+                                                        NSString *name)
+{
+    id<MTLFunction> function = [backend->library newFunctionWithName:name];
+    NSError *error = nil;
+    id<MTLComputePipelineState> pipeline =
+        [backend->device newComputePipelineStateWithFunction:function
+                                                       error:&error];
+    [function release];
+    if (!pipeline) {
+        fprintf(stderr, "xemu_ios: metal: %s failed: %s\n", name.UTF8String,
+                error.localizedDescription.UTF8String);
+    }
+    return pipeline;
+}
+
+static bool create_swizzle(MtlBackend *backend)
+{
+    backend->swizzle_pipeline = new_compute_pipeline(backend, @"swizzle_cs");
+    backend->unswizzle_pipeline =
+        new_compute_pipeline(backend, @"unswizzle_cs");
+    return backend->swizzle_pipeline && backend->unswizzle_pipeline;
+}
+
 static bool create_depth_fill(MtlBackend *backend)
 {
     id<MTLFunction> vs =
@@ -1293,7 +1343,7 @@ MtlBackend *mtl_backend_create(void *metal_layer, void *vram, size_t vram_size,
         backend->pass_query = -1;
         if (!backend->ring || !backend->visibility ||
             !create_dummy_textures(backend) ||
-            !create_depth_fill(backend)) {
+            !create_depth_fill(backend) || !create_swizzle(backend)) {
             *error = "Metal renderer: could not set up drawing resources";
             mtl_backend_destroy(backend);
             return NULL;
@@ -1363,7 +1413,9 @@ void mtl_backend_destroy(MtlBackend *backend)
     [backend->dummy_sampler release];
     [backend->ring release];
     [backend->spare_ring release];
-    [backend->staging release];
+    [backend->swizzle_scratch release];
+    [backend->swizzle_pipeline release];
+    [backend->unswizzle_pipeline release];
     [backend->library release];
     [backend->vram release];
     [backend->queue release];
@@ -1623,48 +1675,86 @@ void mtl_image_store(MtlBackend *backend, MtlImage *image, size_t vram_offset,
     }
 }
 
-/* Only used by copies that wait, so the GPU is never still reading it. */
-static bool reserve_staging(MtlBackend *backend, size_t size)
+/*
+ * A replaced scratch buffer stays alive while queued commands use it: they
+ * retain it, and Metal orders their use of one that is reused.
+ */
+static bool reserve_scratch(MtlBackend *backend, size_t size)
 {
-    if (size <= backend->staging_size) {
+    if (backend->swizzle_scratch.length >= size) {
         return true;
     }
 
-    [backend->staging release];
-    backend->staging =
+    [backend->swizzle_scratch release];
+    backend->swizzle_scratch =
         [backend->device newBufferWithLength:size
-                                     options:MTLResourceStorageModeShared];
-    backend->staging_size = backend->staging ? size : 0;
-    return backend->staging != nil;
+                                     options:MTLResourceStorageModePrivate];
+    return backend->swizzle_scratch != nil;
 }
 
-void mtl_image_load_pixels(MtlBackend *backend, MtlImage *image,
-                           const void *pixels, size_t pitch)
+/* Queue a compute pass that rearranges one image's pixels */
+static void rearrange(MtlBackend *backend,
+                      id<MTLComputePipelineState> pipeline,
+                      const MtlImage *image, id<MTLBuffer> from,
+                      id<MTLBuffer> to, size_t vram_offset, unsigned int bpp)
+{
+    struct { uint32_t offset, width, bpp, mask_x, mask_y; } params = {
+        (uint32_t)vram_offset, image->width, bpp, 0, 0,
+    };
+    uint32_t out = 1;
+    for (unsigned int bit = 1; bit < image->width || bit < image->height;
+         bit <<= 1) {
+        if (bit < image->width) {
+            params.mask_x |= out;
+            out <<= 1;
+        }
+        if (bit < image->height) {
+            params.mask_y |= out;
+            out <<= 1;
+        }
+    }
+
+    end_pass(backend);
+    id<MTLComputeCommandEncoder> encoder =
+        [open_commands(backend) computeCommandEncoder];
+    [encoder setComputePipelineState:pipeline];
+    [encoder setBuffer:from offset:0 atIndex:0];
+    [encoder setBuffer:to offset:0 atIndex:1];
+    [encoder setBytes:&params length:sizeof(params) atIndex:2];
+    NSUInteger wide = pipeline.threadExecutionWidth;
+    NSUInteger high = pipeline.maxTotalThreadsPerThreadgroup / wide;
+    [encoder dispatchThreads:MTLSizeMake(image->width, image->height, 1)
+       threadsPerThreadgroup:MTLSizeMake(wide, MAX(high, 1), 1)];
+    [encoder endEncoding];
+}
+
+void mtl_image_load_swizzled(MtlBackend *backend, MtlImage *image,
+                             size_t vram_offset, unsigned int bpp)
 {
     @autoreleasepool {
-        size_t size = pitch * image->height;
+        size_t pitch = (size_t)image->width * bpp;
 
-        if (!reserve_staging(backend, size)) {
+        if (!reserve_scratch(backend, pitch * image->height)) {
             return;
         }
-        memcpy(backend->staging.contents, pixels, size);
-        load_from_buffer(backend, image, backend->staging, 0, pitch);
-        mtl_backend_wait(backend);
+        rearrange(backend, backend->unswizzle_pipeline, image, backend->vram,
+                  backend->swizzle_scratch, vram_offset, bpp);
+        load_from_buffer(backend, image, backend->swizzle_scratch, 0, pitch);
     }
 }
 
-void mtl_image_store_pixels(MtlBackend *backend, MtlImage *image, void *pixels,
-                            size_t pitch)
+void mtl_image_store_swizzled(MtlBackend *backend, MtlImage *image,
+                              size_t vram_offset, unsigned int bpp)
 {
     @autoreleasepool {
-        size_t size = pitch * image->height;
+        size_t pitch = (size_t)image->width * bpp;
 
-        if (!reserve_staging(backend, size)) {
+        if (!reserve_scratch(backend, pitch * image->height)) {
             return;
         }
-        store_to_buffer(backend, image, backend->staging, 0, pitch);
-        mtl_backend_wait(backend);
-        memcpy(pixels, backend->staging.contents, size);
+        store_to_buffer(backend, image, backend->swizzle_scratch, 0, pitch);
+        rearrange(backend, backend->swizzle_pipeline, image,
+                  backend->swizzle_scratch, backend->vram, vram_offset, bpp);
     }
 }
 
