@@ -81,7 +81,7 @@ struct SettingsView: View {
                 }
                 .pickerStyle(.segmented)
 
-                Text("Resolution: draws 3D at 1x (default), 2x or 3x the game's own size. Higher looks sharper and uses much more GPU, which means more heat and possibly lower frame rates. Applies to the next game you launch after restarting the app.")
+                Text("Resolution: draws 3D at 1x (default), 1.5x, 2x or 3x the game's own size. Higher looks sharper and uses much more GPU, which means more heat and possibly lower frame rates. Applies to the next game you launch after restarting the app.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 

@@ -566,7 +566,7 @@ void pgraph_mtl_write_uniforms(PGRAPHState *pg, const MtlProgram *program,
             const MtlTextureSlot *slot =
                 &pg->mtl_renderer_state->texture_slots[i];
             values.texScale[i] = slot->surface || slot->depth ?
-                                     pg->surface_scale_factor : 1.0f;
+                                     pgraph_surface_scale(pg) : 1.0f;
         }
         memset(fragment, 0, program->psh->layout.uniform_size);
         copy_uniforms(fragment, program->psh, PshUniformInfo, &values,

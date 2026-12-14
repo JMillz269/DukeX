@@ -773,7 +773,7 @@ static DrawResult draw_current(NV2AState *d)
         r->stats.offset_draws++;
         if (pgraph_glsl_host_depth_only()) {
             /* Depth changes less per pixel on a scaled target */
-            out.depth_slope = offset_factor * pg->surface_scale_factor;
+            out.depth_slope = offset_factor * pgraph_surface_scale(pg);
         }
         pgraph_mtl_note(r, "polygon offset bias %g factor %g, %s depth",
                         offset_bias, offset_factor,

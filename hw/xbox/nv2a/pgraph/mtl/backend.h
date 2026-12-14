@@ -57,7 +57,7 @@ void mtl_backend_destroy(MtlBackend *backend);
  * Resolution scaling: the factor for images made by mtl_target_create. Set
  * once, before any is made.
  */
-void mtl_backend_set_scale(MtlBackend *backend, unsigned int scale);
+void mtl_backend_set_scale(MtlBackend *backend, unsigned int half_scale);
 
 /* An image at the guest's size */
 MtlImage *mtl_image_create(MtlBackend *backend, MtlImageFormat format,

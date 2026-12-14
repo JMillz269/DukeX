@@ -269,6 +269,7 @@ typedef struct PGRAPHState {
     QemuEvent renderer_switch_complete;
 
     unsigned int surface_scale_factor;
+    bool surface_scale_halved; /* The scale is half the factor (1.5x: 3) */
     uint8_t *scale_buf;
 
     const PGRAPHRenderer *renderer;
@@ -400,12 +401,20 @@ static inline void pgraph_apply_anti_aliasing_factor(PGRAPHState *pg,
     }
 }
 
+/* Host pixels per guest pixel, each way */
+static inline float pgraph_surface_scale(const PGRAPHState *pg)
+{
+    return pg->surface_scale_factor / (pg->surface_scale_halved ? 2.0f : 1.0f);
+}
+
 static inline void pgraph_apply_scaling_factor(PGRAPHState *pg,
                                         unsigned int *width,
                                         unsigned int *height)
 {
-    *width *= pg->surface_scale_factor;
-    *height *= pg->surface_scale_factor;
+    unsigned int div = pg->surface_scale_halved ? 2 : 1;
+
+    *width = *width * pg->surface_scale_factor / div;
+    *height = *height * pg->surface_scale_factor / div;
 }
 
 void pgraph_get_clear_color(PGRAPHState *pg, float rgba[4]);

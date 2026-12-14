@@ -1936,9 +1936,8 @@ void pgraph_glsl_set_psh_uniform_values(PGRAPHState *pg,
     if (locs[PshUniform_surfaceScale] != -1) {
         unsigned int wscale = 1, hscale = 1;
         pgraph_apply_anti_aliasing_factor(pg, &wscale, &hscale);
-        pgraph_apply_scaling_factor(pg, &wscale, &hscale);
-        values->surfaceScale[0][0] = wscale;
-        values->surfaceScale[0][1] = hscale;
+        values->surfaceScale[0][0] = wscale * pgraph_surface_scale(pg);
+        values->surfaceScale[0][1] = hscale * pgraph_surface_scale(pg);
     }
 
     unsigned int max_gl_width = pg->surface_binding_dim.width;

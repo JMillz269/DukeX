@@ -875,10 +875,11 @@ static void deliver_reports(NV2AState *d)
             r->zpass_count = 0;
         } else {
             /* The guest counts its own pixels, not the scaled ones */
-            unsigned int scale = d->pgraph.surface_scale_factor;
+            unsigned int num = d->pgraph.surface_scale_factor;
+            unsigned int den = d->pgraph.surface_scale_halved ? 2 : 1;
             pgraph_write_zpass_pixel_cnt_report(
                 d, report->parameter,
-                MIN(r->zpass_count / (scale * scale), UINT32_MAX));
+                MIN(r->zpass_count * (den * den) / (num * num), UINT32_MAX));
         }
     }
     if (i) {
@@ -1165,12 +1166,16 @@ static void pgraph_mtl_init(NV2AState *d, Error **errp)
     pg->mtl_renderer_state = r;
     /* Fixed for the session: every render target is made at this scale */
     const char *scale_env = getenv("XEMU_IOS_METAL_SCALE");
-    int scale = scale_env ? atoi(scale_env) :
-                            g_config.display.quality.surface_scale;
-    pg->surface_scale_factor = MIN(MAX(scale, 1), MAX_SURFACE_SCALE);
-    mtl_backend_set_scale(backend, pg->surface_scale_factor);
-    fprintf(stderr, "xemu_ios: metal: resolution scale %ux\n",
-            pg->surface_scale_factor);
+    double scale = scale_env ? g_ascii_strtod(scale_env, NULL) :
+                               g_config.display.quality.surface_scale;
+    /* In half steps: 1.5x doubles as factor 3, halved */
+    unsigned int halves =
+        lrint(MIN(MAX(scale, 1.0), (double)MAX_SURFACE_SCALE) * 2);
+    pg->surface_scale_halved = halves & 1;
+    pg->surface_scale_factor = halves & 1 ? halves : halves / 2;
+    mtl_backend_set_scale(backend, halves);
+    fprintf(stderr, "xemu_ios: metal: resolution scale %gx\n",
+            pgraph_surface_scale(pg));
     const char *fxaa_env = getenv("XEMU_IOS_METAL_FXAA");
     bool fxaa = fxaa_env && !strcmp(fxaa_env, "1");
     mtl_backend_set_fxaa(backend, fxaa);

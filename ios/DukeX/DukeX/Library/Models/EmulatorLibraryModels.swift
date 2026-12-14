@@ -776,6 +776,7 @@ extension Notification.Name {
 /// Internal rendering resolution, as a multiple of the game's own.
 enum ResolutionScale: Int, CaseIterable, Identifiable {
     case one = 1
+    case oneAndHalf = 15
     case two = 2
     case three = 3
 
@@ -788,12 +789,12 @@ enum ResolutionScale: Int, CaseIterable, Identifiable {
     }
 
     var title: String {
-        "\(rawValue)x"
+        "\(environmentValue)x"
     }
 
     /// XEMU_IOS_METAL_SCALE
     var environmentValue: String {
-        String(rawValue)
+        self == .oneAndHalf ? "1.5" : String(rawValue)
     }
 }
 

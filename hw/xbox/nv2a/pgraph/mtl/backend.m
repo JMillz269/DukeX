@@ -95,17 +95,17 @@ static NSString *const shader_source =
       * Resolution scaling: each destination pixel takes one source pixel,
       * at (x * mul + offset) / div.
       */
-     "struct Resample { uint mul; uint offset; uint div; };\n"
+     "struct Resample { uint mul; uint add; uint div; };\n"
      "fragment float4 resample_fs(VSOut in [[stage_in]],\n"
      "                            texture2d<float> image [[texture(0)]],\n"
      "                            constant Resample &r [[buffer(0)]]) {\n"
-     "    uint2 at = (uint2(in.position.xy) * r.mul + r.offset) / r.div;\n"
+     "    uint2 at = (uint2(in.position.xy) * r.mul + r.add) / r.div;\n"
      "    return image.read(at);\n"
      "}\n"
      "fragment uint4 resample_u32_fs(VSOut in [[stage_in]],\n"
      "                               texture2d<uint> image [[texture(0)]],\n"
      "                               constant Resample &r [[buffer(0)]]) {\n"
-     "    uint2 at = (uint2(in.position.xy) * r.mul + r.offset) / r.div;\n"
+     "    uint2 at = (uint2(in.position.xy) * r.mul + r.add) / r.div;\n"
      "    return image.read(at);\n"
      "}\n"
      /* On-screen controls: premultiplied artwork with an opacity */
@@ -162,7 +162,7 @@ static NSString *const shader_source =
       */
      "struct OverlayParams {\n"
      "    float2 in_pos; float2 out_pos; float2 out_size; float2 scale;\n"
-     "    float4 key; float4 key_levels; uint color_key; uint frame_scale;\n"
+     "    float4 key; float4 key_levels; uint color_key; float frame_scale;\n"
      "};\n"
      "fragment float4 display_overlay_fs(VSOut in [[stage_in]],\n"
      "        texture2d<float> image [[texture(0)]],\n"
@@ -173,7 +173,7 @@ static NSString *const shader_source =
      "    float3 color = image.sample(s, in.uv).rgb;\n"
      "    float2 screen = in.uv * size;\n"
      /* The overlay is placed in guest pixels */
-     "    float2 rel = screen / float(p.frame_scale) - p.out_pos;\n"
+     "    float2 rel = screen / p.frame_scale - p.out_pos;\n"
      "    if (any(rel < 0.0) || any(rel > p.out_size)) {\n"
      "        return float4(color, 1.0);\n"
      "    }\n"
@@ -217,12 +217,22 @@ struct MtlSampler {
     id<MTLSamplerState> state;
 };
 
+/*
+ * A guest pixel position or size in texture pixels. Rounding both edges of a
+ * rectangle down keeps neighbouring rectangles edge to edge.
+ */
+static inline unsigned int scaled(unsigned int guest, unsigned int half_scale)
+{
+    return guest * half_scale / 2;
+}
+
 struct MtlImage {
     id<MTLTexture> texture;
     id<MTLTexture> stencil; /* View of a depth image's stencil plane */
     MtlImageFormat format;
     unsigned int width, height; /* In guest pixels */
-    unsigned int scale;         /* Texture pixels per guest pixel, each way */
+    /* Texture pixels per two guest pixels, each way (2: 1x, 3: 1.5x) */
+    unsigned int half_scale;
     /*
      * A whole depth/stencil clear not encoded yet (fold_clears): the next
      * draw pass on the image clears it in its load action instead of a
@@ -374,7 +384,7 @@ struct MtlBackend {
     id<MTLRenderPipelineState> fxaa_pipeline;
     id<MTLTexture> fxaa_texture; /* For presents without a late copy */
     /* Resolution scaling */
-    unsigned int scale;
+    unsigned int half_scale; /* Of new render targets */
     id<MTLRenderPipelineState> resample_pipelines[MTL_IMAGE_YUY2];
     id<MTLTexture> resample_textures[MTL_IMAGE_YUY2]; /* At guest size */
     id<MTLDepthStencilState> depth_fill_states[4];
@@ -1365,17 +1375,18 @@ void mtl_backend_destroy(MtlBackend *backend)
 
 static MtlImage *new_image(MtlBackend *backend, MtlImageFormat format,
                            unsigned int width, unsigned int height,
-                           unsigned int scale)
+                           unsigned int half_scale)
 {
-    if (width > MAX_TEXTURE_SIZE / scale || height > MAX_TEXTURE_SIZE / scale) {
+    if (width > MAX_TEXTURE_SIZE * 2 / half_scale ||
+        height > MAX_TEXTURE_SIZE * 2 / half_scale) {
         return NULL;
     }
 
     @autoreleasepool {
         MTLTextureDescriptor *desc = [MTLTextureDescriptor
             texture2DDescriptorWithPixelFormat:pixel_format(format)
-                                         width:width * scale
-                                        height:height * scale
+                                         width:scaled(width, half_scale)
+                                        height:scaled(height, half_scale)
                                      mipmapped:NO];
         desc.storageMode = MTLStorageModePrivate;
         desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
@@ -1397,7 +1408,7 @@ static MtlImage *new_image(MtlBackend *backend, MtlImageFormat format,
         image->format = format;
         image->width = width;
         image->height = height;
-        image->scale = scale;
+        image->half_scale = half_scale;
 
         if (format == MTL_IMAGE_DEPTH_STENCIL) {
             image->stencil = [texture
@@ -1422,21 +1433,22 @@ static MtlImage *new_image(MtlBackend *backend, MtlImageFormat format,
     }
 }
 
-void mtl_backend_set_scale(MtlBackend *backend, unsigned int scale)
+void mtl_backend_set_scale(MtlBackend *backend, unsigned int half_scale)
 {
-    backend->scale = MAX(scale, 1);
+    backend->half_scale = MAX(half_scale, 2);
 }
 
 MtlImage *mtl_image_create(MtlBackend *backend, MtlImageFormat format,
                            unsigned int width, unsigned int height)
 {
-    return new_image(backend, format, width, height, 1);
+    return new_image(backend, format, width, height, 2);
 }
 
 MtlImage *mtl_target_create(MtlBackend *backend, MtlImageFormat format,
                             unsigned int width, unsigned int height)
 {
-    return new_image(backend, format, width, height, MAX(backend->scale, 1));
+    return new_image(backend, format, width, height,
+                     MAX(backend->half_scale, 2));
 }
 
 MtlImageFormat mtl_image_format(const MtlImage *image)
@@ -1482,8 +1494,10 @@ static id<MTLTexture> resample_texture(MtlBackend *backend,
 }
 
 /*
- * Copy between a scaled image and a texture at its guest size. Scaling down
- * takes the middle (rounded down) pixel of each block.
+ * Copy between a scaled image and a texture at its guest size. Scaling up
+ * takes the guest pixel under each texture pixel's centre; scaling down takes
+ * the pixel at the middle (rounded down) of each guest pixel, which scaling up
+ * gave that guest pixel's value.
  */
 static bool resample(MtlBackend *backend, id<MTLTexture> dst,
                      id<MTLTexture> src, const MtlImage *image, bool up)
@@ -1500,10 +1514,11 @@ static bool resample(MtlBackend *backend, id<MTLTexture> dst,
         return false;
     }
 
-    struct { uint32_t mul, offset, div; } params = {
-        up ? 1 : image->scale,
-        up ? 0 : (image->scale - 1) / 2,
-        up ? image->scale : 1,
+    unsigned int hs = image->half_scale;
+    struct { uint32_t mul, add, div; } params = {
+        up ? 2 : 2 * hs,
+        up ? 1 : hs - 1,
+        up ? hs : 4,
     };
     MTLRenderPassDescriptor *pass =
         [MTLRenderPassDescriptor renderPassDescriptor];
@@ -1528,7 +1543,7 @@ static bool resample(MtlBackend *backend, id<MTLTexture> dst,
 static void load_from_buffer(MtlBackend *backend, MtlImage *image,
                              id<MTLBuffer> buffer, size_t offset, size_t pitch)
 {
-    id<MTLTexture> to = image->scale == 1 ?
+    id<MTLTexture> to = image->half_scale == 2 ?
                             image->texture : resample_texture(backend, image);
     if (!to) {
         return;
@@ -1547,7 +1562,7 @@ static void load_from_buffer(MtlBackend *backend, MtlImage *image,
            destinationLevel:0
           destinationOrigin:MTLOriginMake(0, 0, 0)];
     [blit endEncoding];
-    if (image->scale > 1) {
+    if (image->half_scale > 2) {
         resample(backend, image->texture, to, image, true);
     }
 }
@@ -1558,7 +1573,7 @@ static void store_to_buffer(MtlBackend *backend, MtlImage *image,
 {
     id<MTLTexture> from = image->texture;
 
-    if (image->scale > 1) {
+    if (image->half_scale > 2) {
         from = resample_texture(backend, image);
         if (!resample(backend, from, image->texture, image, false)) {
             return;
@@ -1666,8 +1681,12 @@ void mtl_image_clear(MtlBackend *backend, MtlImage *image, unsigned int x,
         id<MTLRenderPipelineState> pipeline =
             whole ? nil : fill_pipeline(backend, image->format, channels);
         if (pipeline) {
-            unsigned int s = image->scale;
-            MTLScissorRect scissor = { x * s, y * s, width * s, height * s };
+            unsigned int s = image->half_scale;
+            MTLScissorRect scissor = {
+                scaled(x, s), scaled(y, s),
+                scaled(x + width, s) - scaled(x, s),
+                scaled(y + height, s) - scaled(y, s),
+            };
             [encoder setRenderPipelineState:pipeline];
             [encoder setScissorRect:scissor];
             [encoder setFragmentBytes:rgba length:4 * sizeof(float) atIndex:0];
@@ -1821,8 +1840,12 @@ void mtl_image_clear_depth(MtlBackend *backend, MtlImage *image,
         prof_begin(backend, pass, PASS_DEPTH_CLEAR);
         id<MTLRenderCommandEncoder> encoder =
             [open_commands(backend) renderCommandEncoderWithDescriptor:pass];
-        unsigned int s = image->scale;
-        MTLScissorRect scissor = { x * s, y * s, width * s, height * s };
+        unsigned int s = image->half_scale;
+        MTLScissorRect scissor = {
+            scaled(x, s), scaled(y, s),
+            scaled(x + width, s) - scaled(x, s),
+            scaled(y + height, s) - scaled(y, s),
+        };
         [encoder setRenderPipelineState:backend->depth_fill_pipeline];
         [encoder setDepthStencilState:backend->depth_fill_states[which]];
         [encoder setStencilReferenceValue:stencil];
@@ -2212,13 +2235,18 @@ void mtl_draw(MtlBackend *backend, const MtlDraw *draw)
                                    offset:0];
         }
 
-        unsigned int s = draw->color ? draw->color->scale : draw->depth->scale;
-        MTLViewport viewport = { 0, 0, draw->viewport_width * s,
-                                 draw->viewport_height * s, 0, 1 };
+        unsigned int s = draw->color ? draw->color->half_scale :
+                                       draw->depth->half_scale;
+        MTLViewport viewport = { 0, 0, draw->viewport_width * s / 2.0,
+                                 draw->viewport_height * s / 2.0, 0, 1 };
         [pass setViewport:viewport];
-        MTLScissorRect scissor = { draw->scissor_x * s, draw->scissor_y * s,
-                                   draw->scissor_width * s,
-                                   draw->scissor_height * s };
+        MTLScissorRect scissor = {
+            scaled(draw->scissor_x, s), scaled(draw->scissor_y, s),
+            scaled(draw->scissor_x + draw->scissor_width, s) -
+                scaled(draw->scissor_x, s),
+            scaled(draw->scissor_y + draw->scissor_height, s) -
+                scaled(draw->scissor_y, s),
+        };
         [pass setScissorRect:scissor];
         [pass setCullMode:draw->cull == 1 ? MTLCullModeFront :
                           draw->cull == 2 ? MTLCullModeBack :
@@ -2548,7 +2576,7 @@ bool mtl_texture_copy_from_image(MtlBackend *backend, MtlTexture *dst,
             MAX(to.height >> level, 1) != src->height) {
             return false;
         }
-        if (src->scale > 1) {
+        if (src->half_scale > 2) {
             id<MTLTexture> small = resample_texture(backend, src);
             if (!resample(backend, small, from, src, false)) {
                 return false;
@@ -2754,7 +2782,7 @@ typedef struct OverlayParams {
     float in_pos[2], out_pos[2], out_size[2], scale[2];
     float key[4], key_levels[4];
     uint32_t color_key;
-    uint32_t frame_scale;
+    float frame_scale;
     uint32_t pad[2];
 } OverlayParams;
 
@@ -2873,7 +2901,7 @@ bool mtl_backend_present_drawable(MtlBackend *backend, void *handle,
                                     overlay->key_levels[1],
                                     overlay->key_levels[2], 0 },
                     .color_key = overlay->color_key,
-                    .frame_scale = image->scale,
+                    .frame_scale = image->half_scale / 2.0f,
                 };
                 [encoder setRenderPipelineState:backend->overlay_pipeline];
                 [encoder setFragmentTexture:overlay->video->texture atIndex:1];

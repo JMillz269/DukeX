@@ -55,6 +55,7 @@ typedef struct ProgrammableVshState {
 
 typedef struct {
     unsigned int surface_scale_factor;  // FIXME: Remove
+    bool surface_scale_halved;
 
     uint16_t compressed_attrs;
     uint16_t uniform_attrs;

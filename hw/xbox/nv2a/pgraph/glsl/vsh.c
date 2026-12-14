@@ -136,6 +136,7 @@ void pgraph_glsl_set_vsh_state(PGRAPHState *pg, VshState *vsh)
     assert(vertex_program || fixed_function);
 
     vsh->surface_scale_factor = pg->surface_scale_factor; // FIXME
+    vsh->surface_scale_halved = pg->surface_scale_halved;
 
     vsh->compressed_attrs = pg->compressed_attrs;
     vsh->uniform_attrs = pg->uniform_attrs;
@@ -330,10 +331,11 @@ MString *pgraph_glsl_gen_vsh(const VshState *state, GenVshGlslOptions opts)
             VSH_VERSION_XVS, (uint32_t *)state->programmable.program_data,
             state->programmable.program_length, header, body);
         if (!state->point_params_enable) {
-            mstring_append_fmt(body, "  oPts.x = %f * %d;\n",
+            mstring_append_fmt(body, "  oPts.x = %f * %f;\n",
                                state->point_size <= 0.f ? 1.f :
                                                           state->point_size,
-                               state->surface_scale_factor);
+                               state->surface_scale_factor /
+                                   (state->surface_scale_halved ? 2.f : 1.f));
         }
     }
 
