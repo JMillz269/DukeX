@@ -240,7 +240,9 @@ static void download_depth(NV2AState *d, MtlDepthSurface *depth, bool wait)
         depth->writeback = NULL;
     }
     if (!depth->writeback) {
-        depth->writeback = mtl_target_create(r->backend, format, width, height);
+        depth->writeback = mtl_target_create_scaled(
+            r->backend, format, width, height,
+            mtl_image_half_scale(depth->image));
         if (!depth->writeback) {
             return;
         }
@@ -629,6 +631,27 @@ static bool target_size(PGRAPHState *pg, unsigned int *width,
            *height <= MAX_SURFACE_DIMENSION;
 }
 
+/*
+ * Resolution scale of a new render target, in half steps.
+ *
+ * Small swizzled targets stay at guest size. They are the buffers of glow and
+ * blur passes, which draw quads placed for guest pixel centres: scaled, the
+ * first row and column fall outside the quad, keep old contents, and later
+ * passes stretch those along the screen edges.
+ */
+#define MAX_UNSCALED_DIMENSION 256
+
+static unsigned int target_half_scale(PGRAPHState *pg, bool swizzled,
+                                      unsigned int width, unsigned int height)
+{
+    if (swizzled && width <= MAX_UNSCALED_DIMENSION &&
+        height <= MAX_UNSCALED_DIMENSION) {
+        return 2;
+    }
+    return pg->surface_scale_halved ? pg->surface_scale_factor :
+                                      pg->surface_scale_factor * 2;
+}
+
 /* Find or create the surface for the current color render target. */
 static MtlSurface *color_surface(NV2AState *d, bool discarding)
 {
@@ -662,8 +685,10 @@ static MtlSurface *color_surface(NV2AState *d, bool discarding)
         return NULL;
     }
 
+    unsigned int half_scale = target_half_scale(pg, swizzled, width, height);
     MtlSurface *surface = pgraph_mtl_surface_get(d, addr);
     if (surface) {
+        bool same_scale = mtl_image_half_scale(surface->image) == half_scale;
         /* A swizzled layout depends on the exact size */
         if (surface->format == format && surface->swizzled == swizzled &&
             surface->pitch == pitch &&
@@ -678,7 +703,7 @@ static MtlSurface *color_surface(NV2AState *d, bool discarding)
          */
         if (surface->format == format && surface->swizzled != swizzled &&
             surface->width == width && surface->height == height &&
-            surface->pitch == pitch &&
+            surface->pitch == pitch && same_scale &&
             (discarding || (surface->uniform && !surface->upload_pending))) {
             surface->swizzled = swizzled;
             r->surface_generation++;
@@ -693,7 +718,8 @@ static MtlSurface *color_surface(NV2AState *d, bool discarding)
         evict_surface(d, surface);
     }
 
-    MtlImage *image = mtl_target_create(r->backend, format, width, height);
+    MtlImage *image = mtl_target_create_scaled(r->backend, format, width,
+                                               height, half_scale);
     if (!image) {
         return NULL;
     }
@@ -730,9 +756,10 @@ static MtlSurface *color_surface(NV2AState *d, bool discarding)
             qemu_get_cpu(0), d->vram, addr, size, &surface_access_callback, d);
     }
 
-    pgraph_mtl_note(r, "color target %08x %ux%u pitch %u bpp %u%s",
+    pgraph_mtl_note(r, "color target %08x %ux%u pitch %u bpp %u%s%s",
                     (unsigned)addr, width, height, pitch, bpp,
-                    swizzled ? " swizzled" : "");
+                    swizzled ? " swizzled" : "",
+                    half_scale == 2 ? "" : " scaled");
 
     QTAILQ_INSERT_HEAD(&r->surfaces, surface, entry);
     r->num_surfaces++;
@@ -776,9 +803,12 @@ static MtlDepthSurface *depth_surface(NV2AState *d, unsigned int width,
         }
     }
 
+    unsigned int half_scale = target_half_scale(pg, swizzled, width, height);
+
     /* A swizzled layout depends on the exact size */
     if (surface &&
-        (surface->width < width || surface->height < height ||
+        (mtl_image_half_scale(surface->image) != half_scale ||
+         surface->width < width || surface->height < height ||
          (swizzled && (surface->width != width ||
                        surface->height != height)))) {
         remove_depth_surface(d, surface);
@@ -786,8 +816,8 @@ static MtlDepthSurface *depth_surface(NV2AState *d, unsigned int width,
     }
 
     if (!surface) {
-        MtlImage *image = mtl_target_create(r->backend, MTL_IMAGE_DEPTH_STENCIL,
-                                            width, height);
+        MtlImage *image = mtl_target_create_scaled(
+            r->backend, MTL_IMAGE_DEPTH_STENCIL, width, height, half_scale);
         if (!image) {
             return NULL;
         }

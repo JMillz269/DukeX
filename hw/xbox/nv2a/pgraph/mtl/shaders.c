@@ -611,6 +611,7 @@ static void copy_uniforms(uint8_t *dst, const MtlGuestShader *shader,
 
 /* Each buffer must hold its shader's uniform_size bytes. */
 void pgraph_mtl_write_uniforms(PGRAPHState *pg, const MtlProgram *program,
+                               unsigned int target_half_scale,
                                uint8_t *vertex, uint8_t *fragment)
 {
     if (program->vsh->layout.uniform_size) {
@@ -632,8 +633,16 @@ void pgraph_mtl_write_uniforms(PGRAPHState *pg, const MtlProgram *program,
         for (int i = 0; i < 4; i++) {
             const MtlTextureSlot *slot =
                 &pg->mtl_renderer_state->texture_slots[i];
-            values.texScale[i] = slot->surface || slot->depth ?
-                                     pgraph_surface_scale(pg) : 1.0f;
+            const MtlImage *image = slot->surface ? slot->surface->image :
+                                    slot->depth ? slot->depth->image : NULL;
+            values.texScale[i] =
+                image ? mtl_image_half_scale(image) / 2.0f : 1.0f;
+        }
+        /* The generator assumed the global scale; this target may differ */
+        if (program->psh->locs[PshUniform_surfaceScale] != -1) {
+            float ratio = target_half_scale / 2.0f / pgraph_surface_scale(pg);
+            values.surfaceScale[0][0] *= ratio;
+            values.surfaceScale[0][1] *= ratio;
         }
         memset(fragment, 0, program->psh->layout.uniform_size);
         copy_uniforms(fragment, program->psh, PshUniformInfo, &values,

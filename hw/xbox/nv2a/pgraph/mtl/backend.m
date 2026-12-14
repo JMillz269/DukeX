@@ -1451,6 +1451,18 @@ MtlImage *mtl_target_create(MtlBackend *backend, MtlImageFormat format,
                      MAX(backend->half_scale, 2));
 }
 
+MtlImage *mtl_target_create_scaled(MtlBackend *backend, MtlImageFormat format,
+                                   unsigned int width, unsigned int height,
+                                   unsigned int half_scale)
+{
+    return new_image(backend, format, width, height, MAX(half_scale, 2));
+}
+
+unsigned int mtl_image_half_scale(const MtlImage *image)
+{
+    return image->half_scale;
+}
+
 MtlImageFormat mtl_image_format(const MtlImage *image)
 {
     return image->format;

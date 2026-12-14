@@ -1032,14 +1032,18 @@ static MtlTexture *surface_texture(NV2AState *d, MtlTextureSlot *slot,
     }
 
     /* Metal cannot sample the image being drawn to, so sample a copy */
-    if (!slot->copy || slot->copy_width != surface->width ||
+    if (!slot->copy ||
+        mtl_image_half_scale(slot->copy) !=
+            mtl_image_half_scale(surface->image) ||
+        slot->copy_width != surface->width ||
         slot->copy_height != surface->height ||
         slot->copy_format != surface->format) {
         mtl_texture_destroy(slot->view);
         slot->view = NULL;
         mtl_image_destroy(slot->copy);
-        slot->copy = mtl_target_create(r->backend, surface->format,
-                                       surface->width, surface->height);
+        slot->copy = mtl_target_create_scaled(
+            r->backend, surface->format, surface->width, surface->height,
+            mtl_image_half_scale(surface->image));
         slot->copy_width = surface->width;
         slot->copy_height = surface->height;
         slot->copy_format = surface->format;
@@ -1074,8 +1078,9 @@ static MtlTexture *depth_texture(NV2AState *d, MtlTextureSlot *slot)
 
     depth->frame_time = d->pgraph.frame_time;
     if (!depth->packed[pack]) {
-        depth->packed[pack] = mtl_target_create(
-            r->backend, pack_formats[pack], depth->width, depth->height);
+        depth->packed[pack] = mtl_target_create_scaled(
+            r->backend, pack_formats[pack], depth->width, depth->height,
+            mtl_image_half_scale(depth->image));
         if (!depth->packed[pack]) {
             return NULL;
         }

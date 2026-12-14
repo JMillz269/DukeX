@@ -69,8 +69,14 @@ MtlImage *mtl_image_create(MtlBackend *backend, MtlImageFormat format,
  */
 MtlImage *mtl_target_create(MtlBackend *backend, MtlImageFormat format,
                             unsigned int width, unsigned int height);
+/* The same, at a given scale in half steps */
+MtlImage *mtl_target_create_scaled(MtlBackend *backend, MtlImageFormat format,
+                                   unsigned int width, unsigned int height,
+                                   unsigned int half_scale);
 void mtl_image_destroy(MtlImage *image);
 MtlImageFormat mtl_image_format(const MtlImage *image);
+/* The scale an image was made with, in half steps: 2 is guest size */
+unsigned int mtl_image_half_scale(const MtlImage *image);
 
 /*
  * Copy between video memory and an image. Both are queued, in order with all

@@ -818,13 +818,17 @@ static void collect_query_results(PGRAPHMtlState *r)
                                     r->query_counts_buf);
 
     for (unsigned int i = 0; i < n; i++) {
+        uint64_t count = r->query_counts_buf[i];
+        /* Reports divide by the scale: bring guest-size counts up to it */
+        if (r->query_segments_buf[i] & 1) {
+            count = count * r->half_scale * r->half_scale / 4;
+        }
         if (r->reports->len) {
-            MtlQueryResult result = { r->query_segments_buf[i],
-                                      r->query_counts_buf[i] };
+            MtlQueryResult result = { r->query_segments_buf[i], count };
             g_array_append_val(r->query_results, result);
         } else {
             /* Every later report covers these */
-            r->zpass_count += r->query_counts_buf[i];
+            r->zpass_count += count;
         }
     }
 }
@@ -1132,7 +1136,7 @@ static void pgraph_mtl_init(NV2AState *d, Error **errp)
     r->query_results = g_array_new(false, false, sizeof(MtlQueryResult));
     r->query_segments_buf = g_new(uint32_t, MTL_MAX_QUERIES);
     r->query_counts_buf = g_new(uint64_t, MTL_MAX_QUERIES);
-    r->next_query_segment = 1;
+    r->next_query_segment = 2;
     const char *queries = getenv("XEMU_IOS_METAL_QUERIES");
     r->queries = !queries || strcmp(queries, "0");
     const char *async_reports = getenv("XEMU_IOS_METAL_ASYNC_REPORTS");
@@ -1176,6 +1180,7 @@ static void pgraph_mtl_init(NV2AState *d, Error **errp)
     pg->surface_scale_halved = halves & 1;
     pg->surface_scale_factor = halves & 1 ? halves : halves / 2;
     mtl_backend_set_scale(backend, halves);
+    r->half_scale = MAX(halves, 2);
     fprintf(stderr, "xemu_ios: metal: resolution scale %gx\n",
             pgraph_surface_scale(pg));
     const char *fxaa_env = getenv("XEMU_IOS_METAL_FXAA");

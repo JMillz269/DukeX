@@ -288,6 +288,7 @@ struct PGRAPHMtlState {
     bool queries; /* Off: every report reads 0 (XEMU_IOS_METAL_QUERIES=0) */
     uint32_t query_segment; /* Of the draws being counted; 0 if not counting */
     uint32_t next_query_segment;
+    unsigned int half_scale; /* The resolution scale, in half steps */
     bool new_query_needed;
     GArray *reports;       /* MtlReport, in order */
     GArray *query_results; /* MtlQueryResult, read back, in segment order */
@@ -345,6 +346,7 @@ void pgraph_mtl_init_shaders(PGRAPHState *pg);
 void pgraph_mtl_finalize_shaders(PGRAPHState *pg);
 MtlProgram *pgraph_mtl_get_program(PGRAPHState *pg);
 void pgraph_mtl_write_uniforms(PGRAPHState *pg, const MtlProgram *program,
+                               unsigned int target_half_scale,
                                uint8_t *vertex, uint8_t *fragment);
 void pgraph_mtl_log_shader_failure(PGRAPHMtlState *r, const char *what,
                                    const char *error, const char *glsl,

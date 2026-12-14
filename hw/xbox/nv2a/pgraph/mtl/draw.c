@@ -731,6 +731,9 @@ static DrawResult draw_current(NV2AState *d)
     out.viewport_width = width;
     out.viewport_height = height;
 
+    unsigned int half_scale =
+        mtl_image_half_scale(color ? color->image : depth);
+
     MtlProgram *program = pgraph_mtl_get_program(pg);
     if (!pgraph_mtl_program_ready(program)) {
         return DRAW_WAITING;
@@ -773,7 +776,7 @@ static DrawResult draw_current(NV2AState *d)
         r->stats.offset_draws++;
         if (pgraph_glsl_host_depth_only()) {
             /* Depth changes less per pixel on a scaled target */
-            out.depth_slope = offset_factor * pgraph_surface_scale(pg);
+            out.depth_slope = offset_factor * (half_scale / 2.0f);
         }
         pgraph_mtl_note(r, "polygon offset bias %g factor %g, %s depth",
                         offset_bias, offset_factor,
@@ -785,8 +788,12 @@ static DrawResult draw_current(NV2AState *d)
 
     /* Everything that may wait for the GPU comes before the reservation */
     if (pg->zpass_pixel_count_enable && !pg->clearing && r->queries) {
-        if (!r->query_segment || r->new_query_needed) {
-            r->query_segment = r->next_query_segment++;
+        /* The low bit marks draws into a target left at guest size */
+        uint32_t unscaled = half_scale == 2 && r->half_scale > 2;
+        if (!r->query_segment || r->new_query_needed ||
+            (r->query_segment & 1) != unscaled) {
+            r->query_segment = r->next_query_segment | unscaled;
+            r->next_query_segment += 2;
             r->new_query_needed = false;
         }
         out.query = r->query_segment;
@@ -850,7 +857,8 @@ static DrawResult draw_current(NV2AState *d)
                                            &out.fragment_uniforms);
         out.has_fragment_uniforms = true;
     }
-    pgraph_mtl_write_uniforms(pg, program, vertex_uniforms, fragment_uniforms);
+    pgraph_mtl_write_uniforms(pg, program, half_scale, vertex_uniforms,
+                              fragment_uniforms);
 
     if (draw.num_indices) {
         uint32_t *indices =
