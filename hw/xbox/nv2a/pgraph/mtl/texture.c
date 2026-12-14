@@ -784,6 +784,7 @@ static void look_up(NV2AState *d, int i, MtlTextureSlot *slot)
     slot->surface = NULL;
     slot->composite_levels = 0;
     slot->depth = NULL;
+    slot->target_half_scale = 0;
     slot->aliased = false;
     slot->length = 0;
     slot->kind = MTL_SAMPLER_NONE;
@@ -845,6 +846,7 @@ static void look_up(NV2AState *d, int i, MtlTextureSlot *slot)
                              NV_PGRAPH_SHADOWCTL_SHADOW_ZFUNC));
             }
             slot->depth = depth;
+            slot->target_half_scale = mtl_image_half_scale(depth->image);
             slot->depth_pack = pack;
             memcpy(slot->swizzle, swizzle, sizeof(slot->swizzle));
             slot->kind = kind;
@@ -875,6 +877,7 @@ static void look_up(NV2AState *d, int i, MtlTextureSlot *slot)
 
     if (surface && s.levels == 1 && surface_matches(surface, &s, swizzle)) {
         slot->surface = surface;
+        slot->target_half_scale = mtl_image_half_scale(surface->image);
         memcpy(slot->swizzle, swizzle, sizeof(slot->swizzle));
         slot->kind = kind;
         return;

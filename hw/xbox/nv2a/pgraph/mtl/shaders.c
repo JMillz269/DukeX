@@ -651,10 +651,8 @@ void pgraph_mtl_write_uniforms(PGRAPHState *pg, const MtlProgram *program,
         for (int i = 0; i < 4; i++) {
             const MtlTextureSlot *slot =
                 &pg->mtl_renderer_state->texture_slots[i];
-            const MtlImage *image = slot->surface ? slot->surface->image :
-                                    slot->depth ? slot->depth->image : NULL;
-            values.texScale[i] =
-                image ? mtl_image_half_scale(image) / 2.0f : 1.0f;
+            values.texScale[i] = slot->target_half_scale ?
+                                     slot->target_half_scale / 2.0f : 1.0f;
         }
         /* The generator assumed the global scale; this target may differ */
         if (program->psh->locs[PshUniform_surfaceScale] != -1) {

@@ -126,6 +126,11 @@ typedef struct MtlTextureSlot {
     unsigned int composite_levels;
     MtlSurface *surface;     /* a render target */
     MtlDepthSurface *depth;  /* or a depth buffer */
+    /*
+     * The scale of that render target, 0 if neither. Kept by value: a stage
+     * the current draw does not use can outlive its surface.
+     */
+    uint8_t target_half_scale;
     uint8_t depth_pack;      /* MtlDepthPack */
     bool aliased;            /* A depth buffer shares the address */
     uint8_t swizzle[4];
