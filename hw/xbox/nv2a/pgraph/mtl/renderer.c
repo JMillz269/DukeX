@@ -217,9 +217,11 @@ static void pgraph_mtl_log_stats(PGRAPHMtlState *r)
 
     fprintf(stderr,
             "xemu_ios: metal: shader_cache: hits=%u misses=%u "
-            "translate=%.0fms compile=%.0fms\n",
+            "translate=%.0fms compile=%.0fms direct=%u direct_failed=%u "
+            "total_direct_failed=%u\n",
             s->cache_hits, s->cache_misses, s->translate_us / 1000.0,
-            s->compile_us / 1000.0);
+            s->compile_us / 1000.0, s->direct_shaders, s->direct_failed,
+            r->total_direct_failed);
 
     memset(s, 0, sizeof(*s));
     memset(&r->hud_base, 0, sizeof(r->hud_base));

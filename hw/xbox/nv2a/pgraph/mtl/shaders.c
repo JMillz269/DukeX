@@ -43,6 +43,9 @@ typedef struct CompileJob {
     bool fragment;
     char *glsl;
     char *path; /* Disk cache file, or NULL */
+    /* MSL written without translation, tried before glsl, or NULL */
+    char *direct;
+    MtlShaderLayout direct_layout;
 
     /* JOB_PIPELINE */
     MtlPipelineSlot *slot;
@@ -54,6 +57,7 @@ typedef struct CompileJob {
     int64_t translate_us, compile_us, pipeline_us;
     char *msl;
     char *error;
+    char *direct_error; /* direct did not compile; glsl was used */
 } CompileJob;
 
 #define MAX_COMPILER_THREADS 4
@@ -109,6 +113,12 @@ void pgraph_mtl_init_shaders(PGRAPHState *pg)
                                               destroy_guest_shader);
     r->fragment_shaders = g_hash_table_new_full(g_str_hash, g_str_equal,
                                                 g_free, destroy_guest_shader);
+
+    const char *direct = getenv("XEMU_IOS_METAL_DIRECT_MSL");
+    r->direct_psh = direct && !strcmp(direct, "1");
+    fprintf(stderr, "xemu_ios: metal: pixel shaders %s\n",
+            r->direct_psh ? "written as MSL directly" :
+                            "translated through SPIR-V");
 
     const char *async = getenv("XEMU_IOS_ASYNC_SHADERS");
     if (!async || strcmp(async, "0")) {
@@ -197,25 +207,46 @@ static void run_shader_job(CompileJob *job)
 {
     MtlGuestShader *entry = job->entry;
 
-    int64_t start = g_get_monotonic_time();
-    job->msl = pgraph_mtl_translate_glsl(job->fragment, job->glsl,
-                                         MTL_FIRST_TEXTURE_INDEX,
-                                         &entry->layout, &job->error);
-    job->translate_us = g_get_monotonic_time() - start;
+    int64_t start;
 
-    if (job->msl) {
+    if (job->direct) {
         char message[1024] = "";
+        entry->layout = job->direct_layout;
         start = g_get_monotonic_time();
-        entry->shader = mtl_shader_create(job->backend, job->msl, message,
+        entry->shader = mtl_shader_create(job->backend, job->direct, message,
                                           sizeof(message));
         job->compile_us = g_get_monotonic_time() - start;
         if (!entry->shader) {
-            job->error = g_strdup(message);
+            job->direct_error = g_strdup(message);
+        }
+    }
+
+    if (!entry->shader) {
+        start = g_get_monotonic_time();
+        job->msl = pgraph_mtl_translate_glsl(job->fragment, job->glsl,
+                                             MTL_FIRST_TEXTURE_INDEX,
+                                             &entry->layout, &job->error);
+        job->translate_us = g_get_monotonic_time() - start;
+
+        if (job->msl) {
+            char message[1024] = "";
+            start = g_get_monotonic_time();
+            entry->shader = mtl_shader_create(job->backend, job->msl, message,
+                                              sizeof(message));
+            job->compile_us += g_get_monotonic_time() - start;
+            if (!entry->shader) {
+                job->error = g_strdup(message);
+            }
         }
     }
     if (entry->shader) {
-        if (job->path) {
-            pgraph_mtl_cache_store(job->path, &entry->layout, job->msl);
+        /*
+         * A fallback is not stored: it is tried, and reported, again next
+         * time.
+         */
+        if (job->path && !job->direct_error) {
+            pgraph_mtl_cache_store(job->path, &entry->layout,
+                                   job->msl ? job->msl : job->direct);
         }
         set_locs(entry, job->fragment);
     }
@@ -248,6 +279,15 @@ static void finish_job(PGRAPHMtlState *r, CompileJob *job)
             r->stats.shader_us += job->translate_us + job->compile_us;
         }
         r->stats.cache_misses++;
+        if (job->direct_error) {
+            r->stats.direct_failed++;
+            r->total_direct_failed++;
+            pgraph_mtl_log_shader_failure(r, "direct MSL (using SPIR-V)",
+                                          job->direct_error, job->glsl,
+                                          job->direct);
+        } else if (job->direct) {
+            r->stats.direct_shaders++;
+        }
         if (job->entry->shader) {
             if (job->fragment) {
                 r->stats.fragment_shaders++;
@@ -276,6 +316,8 @@ static void finish_job(PGRAPHMtlState *r, CompileJob *job)
     g_free(job->path);
     g_free(job->msl);
     g_free(job->error);
+    g_free(job->direct);
+    g_free(job->direct_error);
     g_free(job);
 }
 
@@ -379,27 +421,32 @@ static MtlShader *compile_msl(PGRAPHMtlState *r, const char *msl,
 }
 
 /*
+ * With direct, that MSL is what identifies the shader and code is only used if
+ * it does not compile.
+ *
  * Always returns an entry. A disk cache hit is built now (Metal compiles
  * those quickly); a miss is translated on the compiler thread if there is one,
  * and the entry is not ready until then. Its shader is NULL if it could not
  * be built.
  */
 static MtlGuestShader *get_shader(PGRAPHMtlState *r, bool fragment,
-                                  MString *code)
+                                  MString *code, const char *direct,
+                                  const MtlShaderLayout *direct_layout)
 {
     GHashTable *cache = fragment ? r->fragment_shaders : r->vertex_shaders;
     const char *glsl = mstring_get_str(code);
+    const char *key = direct ? direct : glsl;
 
-    MtlGuestShader *entry = g_hash_table_lookup(cache, glsl);
+    MtlGuestShader *entry = g_hash_table_lookup(cache, key);
     if (entry) {
         return entry;
     }
     entry = g_new0(MtlGuestShader, 1);
-    g_hash_table_insert(cache, g_strdup(glsl), entry);
+    g_hash_table_insert(cache, g_strdup(key), entry);
 
     char *path = r->shader_cache_dir ?
                      pgraph_mtl_cache_path(r->shader_cache_dir, fragment,
-                                           glsl) :
+                                           key) :
                      NULL;
 
     if (path) {
@@ -432,6 +479,10 @@ static MtlGuestShader *get_shader(PGRAPHMtlState *r, bool fragment,
     job->fragment = fragment;
     job->glsl = g_strdup(glsl);
     job->path = path;
+    if (direct) {
+        job->direct = g_strdup(direct);
+        job->direct_layout = *direct_layout;
+    }
 
     if (r->compiler) {
         job->async = true;
@@ -467,8 +518,15 @@ static void build_program(PGRAPHMtlState *r, MtlProgram *program)
     };
     MString *psh_code = pgraph_glsl_gen_psh(&program->state.psh, psh_opts);
 
-    program->vsh = get_shader(r, false, vsh_code);
-    program->psh = get_shader(r, true, psh_code);
+    MtlShaderLayout direct_layout;
+    g_autofree char *psh_direct = NULL;
+    if (r->direct_psh) {
+        psh_direct = pgraph_mtl_gen_psh_msl(&program->state.psh, psh_opts,
+                                            &direct_layout);
+    }
+
+    program->vsh = get_shader(r, false, vsh_code, NULL, NULL);
+    program->psh = get_shader(r, true, psh_code, psh_direct, &direct_layout);
 
     mstring_unref(vsh_code);
     mstring_unref(psh_code);

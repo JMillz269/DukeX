@@ -30,6 +30,7 @@
 #include "hw/xbox/nv2a/debug.h"
 #include "hw/xbox/nv2a/pgraph/pgraph.h"
 #include "psh.h"
+#include "psh-msl.h"
 
 DEF_UNIFORM_INFO_ARR(PshUniform, PSH_UNIFORM_DECL_X)
 
@@ -327,6 +328,8 @@ struct PixelShader {
 
     MString *varE, *varF;
     MString *code;
+    /* The entry point's texture parameters, in MSL */
+    MString *msl_params;
     int cur_stage;
 
     int num_var_refs;
@@ -895,7 +898,7 @@ static void apply_border_adjustment(const struct PixelShader *ps, MString *vars,
     mstring_append_fmt(
         vars,
         "vec3 t%dLogicalSize = vec3(%f, %f, %f);\n"
-        "%s.xyz = (%s.xyz * t%dLogicalSize + vec3(4, 4, 4)) * vec3(%f, %f, %f);\n",
+        "%s.xyz = (%s.xyz * t%dLogicalSize + vec3(4.0, 4.0, 4.0)) * vec3(%f, %f, %f);\n",
         i, ps->state->border_logical_size[i][0], ps->state->border_logical_size[i][1], ps->state->border_logical_size[i][2],
         var_name, var_name, i, ps->state->border_inv_real_size[i][0], ps->state->border_inv_real_size[i][1], ps->state->border_inv_real_size[i][2]);
 }
@@ -911,8 +914,8 @@ static void apply_convolution_filter(const struct PixelShader *ps, MString *vars
     mstring_append_fmt(vars,
         "vec4 t%d = vec4(0.0);\n"
         "for (int i = 0; i < 9; i++) {\n"
-        "    vec3 texCoordDelta = vec3(convolution3x3[i], 0);\n"
-        "    texCoordDelta.xy /= textureSize(texSamp%d, 0);\n"
+        "    vec3 texCoordDelta = vec3(convolution3x3[i], 0.0);\n"
+        "    texCoordDelta.xy /= vec2(textureSize(texSamp%d, 0));\n"
         "    t%d += textureProj(texSamp%d, %s(pT%d.xyw) + texCoordDelta) * gaussian3x3[i];\n"
         "}\n", tex, tex, tex, tex, tex_remap, tex);
 }
@@ -930,33 +933,151 @@ static void define_colorkey_comparator(MString *preflight)
     // clang-format on
 }
 
-static MString* psh_convert(struct PixelShader *ps)
+/*
+ * Kahan's algorithm for computing determinant using FMA for higher
+ * precision. See e.g.:
+ * Muller et al, "Handbook of Floating-Point Arithmetic", 2nd ed.
+ * or
+ * Claude-Pierre Jeannerod, Nicolas Louvet, and Jean-Michel Muller,
+ * Further analysis of Kahan's algorithm for the accurate
+ * computation of 2x2 determinants,
+ * Mathematics of Computation 82(284), October 2013.
+ */
+static const char psh_glsl_tables[] =
+    "float kahan_det(vec2 a, vec2 b) {\n"
+    "    precise float cd = a.y*b.x;\n"
+    "    precise float err = fma(-a.y, b.x, cd);\n"
+    "    precise float res = fma(a.x, b.y, -cd) + err;\n"
+    "    return res;\n"
+    "}\n"
+    "float area(vec2 a, vec2 b, vec2 c) {\n"
+    "    return kahan_det(b - a, c - a);\n"
+    "}\n"
+    "const float[9] gaussian3x3 = float[9](\n"
+    "    1.0/16.0, 2.0/16.0, 1.0/16.0,\n"
+    "    2.0/16.0, 4.0/16.0, 2.0/16.0,\n"
+    "    1.0/16.0, 2.0/16.0, 1.0/16.0);\n"
+    "const vec2[9] convolution3x3 = vec2[9](\n"
+    "    vec2(-1.0,-1.0),vec2(0.0,-1.0),vec2(1.0,-1.0),\n"
+    "    vec2(-1.0, 0.0),vec2(0.0, 0.0),vec2(1.0, 0.0),\n"
+    "    vec2(-1.0, 1.0),vec2(0.0, 1.0),vec2(1.0, 1.0));\n";
+
+static const char psh_msl_tables[] =
+    "float kahan_det(vec2 a, vec2 b) {\n"
+    "    float cd = psh_mul(a.y, b.x);\n"
+    "    float err = fma(-a.y, b.x, cd);\n"
+    "    float res = psh_add(fma(a.x, b.y, -cd), err);\n"
+    "    return res;\n"
+    "}\n"
+    "float area(vec2 a, vec2 b, vec2 c) {\n"
+    "    return kahan_det(b - a, c - a);\n"
+    "}\n"
+    "constant float gaussian3x3[9] = {\n"
+    "    1.0/16.0, 2.0/16.0, 1.0/16.0,\n"
+    "    2.0/16.0, 4.0/16.0, 2.0/16.0,\n"
+    "    1.0/16.0, 2.0/16.0, 1.0/16.0};\n"
+    "constant float2 convolution3x3[9] = {\n"
+    "    vec2(-1.0,-1.0),vec2(0.0,-1.0),vec2(1.0,-1.0),\n"
+    "    vec2(-1.0, 0.0),vec2(0.0, 0.0),vec2(1.0, 0.0),\n"
+    "    vec2(-1.0, 1.0),vec2(0.0, 1.0),vec2(1.0, 1.0)};\n";
+
+/* Varyings, in location order (see pgraph_glsl_get_vtx_header) */
+static const char *const psh_msl_inputs[] = {
+    "vtxD0", "vtxD1", "vtxB0", "vtxB1", "vtxFog", "vtxT0", "vtxT1",
+    "vtxT2", "vtxT3", "vtxPos0", "vtxPos1", "vtxPos2", "triMZ",
+};
+
+/* The uniforms, the inputs and the output of an MSL pixel shader */
+static void psh_append_msl_header(const struct PixelShader *ps, MString *out)
 {
-    MString *preflight = mstring_new();
-    pgraph_glsl_get_vtx_header(preflight, ps->opts.vulkan,
-                             ps->state->smooth_shading, true, false, false);
+    mstring_append(out, psh_msl_preamble);
 
-    if (ps->opts.vulkan) {
-        mstring_append_fmt(
-            preflight,
-            "layout(location = 0) out vec4 fragColor;\n"
-            "layout(binding = %d, std140) uniform PshUniforms {\n",
-            ps->opts.ubo_binding);
-    } else {
-        mstring_append_fmt(preflight,
-                           "layout(location = 0) out vec4 fragColor;\n");
-    }
-
-    const char *u = ps->opts.vulkan ? "" : "uniform ";
+    mstring_append(out, "struct PshUniforms {\n");
     for (int i = 0; i < ARRAY_SIZE(PshUniformInfo); i++) {
         const UniformInfo *info = &PshUniformInfo[i];
         const char *type_str = uniform_element_type_to_str[info->type];
         if (info->count == 1) {
-            mstring_append_fmt(preflight, "%s%s %s;\n", u, type_str,
-                               info->name);
+            mstring_append_fmt(out, "%s %s;\n", type_str, info->name);
         } else {
-            mstring_append_fmt(preflight, "%s%s %s[%zd];\n", u, type_str,
-                               info->name, info->count);
+            mstring_append_fmt(out, "%s %s[%zd];\n", type_str, info->name,
+                               info->count);
+        }
+    }
+    mstring_append(out, "};\n");
+    for (int i = 0; i < ARRAY_SIZE(PshUniformInfo); i++) {
+        mstring_append_fmt(out, "#define %s psh_u.%s\n",
+                           PshUniformInfo[i].name, PshUniformInfo[i].name);
+    }
+
+    /* Matched to the vertex shader's outputs by location */
+    mstring_append(out, "struct PshStage {\n");
+    for (int i = 0; i < ARRAY_SIZE(psh_msl_inputs); i++) {
+        bool flat = i >= 9 || (i < 4 && !ps->state->smooth_shading);
+        mstring_append_fmt(out, "%s %s [[user(locn%d)%s]];\n",
+                           i == 4 || i == 12 ? "float" : "float4",
+                           psh_msl_inputs[i], i, flat ? ", flat" : "");
+    }
+    mstring_append(out, "};\n"
+                        "struct PshOut {\n"
+                        "float4 fragColor [[color(0)]];\n"
+                        "};\n");
+}
+
+/* The entry point, up to where the GLSL and MSL bodies are the same */
+static void psh_append_msl_entry(const struct PixelShader *ps, MString *out)
+{
+    mstring_append_fmt(
+        out,
+        "fragment PshOut main0(PshStage stage [[stage_in]],\n"
+        "    constant PshUniforms &psh_u [[buffer(%d)]]%s,\n"
+        "    float4 gl_FragCoord [[position]],\n"
+        "    bool gl_FrontFacing [[front_facing]]%s)\n"
+        "{\n",
+        ps->opts.ubo_binding, mstring_get_str(ps->msl_params),
+        ps->state->point_sprite ?
+            ",\n    float2 gl_PointCoord [[point_coord]]" : "");
+    /* Only here: the parameters above have a [[texture(n)]] attribute */
+    mstring_append(out, "#define texture psh_texture\n"
+                        "#define discard discard_fragment()\n"
+                        "vec4 fragColor = vec4(0.0);\n");
+    for (int i = 0; i < ARRAY_SIZE(psh_msl_inputs); i++) {
+        mstring_append_fmt(out, "%s %s = stage.%s;\n",
+                           i == 4 || i == 12 ? "float" : "vec4",
+                           psh_msl_inputs[i], psh_msl_inputs[i]);
+    }
+}
+
+static MString* psh_convert(struct PixelShader *ps)
+{
+    MString *preflight = mstring_new();
+    if (ps->opts.msl) {
+        psh_append_msl_header(ps, preflight);
+    } else {
+        pgraph_glsl_get_vtx_header(preflight, ps->opts.vulkan,
+                                 ps->state->smooth_shading, true, false, false);
+
+        if (ps->opts.vulkan) {
+            mstring_append_fmt(
+                preflight,
+                "layout(location = 0) out vec4 fragColor;\n"
+                "layout(binding = %d, std140) uniform PshUniforms {\n",
+                ps->opts.ubo_binding);
+        } else {
+            mstring_append_fmt(preflight,
+                               "layout(location = 0) out vec4 fragColor;\n");
+        }
+
+        const char *u = ps->opts.vulkan ? "" : "uniform ";
+        for (int i = 0; i < ARRAY_SIZE(PshUniformInfo); i++) {
+            const UniformInfo *info = &PshUniformInfo[i];
+            const char *type_str = uniform_element_type_to_str[info->type];
+            if (info->count == 1) {
+                mstring_append_fmt(preflight, "%s%s %s;\n", u, type_str,
+                                   info->name);
+            } else {
+                mstring_append_fmt(preflight, "%s%s %s[%zd];\n", u, type_str,
+                                   info->name, info->count);
+            }
         }
     }
 
@@ -966,7 +1087,7 @@ static MString* psh_convert(struct PixelShader *ps)
         }
     }
 
-    if (ps->opts.vulkan) {
+    if (ps->opts.vulkan && !ps->opts.msl) {
         mstring_append(preflight, "};\n");
     }
 
@@ -1037,31 +1158,11 @@ static MString* psh_convert(struct PixelShader *ps)
         "vec3 dotmap_hilo_hemisphere(vec4 col) {\n"
         "    return col.rgb;\n" // FIXME
         "}\n"
-        // Kahan's algorithm for computing determinant using FMA for higher
-        // precision. See e.g.:
-        // Muller et al, "Handbook of Floating-Point Arithmetic", 2nd ed.
-        // or
-        // Claude-Pierre Jeannerod, Nicolas Louvet, and Jean-Michel Muller,
-        // Further analysis of Kahan's algorithm for the accurate
-        // computation of 2x2 determinants,
-        // Mathematics of Computation 82(284), October 2013.
-        "float kahan_det(vec2 a, vec2 b) {\n"
-        "    precise float cd = a.y*b.x;\n"
-        "    precise float err = fma(-a.y, b.x, cd);\n"
-        "    precise float res = fma(a.x, b.y, -cd) + err;\n"
-        "    return res;\n"
-        "}\n"
-        "float area(vec2 a, vec2 b, vec2 c) {\n"
-        "    return kahan_det(b - a, c - a);\n"
-        "}\n"
-        "const float[9] gaussian3x3 = float[9](\n"
-        "    1.0/16.0, 2.0/16.0, 1.0/16.0,\n"
-        "    2.0/16.0, 4.0/16.0, 2.0/16.0,\n"
-        "    1.0/16.0, 2.0/16.0, 1.0/16.0);\n"
-        "const vec2[9] convolution3x3 = vec2[9](\n"
-        "    vec2(-1.0,-1.0),vec2(0.0,-1.0),vec2(1.0,-1.0),\n"
-        "    vec2(-1.0, 0.0),vec2(0.0, 0.0),vec2(1.0, 0.0),\n"
-        "    vec2(-1.0, 1.0),vec2(0.0, 1.0),vec2(1.0, 1.0));\n"
+        );
+
+    mstring_append(preflight, ps->opts.msl ? psh_msl_tables : psh_glsl_tables);
+
+    mstring_append(preflight,
         "vec2 remapCubeTo2D(vec3 texCoord) {\n"
         "    vec2 uv;\n"
         "    vec3 absTexCoord = abs(texCoord);\n"
@@ -1171,7 +1272,16 @@ static MString* psh_convert(struct PixelShader *ps)
             "}\n"
             "bc1 *= inv_bcsum;\n"
             "bc2 *= inv_bcsum;\n"
-            "precise float zvalue = vtxPos0.w + (bc1*(vtxPos1.w - vtxPos0.w) + bc2*(vtxPos2.w - vtxPos0.w));\n"
+            );
+        mstring_append(
+            clip,
+            ps->opts.msl ?
+                "float zvalue = psh_add(vtxPos0.w, psh_add("
+                "psh_mul(bc1, vtxPos1.w - vtxPos0.w), "
+                "psh_mul(bc2, vtxPos2.w - vtxPos0.w)));\n" :
+                "precise float zvalue = vtxPos0.w + (bc1*(vtxPos1.w - vtxPos0.w) + bc2*(vtxPos2.w - vtxPos0.w));\n");
+        mstring_append(
+            clip,
             // If GPU clipping is inaccurate, the point gl_FragCoord.xy might
             // be above the horizon of the plane of a rasterized triangle
             // making the interpolated w-coordinate above zero or negative. We
@@ -1202,7 +1312,16 @@ static MString* psh_convert(struct PixelShader *ps)
             "}\n"
             "bc1 *= inv_bcsum;\n"
             "bc2 *= inv_bcsum;\n"
-            "precise float zvalue = vtxPos0.z + (bc1*(vtxPos1.z - vtxPos0.z) + bc2*(vtxPos2.z - vtxPos0.z));\n"
+            );
+        mstring_append(
+            clip,
+            ps->opts.msl ?
+                "float zvalue = psh_add(vtxPos0.z, psh_add("
+                "psh_mul(bc1, vtxPos1.z - vtxPos0.z), "
+                "psh_mul(bc2, vtxPos2.z - vtxPos0.z)));\n" :
+                "precise float zvalue = vtxPos0.z + (bc1*(vtxPos1.z - vtxPos0.z) + bc2*(vtxPos2.z - vtxPos0.z));\n");
+        mstring_append(
+            clip,
             "zvalue += depthOffset;\n"
             "zvalue += depthFactor*triMZ;\n");
     }
@@ -1254,6 +1373,7 @@ static MString* psh_convert(struct PixelShader *ps)
     mstring_append(vars, "vec4 mux_sum;\n");
 
     ps->code = mstring_new();
+    ps->msl_params = mstring_new();
 
     bool color_key_comparator_defined = false;
 
@@ -1383,15 +1503,15 @@ static MString* psh_convert(struct PixelShader *ps)
                                    i, ps->input_tex[i], ps->input_tex[i], ps->input_tex[i]);
             }
 
-            mstring_append_fmt(vars, "dsdtl%d.st = bumpMat[%d] * dsdtl%d.st;\n",
+            mstring_append_fmt(vars, "dsdtl%d.xy = bumpMat[%d] * dsdtl%d.xy;\n",
                                i, i, i);
 
             if (ps->state->dim_tex[i] == 2) {
-                mstring_append_fmt(vars, "vec4 t%d = texture(texSamp%d, %s(pT%d.xy + dsdtl%d.st));\n",
+                mstring_append_fmt(vars, "vec4 t%d = texture(texSamp%d, %s(pT%d.xy + dsdtl%d.xy));\n",
                     i, i, tex_remap, i, i);
             } else if (ps->state->dim_tex[i] == 3) {
                 // FIXME: Does hardware pass through the r/z coordinate or is it 0?
-                mstring_append_fmt(vars, "vec4 t%d = texture(texSamp%d, vec3(pT%d.xy + dsdtl%d.st, pT%d.z));\n",
+                mstring_append_fmt(vars, "vec4 t%d = texture(texSamp%d, vec3(pT%d.xy + dsdtl%d.xy, pT%d.z));\n",
                     i, i, i, i, i);
             } else {
                 fprintf(stderr, "Unhandled texture dimensions in BUMPENVMAP_LUM: stage=%d dim_tex=%d\n",
@@ -1454,7 +1574,7 @@ static MString* psh_convert(struct PixelShader *ps)
                 i, i-2, i-1, i);
             mstring_append_fmt(vars, "vec3 e_%d = vec3(pT%d.w, pT%d.w, pT%d.w);\n",
                 i, i-2, i-1, i);
-            mstring_append_fmt(vars, "vec3 rv_%d = 2*n_%d*dot(n_%d,e_%d)/dot(n_%d,n_%d) - e_%d;\n",
+            mstring_append_fmt(vars, "vec3 rv_%d = 2.0*n_%d*dot(n_%d,e_%d)/dot(n_%d,n_%d) - e_%d;\n",
                 i, i, i, i, i, i, i);
             apply_border_adjustment(ps, vars, i, "rv_%d");
             if (!ps->state->tex_cubemap[i]) {
@@ -1532,10 +1652,32 @@ static MString* psh_convert(struct PixelShader *ps)
         }
 
         if (sampler_type != NULL) {
-            if (ps->opts.vulkan) {
-                mstring_append_fmt(preflight, "layout(binding = %d) ", ps->opts.tex_binding + i);
+            if (ps->opts.msl) {
+                int index = ps->opts.tex_binding + i;
+                const char *texture_type =
+                    !strcmp(sampler_type, "usampler2D") ? "texture2d<uint>" :
+                    !strcmp(sampler_type, "sampler3D") ? "texture3d<float>" :
+                    !strcmp(sampler_type, "samplerCube") ?
+                        "texturecube<float>" :
+                        "texture2d<float>";
+                mstring_append_fmt(ps->msl_params,
+                                   ",\n    %s texSamp%d_t [[texture(%d)]]"
+                                   ",\n    sampler texSamp%d_s [[sampler(%d)]]",
+                                   texture_type, i, index, i, index);
+                mstring_append_fmt(
+                    preflight, "#define texSamp%d texSamp%d_t, texSamp%d_s\n",
+                    i, i, i);
+                if (ps->opts.msl_sampler_types) {
+                    ps->opts.msl_sampler_types[i] = sampler_type;
+                }
+            } else {
+                if (ps->opts.vulkan) {
+                    mstring_append_fmt(preflight, "layout(binding = %d) ",
+                                       ps->opts.tex_binding + i);
+                }
+                mstring_append_fmt(preflight, "uniform %s texSamp%d;\n",
+                                   sampler_type, i);
             }
-            mstring_append_fmt(preflight, "uniform %s texSamp%d;\n", sampler_type, i);
 
             if (ps->state->tex_encoding[i] == TEX_ENCODING_YB16YA16) {
                 mstring_append_fmt(vars, "t%d = yb16ya16_to_rgba(t%d.rg);\n",
@@ -1545,7 +1687,7 @@ static MString* psh_convert(struct PixelShader *ps)
             if (ps->tex_modes[i] == PS_TEXTUREMODES_BUMPENVMAP_LUM) {
                 mstring_append_fmt(
                     vars,
-                    "t%d.rgb *= bumpScale[%d] * dsdtl%d.p + bumpOffset[%d];\n",
+                    "t%d.rgb *= bumpScale[%d] * dsdtl%d.z + bumpOffset[%d];\n",
                     i, i, i, i);
             }
 
@@ -1590,7 +1732,12 @@ static MString* psh_convert(struct PixelShader *ps)
                 mstring_append(vars, "}\n");
             }
 
-            if (ps->state->rect_tex[i]) {
+            if (ps->state->rect_tex[i] && ps->opts.msl) {
+                mstring_append_fmt(
+                    preflight,
+                    "#define norm%d(c) psh_norm(c, texSamp%d, texScale[%d])\n",
+                    i, i, i);
+            } else if (ps->state->rect_tex[i]) {
                 mstring_append_fmt(preflight,
                 "vec2 norm%d(vec2 coord) {\n"
                 "    return coord / (textureSize(texSamp%d, 0) / texScale[%d]);\n"
@@ -1695,13 +1842,25 @@ static MString* psh_convert(struct PixelShader *ps)
     }
 
     MString *final = mstring_new();
-    mstring_append_fmt(final, "#version %d\n\n", ps->opts.vulkan ? 450 : 400);
-    mstring_append(final, mstring_get_str(preflight));
-    mstring_append(final, "void main() {\n");
+    if (ps->opts.msl) {
+        mstring_append(final, mstring_get_str(preflight));
+        psh_append_msl_entry(ps, final);
+    } else {
+        mstring_append_fmt(final, "#version %d\n\n",
+                           ps->opts.vulkan ? 450 : 400);
+        mstring_append(final, mstring_get_str(preflight));
+        mstring_append(final, "void main() {\n");
+    }
     mstring_append(final, mstring_get_str(clip));
     mstring_append(final, mstring_get_str(vars));
     mstring_append(final, mstring_get_str(ps->code));
+    if (ps->opts.msl) {
+        mstring_append(final, "PshOut psh_out;\n"
+                              "psh_out.fragColor = fragColor;\n"
+                              "return psh_out;\n");
+    }
     mstring_append(final, "}\n");
+    mstring_unref(ps->msl_params);
 
     mstring_unref(preflight);
     mstring_unref(vars);
@@ -1750,6 +1909,16 @@ MString *pgraph_glsl_gen_psh(const PshState *state, GenPshGlslOptions opts)
 
     ps.opts = opts;
     ps.state = state;
+
+    /* Depth written by the shader is not handled in MSL */
+    if (opts.msl && !pgraph_glsl_ios_disable_shader_depth_enabled()) {
+        return NULL;
+    }
+    if (opts.msl && opts.msl_sampler_types) {
+        for (i = 0; i < 4; i++) {
+            opts.msl_sampler_types[i] = NULL;
+        }
+    }
 
     ps.num_stages = state->combiner_control & 0xFF;
     ps.flags = state->combiner_control >> 8;

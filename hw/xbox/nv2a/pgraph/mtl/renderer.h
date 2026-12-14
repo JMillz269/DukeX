@@ -162,6 +162,7 @@ typedef struct MtlStats {
     int64_t upload_us, download_us;
     unsigned int shader_states, vertex_shaders, fragment_shaders;
     unsigned int failed_shaders;
+    unsigned int direct_shaders, direct_failed; /* MSL without SPIR-V */
     int64_t shader_us;
     unsigned int cache_hits, cache_misses;
     int64_t translate_us, compile_us;
@@ -261,6 +262,8 @@ struct PGRAPHMtlState {
     GHashTable *fragment_shaders;
     MtlProgram *program; /* Current, owned by the table */
     unsigned int total_failed_shaders, total_failed_pipelines;
+    unsigned int total_direct_failed;
+    bool direct_psh; /* Write pixel shaders as MSL directly */
     unsigned int logged_shader_failures;
 
     GHashTable *pipelines; /* MtlPipelineDesc -> MtlPipelineSlot */

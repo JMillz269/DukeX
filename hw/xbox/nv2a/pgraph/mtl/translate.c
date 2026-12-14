@@ -1,7 +1,8 @@
 /*
  * Geforce NV2A PGRAPH Metal Renderer: shader translation
  *
- * GLSL to SPIR-V with glslang, then SPIR-V to MSL with SPIRV-Cross.
+ * GLSL to SPIR-V with glslang, then SPIR-V to MSL with SPIRV-Cross. Pixel
+ * shaders can also be written in MSL directly (see glsl/psh-msl.h).
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -261,4 +262,82 @@ char *pgraph_mtl_translate_glsl(bool fragment, const char *glsl,
 
     return words ? spirv_to_msl(words, num_words, tex_binding, layout, error) :
                    NULL;
+}
+
+/* The uniform struct is laid out as MSL lays out its own types */
+static void psh_msl_layout(const char *const samplers[],
+                           MtlShaderLayout *layout)
+{
+    uint32_t offset = 0;
+
+    QEMU_BUILD_BUG_ON(PshUniform__COUNT > MTL_MAX_UNIFORMS);
+    memset(layout, 0, sizeof(*layout));
+
+    for (int i = 0; i < PshUniform__COUNT; i++) {
+        const UniformInfo *info = &PshUniformInfo[i];
+        MtlUniform *u = &layout->uniforms[layout->num_uniforms++];
+        uint32_t columns = 1, size, align;
+
+        switch (info->type) {
+        case UniformElementType_float:
+        case UniformElementType_int:
+        case UniformElementType_uint:
+            u->components = 1;
+            size = align = 4;
+            break;
+        case UniformElementType_vec2:
+            u->components = 2;
+            size = align = 8;
+            break;
+        case UniformElementType_vec4:
+        case UniformElementType_ivec4:
+            u->components = 4;
+            size = align = 16;
+            break;
+        case UniformElementType_mat2:
+            u->components = 2;
+            columns = 2;
+            size = 16;
+            align = 8;
+            break;
+        default:
+            /* MSL pads vec3; no pixel shader uniform is one */
+            g_assert_not_reached();
+        }
+
+        snprintf(u->name, sizeof(u->name), "%s", info->name);
+        u->vectors = info->count * columns;
+        u->stride = size / columns;
+        u->offset = ROUND_UP(offset, align);
+        offset = u->offset + size * info->count;
+    }
+    layout->uniform_size = ROUND_UP(offset, 16);
+}
+
+char *pgraph_mtl_gen_psh_msl(const PshState *state, GenPshGlslOptions opts,
+                             MtlShaderLayout *layout)
+{
+    const char *samplers[MTL_NUM_TEXTURES] = { 0 };
+
+    opts.msl = true;
+    opts.msl_sampler_types = samplers;
+    MString *code = pgraph_glsl_gen_psh(state, opts);
+    if (!code) {
+        return NULL;
+    }
+    char *msl = g_strdup(mstring_get_str(code));
+    mstring_unref(code);
+
+    psh_msl_layout(samplers, layout);
+    for (int i = 0; i < MTL_NUM_TEXTURES; i++) {
+        if (!samplers[i]) {
+            continue;
+        }
+        layout->samplers[i] =
+            !strcmp(samplers[i], "usampler2D") ? MTL_SAMPLER_2D_UINT :
+            !strcmp(samplers[i], "sampler3D") ? MTL_SAMPLER_3D :
+            !strcmp(samplers[i], "samplerCube") ? MTL_SAMPLER_CUBE :
+                                                  MTL_SAMPLER_2D;
+    }
+    return msl;
 }

@@ -117,8 +117,17 @@ typedef struct GenPshGlslOptions {
     bool shadow_pcf;
     int ubo_binding;
     int tex_binding;
+    /*
+     * Write Metal Shading Language, with the entry point "main0", in place of
+     * GLSL. Needs vulkan. Buffers, textures and samplers are numbered as the
+     * bindings are.
+     */
+    bool msl;
+    /* With msl: receives the GLSL sampler type of each stage, or NULL */
+    const char **msl_sampler_types;
 } GenPshGlslOptions;
 
+/* Returns NULL if msl is asked for and the shader cannot be written in it */
 MString *pgraph_glsl_gen_psh(const PshState *state, GenPshGlslOptions opts);
 
 void pgraph_glsl_set_psh_uniform_values(PGRAPHState *pg,

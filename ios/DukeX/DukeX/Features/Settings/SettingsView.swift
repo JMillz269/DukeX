@@ -201,6 +201,14 @@ struct SettingsView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 
+                Toggle(isOn: $store.metalDirectShadersEnabled) {
+                    Label("Metal: Direct Pixel Shaders (experimental)", systemImage: "bolt")
+                }
+
+                Text("Off (default): shaders are translated to Metal through SPIR-V. On: pixel shaders are written as Metal code directly, which shortens first-time shader building a little. A shader that fails to build this way uses the old path and is noted in the log. Changes apply on the next launch.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
                 Toggle(isOn: $store.depthWritebackEnabled) {
                     Label("Metal: Depth Buffer Write-back", systemImage: "square.3.layers.3d.down.right")
                 }
