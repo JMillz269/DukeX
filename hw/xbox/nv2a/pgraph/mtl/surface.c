@@ -420,6 +420,9 @@ static void remove_surface(NV2AState *d, MtlSurface *surface, bool store_queued)
 {
     PGRAPHMtlState *r = d->pgraph.mtl_renderer_state;
 
+    if (r->pass_color == surface) {
+        r->pass_color = NULL;
+    }
     QTAILQ_REMOVE(&r->surfaces, surface, entry);
     r->num_surfaces--;
     r->surface_generation++;

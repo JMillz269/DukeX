@@ -161,6 +161,7 @@ typedef struct MtlStats {
     unsigned int depth_packs;
     unsigned int depth_downloads; /* Depth buffers written back */
     unsigned int kept_depth_draws; /* Drew in the open pass with depth kept */
+    unsigned int kept_color_draws; /* And with color kept */
     unsigned int depth_textures, unsupported_textures, missing_textures;
     uint64_t texture_upload_bytes;
     int64_t texture_us;
@@ -282,6 +283,9 @@ struct PGRAPHMtlState {
     /* Depth buffer of the last draw that used one (keep_pass_depth) */
     MtlDepthSurface *pass_depth;
     bool keep_pass_depth;
+    /* Color target of the last draw that had one (keep_pass_color) */
+    MtlSurface *pass_color;
+    bool keep_pass_color;
 
     uint64_t guest_flips;
     MtlStats stats;

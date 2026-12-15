@@ -173,13 +173,14 @@ static void pgraph_mtl_log_stats(PGRAPHMtlState *r)
             "bad_vertices=%u cpu=%.1f%% vertex_data=%.1fMiB "
             "counted=%u reports=%u (immediate=%u) report_clears=%u report_waits=%u "
             "polygon_offset=%u cylindrical_wrap=%u kept_depth=%u "
+            "kept_color=%u "
             "submits=%u\n",
             s->drawn, s->no_target, s->no_shader, s->bad_vertices,
             100.0 * s->draw_us / elapsed,
             s->vertex_bytes / (1024.0 * 1024.0), s->counted_draws,
             s->reports, s->reports_immediate, s->report_clears,
             s->report_waits, s->offset_draws,
-            s->wrap_draws, s->kept_depth_draws,
+            s->wrap_draws, s->kept_depth_draws, s->kept_color_draws,
             mtl_backend_take_submits(r->backend));
     fprintf(stderr,
             "xemu_ios: metal: shaders: new_states=%u vsh=%u psh=%u "
@@ -1151,6 +1152,8 @@ static void pgraph_mtl_init(NV2AState *d, Error **errp)
     r->depth_writeback = !depth_writeback || strcmp(depth_writeback, "0");
     const char *keep_depth = getenv("XEMU_IOS_METAL_KEEP_DEPTH");
     r->keep_pass_depth = !keep_depth || strcmp(keep_depth, "0");
+    const char *keep_color = getenv("XEMU_IOS_METAL_KEEP_COLOR");
+    r->keep_pass_color = !keep_color || strcmp(keep_color, "0");
     /*
      * Off by default: one big pass per frame made Hunter run hotter (log
      * bbd3db69), probably because the GPU then works in one late burst.
@@ -1166,9 +1169,9 @@ static void pgraph_mtl_init(NV2AState *d, Error **errp)
     const char *fold = getenv("XEMU_IOS_METAL_FOLD_CLEARS");
     bool fold_clears = !fold || strcmp(fold, "0");
     mtl_backend_set_fold_clears(backend, fold_clears);
-    fprintf(stderr, "xemu_ios: metal: passes: keep_depth=%d defer_submit=%d "
-            "fold_clears=%d\n", r->keep_pass_depth, defer_submit,
-            fold_clears);
+    fprintf(stderr, "xemu_ios: metal: passes: keep_depth=%d keep_color=%d "
+            "defer_submit=%d fold_clears=%d\n", r->keep_pass_depth,
+            r->keep_pass_color, defer_submit, fold_clears);
     pg->mtl_renderer_state = r;
     /* Fixed for the session: every render target is made at this scale */
     const char *scale_env = getenv("XEMU_IOS_METAL_SCALE");

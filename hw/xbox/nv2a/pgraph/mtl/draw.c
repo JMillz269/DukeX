@@ -726,6 +726,24 @@ static DrawResult draw_current(NV2AState *d)
     if (!scissor_rect(pg, &out, width, height)) {
         return DRAW_NOTHING;
     }
+    /*
+     * The other way around: a draw without color writes, into the depth
+     * buffer of the open pass, keeps that pass's color target attached with
+     * nothing written to it. The target must cover all the draw touches.
+     */
+    if (color) {
+        r->pass_color = color;
+    } else if (depth && r->keep_pass_color && r->pass_color &&
+               mtl_backend_pass_targets(r->backend, r->pass_color->image,
+                                        depth) &&
+               !r->pass_color->upload_pending &&
+               out.scissor_x + out.scissor_width <= r->pass_color->width &&
+               out.scissor_y + out.scissor_height <= r->pass_color->height &&
+               mtl_image_half_scale(r->pass_color->image) ==
+                   mtl_image_half_scale(depth)) {
+        color = r->pass_color;
+        r->stats.kept_color_draws++;
+    }
     out.color = color ? color->image : NULL;
     out.depth = depth;
     out.viewport_width = width;
