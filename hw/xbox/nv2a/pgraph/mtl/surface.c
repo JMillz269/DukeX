@@ -87,7 +87,7 @@ static bool overlaps_retired(PGRAPHMtlState *r, hwaddr start, hwaddr len)
 
 static void free_retired(PGRAPHMtlState *r, MtlSurface *surface)
 {
-    if (tcg_enabled()) {
+    if (tcg_enabled() && surface->access_cb) {
         mem_access_callback_remove_by_ref(qemu_get_cpu(0), surface->access_cb);
     }
     QTAILQ_REMOVE(&r->retired, surface, entry);
@@ -510,8 +510,9 @@ void pgraph_mtl_download_surfaces_in_range_except(NV2AState *d, hwaddr start,
 }
 
 /*
- * Keep watching memory that a queued write back has yet to reach, with the
- * access callback that already covers it.
+ * Keep watching memory that a queued write back has yet to reach. The record
+ * takes over the access callback that covers it, or has none when the owner of
+ * that callback stays.
  */
 static void retire_range(PGRAPHMtlState *r, hwaddr addr, hwaddr size,
                          MemAccessCallback *access_cb)
@@ -543,6 +544,8 @@ static void remove_depth_surface(NV2AState *d, MtlDepthSurface *surface)
         queued = true;
         download_depth(d, surface, false);
     }
+    /* An earlier queued write back may still be on its way */
+    queued = queued || overlaps_retired(r, surface->vram_addr, surface->size);
 
     QTAILQ_REMOVE(&r->depth_surfaces, surface, entry);
     r->surface_generation++;
@@ -735,10 +738,19 @@ static MtlSurface *color_surface(NV2AState *d, bool discarding)
         }
     }
 
-    /* The new target starts from video memory: bring drawn depth there */
-    unsigned int waited = r->stats.depth_waits;
-    download_depth_in_range(d, addr, size, UINT64_MAX, true);
-    r->stats.depth_waits_new_target += r->stats.depth_waits - waited;
+    /*
+     * The new target starts from video memory: bring drawn depth there. The
+     * upload is queued behind it, so only the CPU has to wait, if it looks.
+     */
+    MtlDepthSurface *drawn;
+    QTAILQ_FOREACH(drawn, &r->depth_surfaces, entry) {
+        if (drawn->draw_dirty && depth_overlaps(drawn, addr, size)) {
+            download_depth(d, drawn, false);
+            /* The depth buffer's own callback keeps covering it */
+            retire_range(r, drawn->vram_addr, drawn->size, NULL);
+            r->stats.depth_saves_queued++;
+        }
+    }
 
     surface = g_new0(MtlSurface, 1);
     surface->vram_addr = addr;
@@ -882,10 +894,14 @@ static MtlDepthSurface *depth_surface(NV2AState *d, unsigned int width,
         if (surface->draw_dirty) {
             /* Queued: the old range stays watched until the GPU gets there */
             download_depth(d, surface, false);
+            r->stats.depth_saves_queued++;
+            retire_range(r, surface->vram_addr, surface->size, NULL);
+        }
+        if (surface->access_cb &&
+            overlaps_retired(r, surface->vram_addr, surface->size)) {
             retire_range(r, surface->vram_addr, surface->size,
                          surface->access_cb);
             surface->access_cb = NULL;
-            r->stats.depth_saves_queued++;
         }
         if (surface->size) {
             r->stats.layout_changes++;
