@@ -99,7 +99,10 @@ void pgraph_mtl_wait(NV2AState *d)
     PGRAPHMtlState *r = d->pgraph.mtl_renderer_state;
     MtlSurface *surface, *next;
 
+    int64_t start = g_get_monotonic_time();
     mtl_backend_wait(r->backend);
+    r->stats.gpu_waits++;
+    r->stats.gpu_wait_us += g_get_monotonic_time() - start;
 
     QTAILQ_FOREACH_SAFE(surface, &r->retired, entry, next) {
         free_retired(r, surface);
@@ -249,6 +252,7 @@ static void download_depth(NV2AState *d, MtlDepthSurface *depth, bool wait)
                         depth->pitch);
     }
     if (wait) {
+        r->stats.depth_waits++;
         pgraph_mtl_wait(d);
     }
 
@@ -506,6 +510,22 @@ void pgraph_mtl_download_surfaces_in_range_except(NV2AState *d, hwaddr start,
 }
 
 /*
+ * Keep watching memory that a queued write back has yet to reach, with the
+ * access callback that already covers it.
+ */
+static void retire_range(PGRAPHMtlState *r, hwaddr addr, hwaddr size,
+                         MemAccessCallback *access_cb)
+{
+    MtlSurface *retired = g_new0(MtlSurface, 1);
+
+    retired->vram_addr = addr;
+    retired->size = size;
+    retired->access_cb = access_cb;
+    retired->retired_flip = r->guest_flips;
+    QTAILQ_INSERT_TAIL(&r->retired, retired, entry);
+}
+
+/*
  * Drop a depth buffer, first writing it back if it was drawn. A queued write
  * back leaves a retired record behind that keeps watching the memory, as an
  * evicted color target does.
@@ -533,12 +553,7 @@ static void remove_depth_surface(NV2AState *d, MtlDepthSurface *surface)
     }
 
     if (queued) {
-        MtlSurface *retired = g_new0(MtlSurface, 1);
-        retired->vram_addr = surface->vram_addr;
-        retired->size = surface->size;
-        retired->access_cb = surface->access_cb;
-        retired->retired_flip = r->guest_flips;
-        QTAILQ_INSERT_TAIL(&r->retired, retired, entry);
+        retire_range(r, surface->vram_addr, surface->size, surface->access_cb);
     } else if (surface->access_cb && tcg_enabled()) {
         mem_access_callback_remove_by_ref(qemu_get_cpu(0), surface->access_cb);
     }
@@ -721,7 +736,9 @@ static MtlSurface *color_surface(NV2AState *d, bool discarding)
     }
 
     /* The new target starts from video memory: bring drawn depth there */
+    unsigned int waited = r->stats.depth_waits;
     download_depth_in_range(d, addr, size, UINT64_MAX, true);
+    r->stats.depth_waits_new_target += r->stats.depth_waits - waited;
 
     surface = g_new0(MtlSurface, 1);
     surface->vram_addr = addr;
@@ -863,7 +880,12 @@ static MtlDepthSurface *depth_surface(NV2AState *d, unsigned int width,
     if (surface->pitch != pitch || surface->z24s8 != z24s8 ||
         surface->swizzled != swizzled || !surface->size) {
         if (surface->draw_dirty) {
-            download_depth(d, surface, true);
+            /* Queued: the old range stays watched until the GPU gets there */
+            download_depth(d, surface, false);
+            retire_range(r, surface->vram_addr, surface->size,
+                         surface->access_cb);
+            surface->access_cb = NULL;
+            r->stats.depth_saves_queued++;
         }
         if (surface->size) {
             r->stats.layout_changes++;

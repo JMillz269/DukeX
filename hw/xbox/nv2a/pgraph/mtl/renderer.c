@@ -211,10 +211,14 @@ static void pgraph_mtl_log_stats(PGRAPHMtlState *r)
     fprintf(stderr,
             "xemu_ios: metal: surface_io: downloads_evict=%u downloads_cpu=%u "
             "downloads_read=%u swizzled_target_draws=%u queued_stores=%u "
-            "store_waits=%u layout_changes=%u depth_writebacks=%u\n",
+            "store_waits=%u layout_changes=%u depth_writebacks=%u "
+            "depth_saves_queued=%u depth_waits=%u (new_target=%u) "
+            "gpu_waits=%u/%.0fms\n",
             s->evict_downloads, s->cpu_downloads, s->read_downloads,
             s->swizzled_targets, s->queued_stores, s->store_waits,
-            s->layout_changes, s->depth_downloads);
+            s->layout_changes, s->depth_downloads,
+            s->depth_saves_queued, s->depth_waits, s->depth_waits_new_target,
+            s->gpu_waits, s->gpu_wait_us / 1000.0);
 
     fprintf(stderr,
             "xemu_ios: metal: shader_cache: hits=%u misses=%u "

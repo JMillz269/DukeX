@@ -162,6 +162,11 @@ typedef struct MtlStats {
     unsigned int depth_downloads; /* Depth buffers written back */
     unsigned int kept_depth_draws; /* Drew in the open pass with depth kept */
     unsigned int kept_color_draws; /* And with color kept */
+    unsigned int gpu_waits; /* The PFIFO thread waited for the GPU */
+    int64_t gpu_wait_us;
+    unsigned int depth_waits; /* Depth write backs that waited */
+    unsigned int depth_waits_new_target; /* Of those, for a new color target */
+    unsigned int depth_saves_queued; /* On a layout change, without waiting */
     unsigned int depth_textures, unsupported_textures, missing_textures;
     uint64_t texture_upload_bytes;
     int64_t texture_us;
