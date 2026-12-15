@@ -1074,9 +1074,12 @@ struct ContentView: View {
 
         if UniversalJITSupport.requiresUniversalJS, store.universalJITEnabled {
             // Cheap when no debugger is attached: it returns without asking.
-            try? runtime.prepareBeforeAutoJIT()
+            // Nothing that raises signals may run first: every coroutine the
+            // core creates sends itself SIGUSR2, and each one is a stop in an
+            // attached debugger. Prime the pool only once it has detached.
             if await runtime.prepareJITArena(sizeMB: store.tbCacheSize.rawValue + 32) {
                 NSLog("JIT arena: taken at launch, debugger was already attached")
+                try? runtime.prepareBeforeAutoJIT()
                 return
             }
         }
