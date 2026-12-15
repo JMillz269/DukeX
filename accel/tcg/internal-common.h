@@ -148,10 +148,11 @@ void tb_ios_options_init(void);
 /* Before linking a cross-page jump into the block at @pc */
 void tb_ios_xpage_mark(vaddr pc);
 /* After linking jump @n of @tb across pages */
-void tb_ios_xpage_record(TranslationBlock *tb, int n);
+void tb_ios_xpage_record(TranslationBlock *tb, int n, vaddr pc,
+                         const TranslationBlock *dest);
 /* The mapping of @npages pages from @addr (or of everything) may change */
-void tb_ios_xpage_flush(vaddr addr, vaddr npages);
-void tb_ios_xpage_flush_all(void);
+void tb_ios_xpage_flush(CPUState *cpu, vaddr addr, vaddr npages);
+void tb_ios_xpage_flush_all(CPUState *cpu);
 #endif
 
 #endif

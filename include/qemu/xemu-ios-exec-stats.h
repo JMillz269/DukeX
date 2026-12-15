@@ -28,6 +28,8 @@ typedef struct XemuIosExecStats {
     uint64_t xpage_pages;      /* ... into newly recorded pages */
     uint64_t xpage_unlink_all; /* flushes that removed all of them */
     uint64_t xpage_unlinked;   /* links removed */
+    uint64_t xpage_checks;     /* flushes that re-walked the pages instead */
+    uint64_t xpage_kept;       /* ... links kept by them */
     uint64_t cc_all;           /* helper_cc_compute_all calls */
     uint64_t cc_all_op[64];    /* ... by CC_OP */
 } XemuIosExecStats;

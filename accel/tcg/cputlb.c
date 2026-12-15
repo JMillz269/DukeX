@@ -437,7 +437,7 @@ static void tlb_flush_by_mmuidx_async_work(CPUState *cpu, run_on_cpu_data data)
 
     tcg_flush_jmp_cache(cpu);
 #ifdef CONFIG_IOS
-    tb_ios_xpage_flush_all();
+    tb_ios_xpage_flush_all(cpu);
 #endif
 
     if (to_clean == ALL_MMUIDX_BITS) {
@@ -600,7 +600,7 @@ static void tlb_flush_page_by_mmuidx_async_0(CPUState *cpu,
     tb_jmp_cache_clear_pages(cpu, addr - TARGET_PAGE_SIZE, 2);
 #ifdef CONFIG_IOS
     XEMU_IOS_EXEC_STAT(tlb_flush_page);
-    tb_ios_xpage_flush(addr, 1);
+    tb_ios_xpage_flush(cpu, addr, 1);
 #endif
 }
 
@@ -793,7 +793,7 @@ static void tlb_flush_range_by_mmuidx_async_0(CPUState *cpu,
     if (d.len >= (TARGET_PAGE_SIZE * TB_JMP_CACHE_SIZE)) {
         tcg_flush_jmp_cache(cpu);
 #ifdef CONFIG_IOS
-        tb_ios_xpage_flush_all();
+        tb_ios_xpage_flush_all(NULL);
 #endif
         return;
     }
@@ -804,7 +804,7 @@ static void tlb_flush_range_by_mmuidx_async_0(CPUState *cpu,
      */
 #ifdef CONFIG_IOS
     XEMU_IOS_EXEC_STAT(tlb_flush_page);
-    tb_ios_xpage_flush(d.addr, (d.len + TARGET_PAGE_SIZE - 1) / TARGET_PAGE_SIZE);
+    tb_ios_xpage_flush(cpu, d.addr, (d.len + TARGET_PAGE_SIZE - 1) / TARGET_PAGE_SIZE);
 #endif
     tb_jmp_cache_clear_pages(cpu, d.addr - TARGET_PAGE_SIZE,
                              d.len / TARGET_PAGE_SIZE + 1);

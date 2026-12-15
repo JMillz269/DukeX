@@ -160,6 +160,13 @@ struct TranslationBlock {
 #ifdef CONFIG_IOS
 /* Direct jumps may chain across pages (XEMU_IOS_XPAGE_CHAIN, default on) */
 extern bool tb_ios_xpage_enabled;
+/*
+ * Set by the target around a full TLB flush that follows a page table switch
+ * it has already made (x86: a CR3 write), so that the cross-page links whose
+ * pages still map to the same memory can stay. Other full flushes (CR0, CR4,
+ * A20) run before the change they announce, and remove every link.
+ */
+extern bool tb_ios_xpage_tables_current;
 
 /*
  * helper_lookup_tb_ptr for a target that already computed its block state:

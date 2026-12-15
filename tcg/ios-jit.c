@@ -308,6 +308,11 @@ void xemu_ios_universal_jit_set_alias_backed(bool enabled)
     universal_jit_alias_backed = enabled;
 }
 
+bool xemu_ios_universal_jit_needs_copy(void)
+{
+    return !universal_jit_alias_backed && xemu_ios_universal_jit_is_enabled();
+}
+
 bool xemu_ios_universal_jit_is_enabled(void)
 {
     /* Called on hot paths: read the environment only once. */

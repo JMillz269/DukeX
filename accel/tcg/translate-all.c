@@ -432,7 +432,8 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
     tb->tc.size = gen_code_size;
 
 #ifdef CONFIG_IOS
-    if (xemu_ios_universal_jit_is_enabled() &&
+    /* tcg_gen_code flushed the code; the search data after it is data */
+    if (xemu_ios_universal_jit_needs_copy() &&
         !xemu_ios_universal_jit_copy_code((void *)tcg_splitwx_to_rx(gen_code_buf),
                                           gen_code_buf,
                                           gen_code_size + search_size)) {

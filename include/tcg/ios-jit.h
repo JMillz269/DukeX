@@ -12,6 +12,12 @@
 void xemu_ios_universal_jit_set_enabled(bool enabled);
 void xemu_ios_universal_jit_set_alias_backed(bool enabled);
 bool xemu_ios_universal_jit_is_enabled(void);
+/*
+ * Whether code written through the RW view must still be copied into RX
+ * memory. Not with the dual-mapped region: both views are the same memory,
+ * and flush_idcache_range already syncs the caches for code.
+ */
+bool xemu_ios_universal_jit_needs_copy(void);
 void *xemu_ios_universal_jit_prepare_region(void *addr, size_t size);
 bool xemu_ios_universal_jit_copy_code(void *dst, const void *src, size_t size);
 bool xemu_ios_universal_jit_probe_split(void *rw_addr, void *rx_addr);

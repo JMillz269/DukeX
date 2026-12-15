@@ -34,6 +34,9 @@
 #include "tb-jmp-cache.h"
 #include "qemu/xemu-ios-exec-stats.h"
 #include "qemu/bitmap.h"
+#include "hw/core/cpu.h"
+#include "system/memory.h"
+#include "qemu/rcu.h"
 #include "tb-context.h"
 #include "tb-internal.h"
 #include "internal-common.h"
@@ -896,6 +899,7 @@ bool tb_jmp_cache_ios_mixed = true;
 bool tb_ios_inline_lookup = true;
 unsigned long tb_jc_ios_pages[TB_JC_IOS_PAGES / BITS_PER_LONG];
 bool tb_ios_xpage_enabled = true;
+bool tb_ios_xpage_tables_current;
 
 static bool ios_env_on(const char *name)
 {
@@ -921,13 +925,18 @@ void tb_ios_options_init(void)
  * page must follow that page's current mapping. Here such jumps chain too,
  * and the virtual pages they lead into are recorded (one bit per 4K page
  * of the 32-bit space). When a TLB flush covers a recorded page, or all
- * pages, every cross-page link is removed again, so the next jump looks
- * the block up through the new mapping. Xbox games rarely remap code, so
- * this is rare; data-page flushes only test a bit.
+ * pages, the pages are walked again: links into a page that now maps to
+ * other memory (or none) are removed, so the next jump looks the block up
+ * through the new mapping, and the rest stay. Fable flushes everything ~650
+ * times a second (log 34d86b03), most likely with the same mapping, and
+ * relinked ~170k jumps a second, each a code patch and cache flush. Only
+ * flushes after the tables changed (tb_ios_xpage_tables_current, and page
+ * flushes) are checked; others still remove every link.
  */
 #define XPAGE_PAGES (1u << 20)
 static unsigned long xpage_targets[XPAGE_PAGES / BITS_PER_LONG];
 static bool xpage_any;
+static unsigned int xpage_npages; /* bits set in xpage_targets */
 
 static inline uint32_t xpage_index(vaddr addr)
 {
@@ -940,6 +949,7 @@ void tb_ios_xpage_mark(vaddr pc)
 
     if (!test_bit(i, xpage_targets)) {
         set_bit(i, xpage_targets);
+        xpage_npages++;
         XEMU_IOS_EXEC_STAT(xpage_pages);
     }
     xpage_any = true;
@@ -988,28 +998,133 @@ static void xpage_unlink(TranslationBlock *orig, int n_orig)
 typedef struct XpageSlot {
     TranslationBlock *tb;
     int n;
+    vaddr page;          /* the virtual page the jump leads into */
+    tb_page_addr_t phys; /* the memory of the block it was linked to */
 } XpageSlot;
 
 static XpageSlot *xpage_slots;
 static size_t xpage_nslots, xpage_cap;
 
-void tb_ios_xpage_record(TranslationBlock *tb, int n)
+/* More pages than this to walk on a flush: remove every link instead */
+#define XPAGE_MAX_CHECKED 256
+
+/*
+ * The memory a virtual page maps to now, by walking the guest's page tables,
+ * in the same terms as tb_page_addr0 (a RAM offset); -1 if none.
+ */
+static tb_page_addr_t xpage_phys(CPUState *cpu, vaddr page)
 {
+    MemTxAttrs attrs;
+    hwaddr addr = cpu_get_phys_page_attrs_debug(cpu, page, &attrs);
+    hwaddr xlat, len = TARGET_PAGE_SIZE;
+
+    if (addr == -1) {
+        return -1;
+    }
+    RCU_READ_LOCK_GUARD();
+    MemoryRegion *mr = address_space_translate(
+        cpu_get_address_space(cpu, cpu_asidx_from_attrs(cpu, attrs)),
+        addr & TARGET_PAGE_MASK, &xlat, &len, false, attrs);
+    if (!memory_region_is_ram(mr) && !memory_region_is_romd(mr)) {
+        return -1;
+    }
+    return (memory_region_get_ram_addr(mr) + xlat) & TARGET_PAGE_MASK;
+}
+
+static void xpage_unlink_all(void);
+
+void tb_ios_xpage_record(TranslationBlock *tb, int n, vaddr pc,
+                         const TranslationBlock *dest)
+{
+    /*
+     * Already listed: the slot was not flushed since, so its page still
+     * maps as recorded (a flush that removes a link also drops its slot).
+     */
     if (tb->ios_xpage_listed & (1 << n)) {
         return;
     }
+
+    /*
+     * The block's own memory, not a walk now: the guest may have changed its
+     * tables without a flush yet, and the link must go when it does flush.
+     */
+    vaddr page = pc & TARGET_PAGE_MASK;
+    tb_page_addr_t phys = tb_page_addr0(dest) & TARGET_PAGE_MASK;
     if (xpage_nslots == xpage_cap) {
         xpage_cap = xpage_cap ? xpage_cap * 2 : 1024;
         xpage_slots = g_renew(XpageSlot, xpage_slots, xpage_cap);
     }
-    xpage_slots[xpage_nslots++] = (XpageSlot){ tb, n };
+    xpage_slots[xpage_nslots++] = (XpageSlot){ tb, n, page, phys };
     tb->ios_xpage_listed |= 1 << n;
+}
+
+/*
+ * After a flush, with the page tables already in their new state: keep the
+ * links into pages that still map to the same memory, remove the others.
+ */
+static void xpage_check_all(CPUState *cpu)
+{
+    /* Walk each page once (~5 links share a page) */
+    static struct {
+        vaddr page;
+        tb_page_addr_t phys;
+        unsigned int pass;
+    } walked[512];
+    static unsigned int pass;
+    size_t kept = 0;
+
+    if (xpage_npages > XPAGE_MAX_CHECKED) {
+        xpage_unlink_all();
+        return;
+    }
+    XEMU_IOS_EXEC_STAT(xpage_checks);
+    if (++pass == 0) {
+        memset(walked, 0, sizeof(walked));
+        pass = 1;
+    }
+
+    xpage_any = false;
+    xpage_npages = 0;
+    bitmap_zero(xpage_targets, XPAGE_PAGES);
+    qemu_thread_jit_write();
+    for (size_t i = 0; i < xpage_nslots; i++) {
+        XpageSlot slot = xpage_slots[i];
+        uintptr_t ptr = qatomic_read(&slot.tb->jmp_dest[slot.n]);
+
+        if (ptr && !(ptr & 1)) {
+            unsigned int w = xpage_index(slot.page) % ARRAY_SIZE(walked);
+            if (walked[w].pass != pass || walked[w].page != slot.page) {
+                walked[w].page = slot.page;
+                walked[w].phys = xpage_phys(cpu, slot.page);
+                walked[w].pass = pass;
+            }
+            if (walked[w].phys == slot.phys) {
+                uint32_t bit = xpage_index(slot.page);
+                if (!test_bit(bit, xpage_targets)) {
+                    set_bit(bit, xpage_targets);
+                    xpage_npages++;
+                }
+                xpage_slots[kept++] = slot;
+                continue;
+            }
+            xpage_unlink(slot.tb, slot.n);
+        }
+        /* Gone, or unlinked: may be linked (and listed) again */
+        slot.tb->ios_xpage_listed &= ~(1 << slot.n);
+    }
+    qemu_thread_jit_execute();
+    xpage_nslots = kept;
+    xpage_any = kept != 0;
+    if (unlikely(xemu_ios_exec_stats_on)) {
+        xemu_ios_exec_stats.xpage_kept += kept;
+    }
 }
 
 static void xpage_unlink_all(void)
 {
     XEMU_IOS_EXEC_STAT(xpage_unlink_all);
     xpage_any = false;
+    xpage_npages = 0;
     bitmap_zero(xpage_targets, XPAGE_PAGES);
     /* As tb_phys_invalidate__locked: may run inside a helper */
     qemu_thread_jit_write();
@@ -1028,10 +1143,12 @@ static void xpage_reset(void)
 {
     xpage_nslots = 0;
     xpage_any = false;
+    xpage_npages = 0;
     bitmap_zero(xpage_targets, XPAGE_PAGES);
 }
 
-void tb_ios_xpage_flush(vaddr addr, vaddr npages)
+/* A page flush (x86: INVLPG) comes after the guest changed the entry */
+void tb_ios_xpage_flush(CPUState *cpu, vaddr addr, vaddr npages)
 {
     if (likely(!xpage_any)) {
         return;
@@ -1042,15 +1159,21 @@ void tb_ios_xpage_flush(vaddr addr, vaddr npages)
     }
     for (vaddr i = 0; i < npages; i++) {
         if (test_bit(xpage_index(addr + i * TARGET_PAGE_SIZE), xpage_targets)) {
-            xpage_unlink_all();
+            xpage_check_all(cpu);
             return;
         }
     }
 }
 
-void tb_ios_xpage_flush_all(void)
+/* @cpu NULL, or the target did not say its tables are current: remove all */
+void tb_ios_xpage_flush_all(CPUState *cpu)
 {
-    if (xpage_any) {
+    if (!xpage_any) {
+        return;
+    }
+    if (cpu && tb_ios_xpage_tables_current) {
+        xpage_check_all(cpu);
+    } else {
         xpage_unlink_all();
     }
 }

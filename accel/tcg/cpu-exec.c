@@ -877,7 +877,7 @@ void tb_set_jmp_target(TranslationBlock *tb, int n, uintptr_t addr)
 
     tb->jmp_target_addr[n] = addr;
 #ifdef CONFIG_IOS
-    if (xemu_ios_universal_jit_is_enabled() &&
+    if (xemu_ios_universal_jit_needs_copy() &&
         !xemu_ios_universal_jit_copy_code(
             (void *)tcg_splitwx_to_rx(&tb->jmp_target_addr[n]),
             &tb->jmp_target_addr[n], sizeof(tb->jmp_target_addr[n]))) {
@@ -887,7 +887,7 @@ void tb_set_jmp_target(TranslationBlock *tb, int n, uintptr_t addr)
 #endif
     tb_target_set_jmp_target(c_tb, n, jmp_rx, jmp_rw);
 #ifdef CONFIG_IOS
-    if (xemu_ios_universal_jit_is_enabled() &&
+    if (xemu_ios_universal_jit_needs_copy() &&
         !xemu_ios_universal_jit_copy_code((void *)jmp_rx, (void *)jmp_rw, 4)) {
         error_report("Universal.js failed to copy TCG branch patch into RX memory");
         exit(1);
@@ -1300,7 +1300,7 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
                     tb_add_jump(last_tb, tb_exit, tb);
                     if (qatomic_read(&last_tb->jmp_dest[tb_exit]) ==
                         (uintptr_t)tb) {
-                        tb_ios_xpage_record(last_tb, tb_exit);
+                        tb_ios_xpage_record(last_tb, tb_exit, s.pc, tb);
                     }
                 } else
 #endif
@@ -1511,13 +1511,14 @@ void xemu_ios_exec_stats_report(double seconds)
             "xemu_ios: exec: lookups by kind: direct=%.0f/s ret=%.0f/s "
             "indirect=%.0f/s far=%.0f/s other=%.0f/s | tlb_flush_page=%.0f/s "
             "jc_page_clear=%.0f/s jc_page_scan=%.0f/s | cross-page: links=%.0f/s new_pages=%.0f/s "
-            "unlink_all=%.0f/s unlinked=%.0f/s\n",
+            "unlink_all=%.0f/s unlinked=%.0f/s checks=%.0f/s kept=%.0f/s\n",
             st.lookup_kind[1] / seconds, st.lookup_kind[2] / seconds,
             st.lookup_kind[3] / seconds, st.lookup_kind[4] / seconds,
             st.lookup_kind[0] / seconds, st.tlb_flush_page / seconds,
             st.jc_page_clear / seconds, st.jc_page_scan / seconds,
             st.xpage_links / seconds,
             st.xpage_pages / seconds, st.xpage_unlink_all / seconds,
-            st.xpage_unlinked / seconds);
+            st.xpage_unlinked / seconds, st.xpage_checks / seconds,
+            st.xpage_kept / seconds);
 }
 #endif
