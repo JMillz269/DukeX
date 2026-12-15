@@ -98,6 +98,7 @@ static pthread_cond_t ios_spin_cv = PTHREAD_COND_INITIALIZER;
 static int ios_spin_waiting;
 
 void xemu_ios_spin_wake(void);
+void xemu_ios_spin_wake_gpu_idle(void); /* hw/xbox/nv2a/pfifo.c */
 
 #ifdef CONFIG_IOS
 /*
@@ -125,6 +126,41 @@ void xemu_ios_spin_wake(void)
         pthread_cond_signal(&ios_spin_cv);
         pthread_mutex_unlock(&ios_spin_mu);
     }
+}
+
+static uint64_t ios_spin_gpu_wakes;
+
+/*
+ * From the GPU thread when it runs out of work: a guest loop polling for the
+ * GPU to finish (which raises no interrupt) gets to see it at once, so the
+ * spin wait can be long.
+ */
+void xemu_ios_spin_wake_gpu_idle(void)
+{
+    if (qatomic_read(&ios_spin_waiting)) {
+        qatomic_inc(&ios_spin_gpu_wakes);
+        xemu_ios_spin_wake();
+    }
+}
+
+/*
+ * Longest spin wait, in steps doubling from 50 us. Was 200 us: Fable's idle
+ * loop then woke ~2000 times a second and spun ~30% of the emulator thread
+ * (log 9f86f61f). XEMU_IOS_SPIN_MAX_US sets it (50-3200).
+ */
+static int ios_spin_max_shift(void)
+{
+    static int shift = -1;
+
+    if (shift < 0) {
+        const char *v = getenv("XEMU_IOS_SPIN_MAX_US");
+        int max_us = v ? atoi(v) : 800;
+        shift = 0;
+        while (shift < 6 && (50 << (shift + 1)) <= max_us) {
+            shift++;
+        }
+    }
+    return shift;
 }
 
 bool ios_spin_yield_enabled(void)
@@ -156,7 +192,7 @@ void helper_ios_spin_check(CPUX86State *env)
         uint32_t eflags;
     } prev;
     static int same;
-    static uint64_t checks, sleeps, slept_us, woken;
+    static uint64_t checks, sleeps, slept_us, woken, changed;
     static int64_t last_log_us;
     CPUState *cs = env_cpu(env);
 
@@ -168,6 +204,7 @@ void helper_ios_spin_check(CPUX86State *env)
         same++;
     } else {
         same = 0;
+        changed++;
         memcpy(prev.regs, env->regs, sizeof(prev.regs));
         prev.cc_dst = env->cc_dst;
         prev.cc_src = env->cc_src;
@@ -179,12 +216,13 @@ void helper_ios_spin_check(CPUX86State *env)
     if (same >= 3 && !qatomic_read(&cs->exit_request) &&
         !qatomic_read(&cs->interrupt_request)) {
         /*
-         * Wait 50 us, then 100 and 200 us while the loop stays unchanged.
-         * An interrupt (qemu_cpu_kick -> xemu_ios_spin_wake) ends the
-         * wait at once, so a loop waiting on a timer-driven counter sleeps
-         * until the tick instead of waking ~10,000 times a second.
+         * Wait 50 us, then double up to ios_spin_max_shift while the loop
+         * stays unchanged. An interrupt (qemu_cpu_kick -> xemu_ios_spin_wake)
+         * or the GPU going idle ends the wait at once, so a loop waiting on
+         * a timer-driven counter sleeps until the tick instead of waking
+         * thousands of times a second.
          */
-        int shift = MIN(same - 3, 2);
+        int shift = MIN(same - 3, ios_spin_max_shift());
         int64_t t0 = g_get_monotonic_time();
         struct timespec ts = { 0, (50 << shift) * 1000 };
 
@@ -213,11 +251,13 @@ void helper_ios_spin_check(CPUX86State *env)
                 fprintf(stderr,
                         "xemu_ios: spin-yield: checks=%" PRIu64
                         " sleeps=%" PRIu64 " slept_ms=%" PRIu64
-                        " woken_by_irq=%" PRIu64 "\n",
-                        checks, sleeps, slept_us / 1000, woken);
+                        " woken_by_irq=%" PRIu64 " changed=%" PRIu64
+                        " gpu_wakes=%" PRIu64 "\n",
+                        checks, sleeps, slept_us / 1000, woken, changed,
+                        qatomic_xchg(&ios_spin_gpu_wakes, 0));
             }
             last_log_us = now;
-            checks = sleeps = slept_us = woken = 0;
+            checks = sleeps = slept_us = woken = changed = 0;
         }
     }
 }

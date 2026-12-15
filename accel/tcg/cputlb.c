@@ -1038,6 +1038,17 @@ void tlb_reset_dirty(CPUState *cpu, uintptr_t start, uintptr_t length)
         unsigned int n = tlb_n_entries(fast);
         unsigned int i;
 
+#ifdef CONFIG_IOS
+        /*
+         * Not filled since its last flush, which emptied the main and victim
+         * tables: nothing to mark. Most MMU indexes are never used by the
+         * Xbox, and this ran ~1400 times a second in Fable.
+         */
+        if (!(cpu->neg.tlb.c.dirty & (1 << mmu_idx))) {
+            continue;
+        }
+#endif
+
         for (i = 0; i < n; i++) {
             tlb_reset_dirty_range_locked(&desc->fulltlb[i], &fast->table[i],
                                          start, length);

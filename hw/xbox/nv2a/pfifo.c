@@ -494,6 +494,10 @@ static void pfifo_run_pusher(NV2AState *d)
     }
 }
 
+#ifdef CONFIG_IOS
+void xemu_ios_spin_wake_gpu_idle(void); /* target/i386/tcg/misc_helper.c */
+#endif
+
 void *pfifo_thread(void *arg)
 {
     NV2AState *d = (NV2AState *)arg;
@@ -519,6 +523,9 @@ void *pfifo_thread(void *arg)
 
         if (!d->pfifo.fifo_kick) {
             qemu_cond_broadcast(&d->pfifo.fifo_idle_cond);
+#ifdef CONFIG_IOS
+            xemu_ios_spin_wake_gpu_idle();
+#endif
 
             // Both the pusher and puller are waiting for some action
             qemu_cond_wait(&d->pfifo.fifo_cond, &d->pfifo.lock);
