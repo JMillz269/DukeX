@@ -969,6 +969,63 @@ static inline void copy_tlb_helper_locked(CPUTLBEntry *d, const CPUTLBEntry *s)
  * We must take tlb_c.lock to avoid racing with another vCPU update. The only
  * thing actually updated is the target TLB entry ->addr_write flags.
  */
+#ifdef XBOX
+/* Called with tlb_c.lock held: drop @te if it maps RAM in [start, end) */
+static bool tlb_flush_ram_entry_locked(CPUTLBEntry *te, CPUTLBEntryFull *full,
+                                       ram_addr_t start, ram_addr_t end)
+{
+    uint64_t addr = te->addr_read != -1 ? te->addr_read :
+                    te->addr_write != -1 ? te->addr_write : te->addr_code;
+
+    if (addr == -1) {
+        return false;
+    }
+    /* As mem_check_access_callback_vaddr finds an entry's RAM address */
+    ram_addr_t ram = (full->xlat_section & TARGET_PAGE_MASK) +
+                     (addr & TARGET_PAGE_MASK);
+    if (ram + TARGET_PAGE_SIZE <= start || ram >= end) {
+        return false;
+    }
+    memset(te, -1, sizeof(*te));
+    return true;
+}
+
+/*
+ * Drop the TLB entries (main and victim, every MMU index) that map guest RAM
+ * in [start, start + len), so the next access refills them and sees memory
+ * access callbacks added there. Unlike tlb_flush, entries elsewhere, the
+ * jump cache and the links between translated blocks stay. Runs on @cpu.
+ */
+void tlb_flush_ram_range(CPUState *cpu, ram_addr_t start, ram_addr_t len)
+{
+    ram_addr_t end = start + len;
+
+    assert_cpu_is_self(cpu);
+    XEMU_IOS_EXEC_STAT(tlb_flush_ram_range);
+    qemu_spin_lock(&cpu->neg.tlb.c.lock);
+    for (int mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
+        CPUTLBDesc *desc = &cpu->neg.tlb.d[mmu_idx];
+        CPUTLBDescFast *fast = cpu_tlb_fast(cpu, mmu_idx);
+        unsigned int n = tlb_n_entries(fast);
+
+        if (!(cpu->neg.tlb.c.dirty & (1 << mmu_idx))) {
+            continue; /* flushed since last used */
+        }
+        for (unsigned int i = 0; i < n; i++) {
+            if (tlb_flush_ram_entry_locked(&fast->table[i], &desc->fulltlb[i],
+                                           start, end)) {
+                tlb_n_used_entries_dec(cpu, mmu_idx);
+            }
+        }
+        for (unsigned int i = 0; i < CPU_VTLB_SIZE; i++) {
+            tlb_flush_ram_entry_locked(&desc->vtable[i], &desc->vfulltlb[i],
+                                       start, end);
+        }
+    }
+    qemu_spin_unlock(&cpu->neg.tlb.c.lock);
+}
+#endif
+
 void tlb_reset_dirty(CPUState *cpu, uintptr_t start, uintptr_t length)
 {
     int mmu_idx;

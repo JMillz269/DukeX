@@ -30,6 +30,7 @@ typedef struct XemuIosExecStats {
     uint64_t xpage_unlinked;   /* links removed */
     uint64_t xpage_checks;     /* flushes that re-walked the pages instead */
     uint64_t xpage_kept;       /* ... links kept by them */
+    uint64_t tlb_flush_ram_range; /* watch changes, instead of full flushes */
     uint64_t flush_by[8];      /* full TLB flushes by TB_IOS_FLUSH_* */
     uint64_t cc_all;           /* helper_cc_compute_all calls */
     uint64_t cc_all_op[64];    /* ... by CC_OP */

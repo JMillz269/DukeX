@@ -880,6 +880,33 @@ static void __attribute__((constructor)) access_callback_lock_init(void)
     qemu_rec_mutex_init(&access_callback_lock);
 }
 
+/*
+ * Watches were added and removed with a full TLB flush each (~1400 a second
+ * in Fable, log 979d1c69), which also emptied the jump cache and removed the
+ * links between translated blocks. Only the entries for the watched RAM need
+ * to go: their refill sees the watch (tlb_set_page_full). Setting
+ * XEMU_IOS_WATCH_FULL_FLUSH=1 brings back the full flush.
+ */
+static bool watch_full_flush(void)
+{
+    static int full = -1;
+
+    if (full < 0) {
+        const char *env = getenv("XEMU_IOS_WATCH_FULL_FLUSH");
+        full = env && env[0] == '1';
+    }
+    return full;
+}
+
+static void watch_flush(CPUState *cpu, MemAccessCallback *cb)
+{
+    if (watch_full_flush()) {
+        tlb_flush(cpu);
+    } else {
+        tlb_flush_ram_range(cpu, cb->addr, cb->len);
+    }
+}
+
 static void do_mem_access_callback_insert(CPUState *cpu, run_on_cpu_data data)
 
 {
@@ -887,6 +914,7 @@ static void do_mem_access_callback_insert(CPUState *cpu, run_on_cpu_data data)
     qemu_rec_mutex_lock(&access_callback_lock);
     QTAILQ_INSERT_TAIL(&cpu->mem_access_callbacks, cb, entry);
     qemu_rec_mutex_unlock(&access_callback_lock);
+    watch_flush(cpu, cb);
 }
 
 MemAccessCallback *mem_access_callback_insert(CPUState *cpu, MemoryRegion *mr,
@@ -903,11 +931,9 @@ MemAccessCallback *mem_access_callback_insert(CPUState *cpu, MemoryRegion *mr,
     cb->func = func;
     cb->opaque = opaque;
 
+    /* The list is per CPU: only this CPU's TLB needs flushing (in there) */
     async_safe_run_on_cpu(cpu, do_mem_access_callback_insert,
                           RUN_ON_CPU_HOST_PTR(cb));
-
-    // FIXME: flush only applicable pages
-    tlb_flush_all_cpus_synced(cpu);
 
     return cb;
 }
@@ -918,8 +944,10 @@ static void do_mem_access_callback_remove_by_ref(CPUState *cpu,
     MemAccessCallback *cb = (MemAccessCallback *)data.host_ptr;
     qemu_rec_mutex_lock(&access_callback_lock);
     QTAILQ_REMOVE(&cpu->mem_access_callbacks, cb, entry);
-    g_free(cb);
     qemu_rec_mutex_unlock(&access_callback_lock);
+    /* So the pages go back to the fast path (other watches refill marked) */
+    watch_flush(cpu, cb);
+    g_free(cb);
 }
 
 void mem_access_callback_remove_by_ref(CPUState *cpu, MemAccessCallback *cb)
@@ -930,9 +958,6 @@ void mem_access_callback_remove_by_ref(CPUState *cpu, MemAccessCallback *cb)
 
     async_safe_run_on_cpu(cpu, do_mem_access_callback_remove_by_ref,
                           RUN_ON_CPU_HOST_PTR(cb));
-
-    // FIXME: flush only applicable pages
-    tlb_flush_all_cpus_synced(cpu);
 }
 
 void mem_check_access_callback_vaddr(CPUState *cpu,

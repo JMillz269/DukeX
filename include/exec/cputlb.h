@@ -140,6 +140,11 @@ void tlb_flush(CPUState *cpu);
  */
 void tlb_flush_all_cpus_synced(CPUState *src_cpu);
 
+#ifdef XBOX
+/* Drop @cpu's TLB entries for guest RAM in a range; run on @cpu */
+void tlb_flush_ram_range(CPUState *cpu, ram_addr_t start, ram_addr_t len);
+#endif
+
 /**
  * tlb_flush_page_by_mmuidx:
  * @cpu: CPU whose TLB should be flushed
