@@ -193,6 +193,9 @@ void helper_ios_spin_check(CPUX86State *env)
     } prev;
     static int same;
     static uint64_t checks, sleeps, slept_us, woken, changed;
+    /* Which state differed, per changed check: regs, cc_dst/src/src2/op, flags */
+    static uint64_t diff_count[CPU_NB_REGS + 5];
+    static bool code_dumped;
     static int64_t last_log_us;
     CPUState *cs = env_cpu(env);
 
@@ -203,6 +206,14 @@ void helper_ios_spin_check(CPUX86State *env)
         prev.eflags == env->eflags) {
         same++;
     } else {
+        for (int i = 0; i < CPU_NB_REGS; i++) {
+            diff_count[i] += prev.regs[i] != env->regs[i];
+        }
+        diff_count[CPU_NB_REGS] += prev.cc_dst != env->cc_dst;
+        diff_count[CPU_NB_REGS + 1] += prev.cc_src != env->cc_src;
+        diff_count[CPU_NB_REGS + 2] += prev.cc_src2 != env->cc_src2;
+        diff_count[CPU_NB_REGS + 3] += prev.cc_op != env->cc_op;
+        diff_count[CPU_NB_REGS + 4] += prev.eflags != env->eflags;
         same = 0;
         changed++;
         memcpy(prev.regs, env->regs, sizeof(prev.regs));
@@ -256,6 +267,47 @@ void helper_ios_spin_check(CPUX86State *env)
                         checks, sleeps, slept_us / 1000, woken, changed,
                         qatomic_xchg(&ios_spin_gpu_wakes, 0));
             }
+            if (last_log_us && changed) {
+                /*
+                 * Diagnostic: what keeps the loop from looking idle. Fable's
+                 * hot block 0x80024a90 (kernel) changed on ~94% of checks in
+                 * log b83e450b; dump its code once to see what it does.
+                 */
+                static const char *const names[] = {
+                    "eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi",
+                };
+                GString *str = g_string_new("xemu_ios: spin-yield changed:");
+                for (int i = 0; i < CPU_NB_REGS + 5; i++) {
+                    const char *name =
+                        i < 8 ? names[i] :
+                        i < CPU_NB_REGS ? "r8+" :
+                        (const char *[]){ "cc_dst", "cc_src", "cc_src2",
+                                          "cc_op", "eflags" }[i - CPU_NB_REGS];
+                    if (diff_count[i]) {
+                        g_string_append_printf(str, " %s=%" PRIu64 "%%",
+                                               name,
+                                               diff_count[i] * 100 / changed);
+                    }
+                }
+                g_string_append_printf(str, " eip=%08x", (uint32_t)env->eip);
+                fprintf(stderr, "%s\n", str->str);
+                g_string_free(str, true);
+                if (!code_dumped) {
+                    uint8_t code[96];
+                    code_dumped = true;
+                    if (cpu_memory_rw_debug(cs, 0x80024a60, code,
+                                            sizeof(code), false) == 0) {
+                        GString *hex = g_string_new(
+                            "xemu_ios: spin-yield code 80024a60:");
+                        for (int i = 0; i < sizeof(code); i++) {
+                            g_string_append_printf(hex, " %02x", code[i]);
+                        }
+                        fprintf(stderr, "%s\n", hex->str);
+                        g_string_free(hex, true);
+                    }
+                }
+            }
+            memset(diff_count, 0, sizeof(diff_count));
             last_log_us = now;
             checks = sleeps = slept_us = woken = changed = 0;
         }
