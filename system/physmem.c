@@ -3226,7 +3226,14 @@ static void tcg_log_global_after_sync(MemoryListener *listener)
 
 static void tcg_commit_cpu(CPUState *cpu, run_on_cpu_data data)
 {
+#ifdef CONFIG_IOS
+    /* Runs on the vCPU after the new map is in place */
+    tb_ios_flush_source = TB_IOS_FLUSH_MEMORY;
+#endif
     tlb_flush(cpu);
+#ifdef CONFIG_IOS
+    tb_ios_flush_source = TB_IOS_FLUSH_OTHER;
+#endif
 }
 
 static void tcg_commit(MemoryListener *listener)

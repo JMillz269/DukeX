@@ -899,7 +899,7 @@ bool tb_jmp_cache_ios_mixed = true;
 bool tb_ios_inline_lookup = true;
 unsigned long tb_jc_ios_pages[TB_JC_IOS_PAGES / BITS_PER_LONG];
 bool tb_ios_xpage_enabled = true;
-bool tb_ios_xpage_tables_current;
+int tb_ios_flush_source;
 
 static bool ios_env_on(const char *name)
 {
@@ -930,8 +930,9 @@ void tb_ios_options_init(void)
  * through the new mapping, and the rest stay. Fable flushes everything ~650
  * times a second (log 34d86b03), most likely with the same mapping, and
  * relinked ~170k jumps a second, each a code patch and cache flush. Only
- * flushes after the tables changed (tb_ios_xpage_tables_current, and page
- * flushes) are checked; others still remove every link.
+ * flushes whose cause is known not to change the mapping afterwards
+ * (tb_ios_flush_source, and page flushes) are checked; others still remove
+ * every link.
  */
 #define XPAGE_PAGES (1u << 20)
 static unsigned long xpage_targets[XPAGE_PAGES / BITS_PER_LONG];
@@ -1165,13 +1166,18 @@ void tb_ios_xpage_flush(CPUState *cpu, vaddr addr, vaddr npages)
     }
 }
 
-/* @cpu NULL, or the target did not say its tables are current: remove all */
+/* @cpu NULL, or the flush may precede a mapping change: remove all */
 void tb_ios_xpage_flush_all(CPUState *cpu)
 {
+    int source = cpu ? tb_ios_flush_source : TB_IOS_FLUSH_OTHER;
+
+    if (unlikely(xemu_ios_exec_stats_on)) {
+        xemu_ios_exec_stats.flush_by[source]++;
+    }
     if (!xpage_any) {
         return;
     }
-    if (cpu && tb_ios_xpage_tables_current) {
+    if (source >= TB_IOS_FLUSH_CR3 && source <= TB_IOS_FLUSH_MEMORY) {
         xpage_check_all(cpu);
     } else {
         xpage_unlink_all();

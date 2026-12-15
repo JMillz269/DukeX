@@ -1511,7 +1511,9 @@ void xemu_ios_exec_stats_report(double seconds)
             "xemu_ios: exec: lookups by kind: direct=%.0f/s ret=%.0f/s "
             "indirect=%.0f/s far=%.0f/s other=%.0f/s | tlb_flush_page=%.0f/s "
             "jc_page_clear=%.0f/s jc_page_scan=%.0f/s | cross-page: links=%.0f/s new_pages=%.0f/s "
-            "unlink_all=%.0f/s unlinked=%.0f/s checks=%.0f/s kept=%.0f/s\n",
+            "unlink_all=%.0f/s unlinked=%.0f/s checks=%.0f/s kept=%.0f/s | "
+            "full flushes: cr3=%.0f/s pge=%.0f/s wp=%.0f/s memory=%.0f/s "
+            "paging=%.0f/s a20=%.0f/s other=%.0f/s\n",
             st.lookup_kind[1] / seconds, st.lookup_kind[2] / seconds,
             st.lookup_kind[3] / seconds, st.lookup_kind[4] / seconds,
             st.lookup_kind[0] / seconds, st.tlb_flush_page / seconds,
@@ -1519,6 +1521,13 @@ void xemu_ios_exec_stats_report(double seconds)
             st.xpage_links / seconds,
             st.xpage_pages / seconds, st.xpage_unlink_all / seconds,
             st.xpage_unlinked / seconds, st.xpage_checks / seconds,
-            st.xpage_kept / seconds);
+            st.xpage_kept / seconds,
+            st.flush_by[TB_IOS_FLUSH_CR3] / seconds,
+            st.flush_by[TB_IOS_FLUSH_PGE] / seconds,
+            st.flush_by[TB_IOS_FLUSH_WP] / seconds,
+            st.flush_by[TB_IOS_FLUSH_MEMORY] / seconds,
+            st.flush_by[TB_IOS_FLUSH_PAGING] / seconds,
+            st.flush_by[TB_IOS_FLUSH_A20] / seconds,
+            st.flush_by[TB_IOS_FLUSH_OTHER] / seconds);
 }
 #endif
