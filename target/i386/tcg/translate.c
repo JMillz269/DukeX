@@ -3099,7 +3099,7 @@ static void gen_jmp_rel(DisasContext *s, MemOp ot, int diff, int tb_num)
         tcg_gen_st_i32(ctr, tcg_env, offsetof(CPUX86State, ios_spin_ctr));
         tcg_gen_andi_i32(ctr, ctr, 0x7f);
         tcg_gen_brcondi_i32(TCG_COND_NE, ctr, 0, skip);
-        gen_helper_ios_spin_check(tcg_env);
+        gen_helper_ios_spin_check(tcg_env, tcg_constant_tl(new_pc));
         gen_set_label(skip);
     }
 #endif

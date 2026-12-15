@@ -183,49 +183,96 @@ bool ios_spin_yield_enabled(void)
  * a very short time instead.  Guest time is unaffected: the virtual clock
  * follows the host clock, and pending interrupts/exits cut the sleep short.
  */
-void helper_ios_spin_check(CPUX86State *env)
+/*
+ * The Xbox kernel's idle loop (KiIdleLoop), as in Fable's kernel at
+ * 0x80024a96 (log 24004e4f):
+ *     sti; nop; nop; cli
+ *     cmp [ebp], ebp; je 1f          ; DPC list empty?
+ *     mov cl, 2; call ...; call ...  ; drain DPCs
+ * 1:  cmp dword [ebx + 0x2c], 0      ; next thread?
+ *     je <sti>
+ * Taking that branch back means nothing is ready to run until an interrupt:
+ * the same as HLT. The bytes are checked at the loop head and at the test.
+ */
+static bool ios_is_kernel_idle_loop(CPUState *cs, target_ulong pc)
 {
-    static struct {
-        target_ulong regs[CPU_NB_REGS];
-        target_ulong cc_dst, cc_src, cc_src2;
-        uint32_t cc_op;
-        uint32_t eflags;
-    } prev;
-    static int same;
-    static uint64_t checks, sleeps, slept_us, woken, changed;
-    /* Which state differed, per changed check: regs, cc_dst/src/src2/op, flags */
-    static uint64_t diff_count[CPU_NB_REGS + 5];
-    static bool code_dumped;
+    static const uint8_t head[] = { 0xfb, 0x90, 0x90, 0xfa,
+                                    0x3b, 0x6d, 0x00, 0x74, 0x0c };
+    static const uint8_t test[] = { 0x83, 0x7b, 0x2c, 0x00, 0x74, 0xe5 };
+    uint8_t code[0x15 + sizeof(test)];
+
+    return cpu_memory_rw_debug(cs, pc, code, sizeof(code), false) == 0 &&
+           memcmp(code, head, sizeof(head)) == 0 &&
+           memcmp(code + 0x15, test, sizeof(test)) == 0;
+}
+
+/*
+ * State per loop (by the branch target): one shared snapshot compared loops
+ * against each other. Fable alternates between the kernel idle loop and its
+ * own polling loop, so ~94% of checks looked changed and rarely slept.
+ */
+typedef struct IosSpinLoop {
+    target_ulong pc;
+    bool valid, idle;
+    int same;
+    uint64_t last_check;
+    target_ulong regs[CPU_NB_REGS];
+    target_ulong cc_dst, cc_src, cc_src2;
+    uint32_t cc_op;
+    uint32_t eflags;
+} IosSpinLoop;
+
+static void ios_spin_snapshot(IosSpinLoop *l, CPUX86State *env)
+{
+    memcpy(l->regs, env->regs, sizeof(l->regs));
+    l->cc_dst = env->cc_dst;
+    l->cc_src = env->cc_src;
+    l->cc_src2 = env->cc_src2;
+    l->cc_op = env->cc_op;
+    l->eflags = env->eflags;
+}
+
+static bool ios_spin_unchanged(IosSpinLoop *l, CPUX86State *env)
+{
+    return memcmp(l->regs, env->regs, sizeof(l->regs)) == 0 &&
+           l->cc_dst == env->cc_dst && l->cc_src == env->cc_src &&
+           l->cc_src2 == env->cc_src2 && l->cc_op == env->cc_op &&
+           l->eflags == env->eflags;
+}
+
+void helper_ios_spin_check(CPUX86State *env, target_ulong loop_pc)
+{
+    static IosSpinLoop loops[16];
+    static uint64_t checks, sleeps, idle_sleeps, slept_us, woken, changed;
     static int64_t last_log_us;
     CPUState *cs = env_cpu(env);
+    IosSpinLoop *l = &loops[(loop_pc >> 2) % ARRAY_SIZE(loops)];
+    int64_t wait_us = 0;
 
     checks++;
-    if (memcmp(prev.regs, env->regs, sizeof(prev.regs)) == 0 &&
-        prev.cc_dst == env->cc_dst && prev.cc_src == env->cc_src &&
-        prev.cc_src2 == env->cc_src2 && prev.cc_op == env->cc_op &&
-        prev.eflags == env->eflags) {
-        same++;
+    if (!l->valid || l->pc != loop_pc) {
+        l->valid = true;
+        l->pc = loop_pc;
+        l->idle = ios_is_kernel_idle_loop(cs, loop_pc);
+        l->same = 0;
+        ios_spin_snapshot(l, env);
+    } else if (checks - l->last_check > 64) {
+        /* Last seen long ago: start over */
+        l->same = 0;
+        ios_spin_snapshot(l, env);
+    } else if (ios_spin_unchanged(l, env)) {
+        l->same++;
     } else {
-        for (int i = 0; i < CPU_NB_REGS; i++) {
-            diff_count[i] += prev.regs[i] != env->regs[i];
-        }
-        diff_count[CPU_NB_REGS] += prev.cc_dst != env->cc_dst;
-        diff_count[CPU_NB_REGS + 1] += prev.cc_src != env->cc_src;
-        diff_count[CPU_NB_REGS + 2] += prev.cc_src2 != env->cc_src2;
-        diff_count[CPU_NB_REGS + 3] += prev.cc_op != env->cc_op;
-        diff_count[CPU_NB_REGS + 4] += prev.eflags != env->eflags;
-        same = 0;
+        l->same = 0;
         changed++;
-        memcpy(prev.regs, env->regs, sizeof(prev.regs));
-        prev.cc_dst = env->cc_dst;
-        prev.cc_src = env->cc_src;
-        prev.cc_src2 = env->cc_src2;
-        prev.cc_op = env->cc_op;
-        prev.eflags = env->eflags;
+        ios_spin_snapshot(l, env);
     }
+    l->last_check = checks;
 
-    if (same >= 3 && !qatomic_read(&cs->exit_request) &&
-        !qatomic_read(&cs->interrupt_request)) {
+    if (l->idle) {
+        /* Like HLT: wait for the interrupt (the timer ticks every 1 ms) */
+        wait_us = 2000;
+    } else if (l->same >= 3) {
         /*
          * Wait 50 us, then double up to ios_spin_max_shift while the loop
          * stays unchanged. An interrupt (qemu_cpu_kick -> xemu_ios_spin_wake)
@@ -233,9 +280,13 @@ void helper_ios_spin_check(CPUX86State *env)
          * a timer-driven counter sleeps until the tick instead of waking
          * thousands of times a second.
          */
-        int shift = MIN(same - 3, ios_spin_max_shift());
+        wait_us = 50 << MIN(l->same - 3, ios_spin_max_shift());
+    }
+
+    if (wait_us && !qatomic_read(&cs->exit_request) &&
+        !qatomic_read(&cs->interrupt_request)) {
         int64_t t0 = g_get_monotonic_time();
-        struct timespec ts = { 0, (50 << shift) * 1000 };
+        struct timespec ts = { wait_us / 1000000, (wait_us % 1000000) * 1000 };
 
         pthread_mutex_lock(&ios_spin_mu);
         qatomic_set(&ios_spin_waiting, 1);
@@ -248,6 +299,7 @@ void helper_ios_spin_check(CPUX86State *env)
         qatomic_set(&ios_spin_waiting, 0);
         pthread_mutex_unlock(&ios_spin_mu);
         sleeps++;
+        idle_sleeps += l->idle;
         slept_us += g_get_monotonic_time() - t0;
         if (qatomic_read(&cs->interrupt_request) ||
             qatomic_read(&cs->exit_request)) {
@@ -261,55 +313,15 @@ void helper_ios_spin_check(CPUX86State *env)
             if (last_log_us) {
                 fprintf(stderr,
                         "xemu_ios: spin-yield: checks=%" PRIu64
-                        " sleeps=%" PRIu64 " slept_ms=%" PRIu64
+                        " sleeps=%" PRIu64 " (kernel_idle=%" PRIu64 ")"
+                        " slept_ms=%" PRIu64
                         " woken_by_irq=%" PRIu64 " changed=%" PRIu64
                         " gpu_wakes=%" PRIu64 "\n",
-                        checks, sleeps, slept_us / 1000, woken, changed,
-                        qatomic_xchg(&ios_spin_gpu_wakes, 0));
+                        checks, sleeps, idle_sleeps, slept_us / 1000, woken,
+                        changed, qatomic_xchg(&ios_spin_gpu_wakes, 0));
             }
-            if (last_log_us && changed) {
-                /*
-                 * Diagnostic: what keeps the loop from looking idle. Fable's
-                 * hot block 0x80024a90 (kernel) changed on ~94% of checks in
-                 * log b83e450b; dump its code once to see what it does.
-                 */
-                static const char *const names[] = {
-                    "eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi",
-                };
-                GString *str = g_string_new("xemu_ios: spin-yield changed:");
-                for (int i = 0; i < CPU_NB_REGS + 5; i++) {
-                    const char *name =
-                        i < 8 ? names[i] :
-                        i < CPU_NB_REGS ? "r8+" :
-                        (const char *[]){ "cc_dst", "cc_src", "cc_src2",
-                                          "cc_op", "eflags" }[i - CPU_NB_REGS];
-                    if (diff_count[i]) {
-                        g_string_append_printf(str, " %s=%" PRIu64 "%%",
-                                               name,
-                                               diff_count[i] * 100 / changed);
-                    }
-                }
-                g_string_append_printf(str, " eip=%08x", (uint32_t)env->eip);
-                fprintf(stderr, "%s\n", str->str);
-                g_string_free(str, true);
-                if (!code_dumped) {
-                    uint8_t code[96];
-                    code_dumped = true;
-                    if (cpu_memory_rw_debug(cs, 0x80024a60, code,
-                                            sizeof(code), false) == 0) {
-                        GString *hex = g_string_new(
-                            "xemu_ios: spin-yield code 80024a60:");
-                        for (int i = 0; i < sizeof(code); i++) {
-                            g_string_append_printf(hex, " %02x", code[i]);
-                        }
-                        fprintf(stderr, "%s\n", hex->str);
-                        g_string_free(hex, true);
-                    }
-                }
-            }
-            memset(diff_count, 0, sizeof(diff_count));
             last_log_us = now;
-            checks = sleeps = slept_us = woken = changed = 0;
+            checks = sleeps = idle_sleeps = slept_us = woken = changed = 0;
         }
     }
 }
