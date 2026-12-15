@@ -155,6 +155,8 @@ typedef struct MtlStats {
     unsigned int uploads, downloads;
     unsigned int evict_downloads, cpu_downloads, read_downloads;
     unsigned int queued_stores, store_waits, layout_changes;
+    unsigned int cpu_store_waits, texture_store_waits; /* Of those */
+    unsigned int store_waits_avoided; /* Write backs under GPU copies */
     unsigned int swizzled_targets; /* Draws and clears into them */
     unsigned int texture_uploads, surface_textures, surface_copies;
     unsigned int composite_textures, composite_copies;

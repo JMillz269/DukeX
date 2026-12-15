@@ -85,6 +85,40 @@ static bool overlaps_retired(PGRAPHMtlState *r, hwaddr start, hwaddr len)
     return false;
 }
 
+/*
+ * Whether a range needs a queued write back to arrive: one overlaps a part of
+ * it that none of the surfaces in keep covers.
+ */
+static bool needs_retired(PGRAPHMtlState *r, hwaddr start, hwaddr len,
+                          MtlSurface *const *keep, unsigned int num_keep)
+{
+    MtlSurface *retired;
+
+    QTAILQ_FOREACH(retired, &r->retired, entry) {
+        if (!overlaps(retired, start, len)) {
+            continue;
+        }
+        hwaddr at = MAX(start, retired->vram_addr);
+        hwaddr end = MIN(start + len, retired->vram_addr + retired->size);
+        bool moved = true;
+        while (at < end && moved) {
+            moved = false;
+            for (unsigned int i = 0; i < num_keep; i++) {
+                /* A level never drawn to is not copied: it is read */
+                if (keep[i] && keep[i]->write_seq && keep[i]->vram_addr <= at &&
+                    at < keep[i]->vram_addr + keep[i]->size) {
+                    at = keep[i]->vram_addr + keep[i]->size;
+                    moved = true;
+                }
+            }
+        }
+        if (at < end) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void free_retired(PGRAPHMtlState *r, MtlSurface *surface)
 {
     if (tcg_enabled() && surface->access_cb) {
@@ -339,6 +373,7 @@ void pgraph_mtl_process_pending_downloads(NV2AState *d)
     }
     if (r->retired_wanted) {
         r->stats.store_waits++;
+        r->stats.cpu_store_waits++;
         pgraph_mtl_wait(d);
     }
 
@@ -503,9 +538,15 @@ void pgraph_mtl_download_surfaces_in_range_except(NV2AState *d, hwaddr start,
         }
     }
     download_depth_in_range(d, start, len, UINT64_MAX, true);
-    if (overlaps_retired(r, start, len)) {
+    /*
+     * The kept surfaces are copied from the GPU over whatever memory holds
+     * there, so a write back that lands under them need not be waited for.
+     */
+    if (needs_retired(r, start, len, keep, num_keep)) {
         r->stats.store_waits++;
         pgraph_mtl_wait(d);
+    } else if (overlaps_retired(r, start, len)) {
+        r->stats.store_waits_avoided++;
     }
 }
 

@@ -1144,7 +1144,9 @@ void pgraph_mtl_bind_textures(NV2AState *d, const MtlProgram *program,
         if (!used[i] || !slot_stale(pg, slot, i)) {
             continue;
         }
+        unsigned int waits = r->stats.store_waits;
         look_up(d, i, slot);
+        r->stats.texture_store_waits += r->stats.store_waits - waits;
         pg->texture_dirty[i] = false;
         slot->valid = true;
         slot->flip = r->guest_flips;
