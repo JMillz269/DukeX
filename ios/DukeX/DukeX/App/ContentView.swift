@@ -267,6 +267,8 @@ struct ContentView: View {
                 }
             }
             .task {
+                // First, before any network work can delay or block it.
+                await startJITArenaAtLaunch()
                 profileStore.refresh()
                 await refreshProfileSocialNowIfAuthenticated()
                 startXBLiveRealtimeStatusRefreshIfNeeded()
@@ -278,10 +280,8 @@ struct ContentView: View {
                 if resumePendingAutoJITLaunchIfNeeded() {
                     return
                 }
-                // Dashboard auto launch continues when the JIT trip finishes.
-                if requestJITArenaIfNeeded() {
-                    return
-                }
+                // Dashboard auto launch waits while a JIT trip is pending and
+                // continues when it finishes.
                 autoLaunchIfRequested()
             }
             .onChange(of: scenePhase) { newPhase in
@@ -1051,20 +1051,62 @@ struct ContentView: View {
         }
     }
 
-    /// Asks StikDebug for JIT as soon as the app opens, so the arena is taken
-    /// while the debugger is attached and nothing waits on it after a game
-    /// starts. Returns true when the trip was started.
+    /// Gets JIT as soon as the app opens, so nothing waits on it once a game
+    /// starts. If a debugger is already attached (the app was opened through
+    /// StikDebug) the arena is taken right away; otherwise StikDebug is asked
+    /// to attach and the arena is taken when it returns.
+    private func startJITArenaAtLaunch() async {
+        guard !runtime.jitReady else {
+            return
+        }
+        guard store.autoJITBeforeLaunchEnabled || UniversalJITSupport.requiresUniversalJS else {
+            NSLog("JIT arena: not started (auto JIT before launch is off)")
+            return
+        }
+        guard UniversalJITSupport.requiresJITHandoff(for: store.universalJITEnabled) else {
+            NSLog("JIT arena: not started (JIT hand-off not required)")
+            return
+        }
+        guard !runtime.state.isRunning, !runtime.state.isParked, !runtime.needsAppRestart else {
+            NSLog("JIT arena: not started (core already started)")
+            return
+        }
+
+        if UniversalJITSupport.requiresUniversalJS, store.universalJITEnabled {
+            // Cheap when no debugger is attached: it returns without asking.
+            try? runtime.prepareBeforeAutoJIT()
+            if await runtime.prepareJITArena(sizeMB: store.tbCacheSize.rawValue + 32) {
+                NSLog("JIT arena: taken at launch, debugger was already attached")
+                return
+            }
+        }
+
+        guard store.autoJITBeforeLaunchEnabled else {
+            return
+        }
+        // A URL to another app does not open until this one is active.
+        for _ in 0..<20 where UIApplication.shared.applicationState != .active {
+            try? await Task.sleep(nanoseconds: 250_000_000)
+        }
+        requestJITArenaIfNeeded()
+    }
+
     @discardableResult
     private func requestJITArenaIfNeeded() -> Bool {
         guard !runtime.jitReady,
               !runtime.state.isRunning,
               !runtime.state.isParked,
               !runtime.needsAppRestart,
-              !autoJIT.hasPendingLaunch,
               store.autoJITBeforeLaunchEnabled,
               UniversalJITSupport.requiresJITHandoff(for: store.universalJITEnabled) else {
+            NSLog("JIT arena: trip not requested (ready=%d)", runtime.jitReady ? 1 : 0)
             return false
         }
+        guard !autoJIT.hasPendingLaunch else {
+            NSLog("JIT arena: trip not requested (a JIT request is already pending)")
+            return false
+        }
+        NSLog("JIT arena: asking StikDebug for JIT")
         try? runtime.prepareBeforeAutoJIT()
         autoJIT.requestJIT(for: .arena, scriptName: UniversalJITSupport.currentMode.stikDebugScriptName) { message in
             store.message = message
