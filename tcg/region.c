@@ -725,7 +725,13 @@ static int alloc_code_gen_buffer(size_t size, int splitwx, Error **errp)
         size_t dsp_size = xemu_ios_dsp_jit_region_wanted();
         /* TCG's buffer, followed by the audio DSP JIT's region if wanted */
         size_t map_size = size + dsp_size;
+        /* Prepared at app start, while the debugger was still attached */
+        bool from_arena = xemu_ios_jit_arena_take(map_size, &buf_rw, &buf_rx);
 
+        if (from_arena) {
+            fprintf(stderr, "xemu-ios: JIT arena handed to TCG (%zu bytes)\n",
+                    map_size);
+        } else {
         flags = MAP_PRIVATE | MAP_ANONYMOUS;
 
         buf_rx = mmap(NULL, map_size, host_prot_read_exec(), flags, -1, 0);
@@ -774,6 +780,7 @@ static int alloc_code_gen_buffer(size_t size, int splitwx, Error **errp)
             munmap(buf_rw, map_size);
             munmap(buf_rx, map_size);
             return -1;
+        }
         }
 
         region.start_aligned = buf_rw;

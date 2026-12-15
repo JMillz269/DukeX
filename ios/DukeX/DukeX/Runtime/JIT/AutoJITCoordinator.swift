@@ -16,9 +16,14 @@ enum CoverSelectionError: LocalizedError {
 enum AutoJITLaunchTarget: String {
     case dashboard
     case game
+    /// Not a launch: the JIT trip made when the app opens, which prepares
+    /// the JIT arena so nothing needs to ask for JIT once a game starts.
+    case arena
 
     var displayName: String {
         switch self {
+        case .arena:
+            return "JIT"
         case .dashboard:
             return "Dashboard"
         case .game:
@@ -49,6 +54,10 @@ final class StikDebugAutoJITCoordinator: ObservableObject {
     var shouldSuppressAutomaticDashboardLaunch: Bool {
         Date().timeIntervalSince1970 <
             UserDefaults.standard.double(forKey: Self.suppressAutomaticDashboardLaunchUntilKey)
+    }
+
+    var isArenaPending: Bool {
+        pendingTarget == .arena
     }
 
     var hasObservedStikDebugTrip: Bool {
@@ -153,7 +162,7 @@ final class StikDebugAutoJITCoordinator: ObservableObject {
         }
 
         clearPending()
-        status = "Launching \(target.displayName) after JIT"
+        status = target == .arena ? "Preparing JIT" : "Launching \(target.displayName) after JIT"
         return target
     }
 

@@ -278,6 +278,10 @@ struct ContentView: View {
                 if resumePendingAutoJITLaunchIfNeeded() {
                     return
                 }
+                // Dashboard auto launch continues when the JIT trip finishes.
+                if requestJITArenaIfNeeded() {
+                    return
+                }
                 autoLaunchIfRequested()
             }
             .onChange(of: scenePhase) { newPhase in
@@ -780,6 +784,14 @@ struct ContentView: View {
             return
         }
 
+        if autoJIT.isArenaPending {
+            store.message = UserMessage(
+                title: "Setting Up JIT",
+                detail: "DukeX is still enabling JIT. Try again in a moment."
+            )
+            return
+        }
+
         let plan = try makePlan(for: target)
         activeRuntimeWasGame = target == .game
         // A parked core already has JIT: switch discs right away.
@@ -787,7 +799,8 @@ struct ContentView: View {
             launchRuntime(plan, target: target)
             return
         }
-        guard plan.requiresJITHandoff && store.autoJITBeforeLaunchEnabled else {
+        // The JIT trip made when the app opened already covers this launch.
+        guard plan.requiresJITHandoff && store.autoJITBeforeLaunchEnabled && !runtime.jitReady else {
             launchRuntime(plan, target: target)
             return
         }
@@ -1038,6 +1051,39 @@ struct ContentView: View {
         }
     }
 
+    /// Asks StikDebug for JIT as soon as the app opens, so the arena is taken
+    /// while the debugger is attached and nothing waits on it after a game
+    /// starts. Returns true when the trip was started.
+    @discardableResult
+    private func requestJITArenaIfNeeded() -> Bool {
+        guard !runtime.jitReady,
+              !runtime.state.isRunning,
+              !runtime.state.isParked,
+              !runtime.needsAppRestart,
+              !autoJIT.hasPendingLaunch,
+              store.autoJITBeforeLaunchEnabled,
+              UniversalJITSupport.requiresJITHandoff(for: store.universalJITEnabled) else {
+            return false
+        }
+        try? runtime.prepareBeforeAutoJIT()
+        autoJIT.requestJIT(for: .arena, scriptName: UniversalJITSupport.currentMode.stikDebugScriptName) { message in
+            store.message = message
+        }
+        scheduleAutoJITFallbackIfNeeded()
+        return true
+    }
+
+    private func finishJITArenaTrip() async {
+        if UniversalJITSupport.requiresUniversalJS {
+            // The same TB cache size a launch will ask for, plus the DSP region.
+            _ = await runtime.prepareJITArena(sizeMB: store.tbCacheSize.rawValue + 32)
+        } else {
+            runtime.markJITReadyWithoutArena()
+        }
+        autoJIT.clearPendingForFreshAutomaticLaunch()
+        autoLaunchIfRequested()
+    }
+
     private func launchWithoutAutoJIT(_ target: AutoJITLaunchTarget) {
         do {
             let plan = try makePlan(for: target)
@@ -1078,6 +1124,8 @@ struct ContentView: View {
             return try store.makeDashboardLaunchPlan()
         case .game:
             return try store.makeLaunchPlan()
+        case .arena:
+            throw LaunchPlanError.missing("A launch target")
         }
     }
 
@@ -1101,7 +1149,11 @@ struct ContentView: View {
 
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 750_000_000)
-            launchWithoutAutoJIT(target)
+            if target == .arena {
+                await finishJITArenaTrip()
+            } else {
+                launchWithoutAutoJIT(target)
+            }
         }
         return true
     }

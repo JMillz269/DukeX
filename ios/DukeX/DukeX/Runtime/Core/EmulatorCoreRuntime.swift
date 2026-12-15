@@ -96,6 +96,7 @@ final class EmulatorCoreRuntime: ObservableObject {
         UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
     ) -> Int32
     private typealias XemuPrimeCoroutines = @convention(c) (CUnsignedInt) -> Void
+    private typealias XemuPrepareJITArena = @convention(c) (Int) -> Bool
     fileprivate typealias XemuSetExternalMetalLayer = @convention(c) (UnsafeMutableRawPointer?) -> Void
     private typealias XemuRequestShutdown = @convention(c) () -> Void
     fileprivate typealias QemuSystemResetRequest = @convention(c) (Int32) -> Void
@@ -388,6 +389,45 @@ final class EmulatorCoreRuntime: ObservableObject {
         state = .running(plan.gameName)
         NSLog("Switched game to %@", plan.gameName)
         return true
+    }
+
+    /// True once JIT is available to this process before any game starts: the
+    /// arena is prepared (Universal.js devices) or the debugger enabled JIT
+    /// (devices without TXM). A launch then needs no JIT trip of its own.
+    @Published private(set) var jitReady = false
+
+    /// Marks JIT ready after a trip that needs no arena.
+    func markJITReadyWithoutArena() {
+        jitReady = true
+    }
+
+    /// Takes the executable arena from the debugger while it is attached and
+    /// detaches it. The core's TCG buffer and DSP region are carved out of it
+    /// when a game starts. Runs the broker call off the main thread.
+    func prepareJITArena(sizeMB: Int) async -> Bool {
+        if jitReady {
+            return true
+        }
+        guard !state.isRunning else {
+            return false
+        }
+        do {
+            _ = try loadEntryPoint()
+        } catch {
+            NSLog("JIT arena: core not loaded: %@", error.localizedDescription)
+            return false
+        }
+        guard let handle,
+              let symbol = dlsym(handle, "xemu_ios_jit_arena_prepare") else {
+            NSLog("JIT arena: core has no xemu_ios_jit_arena_prepare")
+            return false
+        }
+        let prepare = unsafeBitCast(symbol, to: XemuPrepareJITArena.self)
+        let size = sizeMB * 1024 * 1024
+        let ok = await Task.detached(priority: .userInitiated) { prepare(size) }.value
+        NSLog("JIT arena: %@ (%d MB)", ok ? "ready" : "not prepared", sizeMB)
+        jitReady = ok
+        return ok
     }
 
     func prepareBeforeAutoJIT(coroutineReserve: CUnsignedInt = 640) throws {

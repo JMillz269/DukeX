@@ -17,6 +17,9 @@
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
 #include <libkern/OSCacheControl.h>
+#include <mach/mach.h>
+#include <sys/mman.h>
+#include <sys/sysctl.h>
 #endif
 
 static bool universal_jit_enabled;
@@ -298,6 +301,141 @@ bool xemu_ios_dsp_jit_region(void **rw, void **rx, size_t *size)
     return dsp_jit_size != 0;
 }
 
+/*
+ * JIT arena: one executable region requested from the debugger when the app
+ * opens, before any game starts. The broker detaches right after preparing
+ * it, so everything that needs JIT memory later (the TCG buffer, the DSP
+ * region) is carved out of this one allocation instead of asking again.
+ */
+static GMutex arena_lock;
+static void *arena_rw;
+static void *arena_rx;
+static size_t arena_size;
+static bool arena_taken;
+
+#if XEMU_IOS_UNIVERSAL_JIT_BRK
+static bool ios_jit_is_traced(void)
+{
+    struct kinfo_proc info;
+    size_t len = sizeof(info);
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid() };
+
+    memset(&info, 0, sizeof(info));
+    if (sysctl(mib, 4, &info, &len, NULL, 0) != 0) {
+        return false;
+    }
+    return (info.kp_proc.p_flag & P_TRACED) != 0;
+}
+#endif
+
+bool xemu_ios_jit_arena_prepare(size_t size)
+{
+#if XEMU_IOS_UNIVERSAL_JIT_BRK
+    size_t page = getpagesize();
+    void *rx, *prepared;
+    vm_address_t rw = 0;
+    vm_prot_t cur_prot, max_prot;
+    const char *detach_env;
+    bool ok = false;
+
+    size = ROUND_UP(size, page);
+    g_mutex_lock(&arena_lock);
+
+    if (arena_rx != NULL) {
+        ok = size <= arena_size;
+        goto out;
+    }
+
+    /*
+     * brk with no debugger attached is a SIGTRAP that kills the app, so only
+     * ask while one is attached.
+     */
+    if (!ios_jit_is_traced()) {
+        fprintf(stderr, "xemu-ios: JIT arena: no debugger attached\n");
+        goto out;
+    }
+
+    xemu_ios_universal_jit_set_enabled(true);
+
+    rx = mmap(NULL, size, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS,
+              -1, 0);
+    if (rx == MAP_FAILED) {
+        fprintf(stderr, "xemu-ios: JIT arena: mmap of %zu bytes failed\n",
+                size);
+        goto out;
+    }
+
+    fprintf(stderr, "xemu-ios: JIT arena: preparing %p (%zu bytes)\n", rx, size);
+    prepared = jit26_prepare_region(rx, size);
+    detach_env = getenv("XEMU_IOS_UNIVERSAL_JIT_DETACH");
+    if (detach_env == NULL || g_ascii_strcasecmp(detach_env, "0") != 0) {
+        fprintf(stderr, "xemu-ios: JIT arena: detach broker\n");
+        jit26_detach();
+    }
+    if (prepared != rx) {
+        fprintf(stderr, "xemu-ios: JIT arena: broker returned %p for %p\n",
+                prepared, rx);
+        munmap(rx, size);
+        goto out;
+    }
+
+    if (vm_remap(mach_task_self(), &rw, size, 0, VM_FLAGS_ANYWHERE,
+                 mach_task_self(), (vm_address_t)rx, FALSE, &cur_prot,
+                 &max_prot, VM_INHERIT_NONE) != KERN_SUCCESS ||
+        mprotect((void *)rw, size, PROT_READ | PROT_WRITE) != 0) {
+        fprintf(stderr, "xemu-ios: JIT arena: writable alias failed\n");
+        if (rw != 0) {
+            munmap((void *)rw, size);
+        }
+        munmap(rx, size);
+        goto out;
+    }
+
+    arena_rx = rx;
+    arena_rw = (void *)rw;
+    arena_size = size;
+    ok = true;
+    fprintf(stderr, "xemu-ios: JIT arena: ready rw=%p rx=%p size=%zu\n",
+            arena_rw, arena_rx, arena_size);
+
+out:
+    g_mutex_unlock(&arena_lock);
+    return ok;
+#else
+    (void)size;
+    return false;
+#endif
+}
+
+bool xemu_ios_jit_arena_ready(void)
+{
+    bool ready;
+
+    g_mutex_lock(&arena_lock);
+    ready = arena_rx != NULL;
+    g_mutex_unlock(&arena_lock);
+    return ready;
+}
+
+bool xemu_ios_jit_arena_take(size_t size, void **rw, void **rx)
+{
+    bool ok = false;
+
+    g_mutex_lock(&arena_lock);
+    if (arena_rx != NULL && !arena_taken && size <= arena_size) {
+        arena_taken = true;
+        *rw = arena_rw;
+        *rx = arena_rx;
+        ok = true;
+    } else if (arena_rx != NULL) {
+        fprintf(stderr,
+                "xemu-ios: JIT arena: not used (%zu bytes wanted, %zu held%s)\n",
+                size, arena_size, arena_taken ? ", already taken" : "");
+    }
+    g_mutex_unlock(&arena_lock);
+    return ok;
+}
+
 void xemu_ios_universal_jit_set_enabled(bool enabled)
 {
     universal_jit_enabled = enabled;
@@ -336,6 +474,13 @@ void *xemu_ios_universal_jit_prepare_region(void *addr, size_t size)
 
     if (!xemu_ios_universal_jit_is_enabled() || size == 0) {
         return addr;
+    }
+
+    /* brk without a debugger attached kills the app with SIGTRAP */
+    if (!ios_jit_is_traced()) {
+        warn_report("Universal.js: no debugger attached, JIT region not "
+                    "prepared");
+        return NULL;
     }
 
     fprintf(stderr, "xemu-ios: Universal.js preparing JIT region %p (%zu bytes)\n",
