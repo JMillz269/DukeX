@@ -18,6 +18,7 @@
 #include "qemu/timer.h"
 #ifdef CONFIG_IOS
 #include "ui/xemu-ios-tcg-profile.h"
+#include "ui/xemu-ios-qos.h"
 #endif
 
 #define MAX_LOGGED_FAILURES 4
@@ -344,6 +345,7 @@ static void *compiler_thread(void *opaque)
 {
     MtlCompiler *compiler = opaque;
 
+    xemu_ios_thread_qos(XEMU_IOS_QOS_SHADER, "nv2a.mtl_compiler");
 #ifdef CONFIG_IOS
     xemu_ios_profile_register_thread("nv2a.mtl_compiler");
 #endif

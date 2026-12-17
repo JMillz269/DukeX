@@ -58,8 +58,10 @@ final class NativeMetalPresenterView: UIView {
         contentScaleFactor = scale
         metalLayer.contentsScale = scale
 
-        let width = max(1.0, bounds.width * scale)
-        let height = max(1.0, bounds.height * scale)
+        // The layer keeps the screen's scale; only the drawable can be smaller
+        let pixelScale = PresentScaleCap.launchValue.effectiveScale(screenScale: scale)
+        let width = max(1.0, bounds.width * pixelScale)
+        let height = max(1.0, bounds.height * pixelScale)
         let size = CGSize(width: width, height: height)
         guard metalLayer.drawableSize != size else {
             return

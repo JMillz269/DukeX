@@ -858,6 +858,9 @@ final class EmulatorCoreRuntime: ObservableObject {
             ("XEMU_IOS_PRESENTER_FIT", DisplayFitMode.current.environmentValue),
             ("XEMU_IOS_CONSOLE_VIDEO_MODE", ConsoleVideoMode.current.environmentValue),
             ("XEMU_IOS_METAL_SCALE", ResolutionScale.current.environmentValue),
+            // Same value the presenter view uses (read once per app run)
+            ("XEMU_IOS_PRESENT_SCALE_CAP", PresentScaleCap.launchValue.environmentValue),
+            ("XEMU_IOS_LOW_QOS", EfficiencyThreadsMode.current.environmentValue),
             ("XEMU_IOS_METAL_FXAA",
              UserDefaults.standard.bool(forKey: EmulatorFileStore.metalFXAAEnabledKey) ? "1" : "0"),
             ("XEMU_IOS_PRESENTER_LINEAR_FILTER", "1"),

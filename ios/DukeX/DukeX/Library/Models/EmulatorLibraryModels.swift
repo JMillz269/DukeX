@@ -798,6 +798,77 @@ enum ResolutionScale: Int, CaseIterable, Identifiable {
     }
 }
 
+/// How many pixels per point the final picture is presented with. The game is
+/// drawn at its own size and stretched to the screen, so a lower cap makes the
+/// last GPU pass cheaper (less heat); the display hardware does the stretching.
+/// Read once per app run: the layer's size is set both here and in the core,
+/// and the two must agree.
+enum PresentScaleCap: Int, CaseIterable, Identifiable {
+    case native = 0
+    case two = 2
+    case oneAndHalf = 15
+    case one = 1
+
+    var id: Int { rawValue }
+
+    static let defaultsKey = "DukeXPresentScaleCap"
+
+    /// The value this app run uses, read on first use.
+    static let launchValue: PresentScaleCap =
+        PresentScaleCap(rawValue: UserDefaults.standard.integer(forKey: defaultsKey)) ?? .native
+
+    static var current: PresentScaleCap {
+        PresentScaleCap(rawValue: UserDefaults.standard.integer(forKey: defaultsKey)) ?? .native
+    }
+
+    var title: String {
+        self == .native ? "Native" : "\(environmentValue)x"
+    }
+
+    /// XEMU_IOS_PRESENT_SCALE_CAP (0 = the screen's own scale)
+    var environmentValue: String {
+        switch self {
+        case .native: return "0"
+        case .oneAndHalf: return "1.5"
+        default: return String(rawValue)
+        }
+    }
+
+    /// Pixels per point for a screen of the given scale.
+    func effectiveScale(screenScale: CGFloat) -> CGFloat {
+        guard self != .native, let cap = Double(environmentValue), CGFloat(cap) < screenScale else {
+            return screenScale
+        }
+        return CGFloat(cap)
+    }
+}
+
+/// Which background threads run at utility priority, which lets iOS put them
+/// on the efficiency cores. XEMU_IOS_LOW_QOS.
+enum EfficiencyThreadsMode: Int, CaseIterable, Identifiable {
+    case off = 0
+    case shaders = 1
+    case shadersAndAudio = 2
+
+    var id: Int { rawValue }
+
+    static let defaultsKey = "DukeXEfficiencyThreadsMode"
+
+    static var current: EfficiencyThreadsMode {
+        EfficiencyThreadsMode(rawValue: UserDefaults.standard.integer(forKey: defaultsKey)) ?? .off
+    }
+
+    var title: String {
+        switch self {
+        case .off: return "Off"
+        case .shaders: return "Shaders"
+        case .shadersAndAudio: return "Shaders + Audio"
+        }
+    }
+
+    var environmentValue: String { String(rawValue) }
+}
+
 /// The Xbox's own TV setting (dashboard: Normal / Letterbox / Widescreen),
 /// stored in the EEPROM. Games read it when they start; widescreen games then
 /// render 16:9. As Saved leaves the EEPROM as it is.

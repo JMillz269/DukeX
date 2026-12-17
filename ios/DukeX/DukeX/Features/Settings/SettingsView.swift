@@ -85,6 +85,19 @@ struct SettingsView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 
+                Picker(selection: $store.presentScaleCap) {
+                    ForEach(PresentScaleCap.allCases) { cap in
+                        Text(cap.title).tag(cap)
+                    }
+                } label: {
+                    Label("Display Sharpness", systemImage: "scope")
+                }
+                .pickerStyle(.segmented)
+
+                Text("Native (default): the final picture uses every pixel of the screen. 2x, 1.5x or 1x: it uses fewer pixels per point and iOS stretches it, which saves GPU work and heat. The game itself is drawn the same; only the last step and the touch controls get a little softer. Fully close and reopen DukeX after changing it.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
                 Toggle(isOn: $store.metalFXAAEnabled) {
                     Label("Anti-aliasing (FXAA)", systemImage: "wand.and.stars")
                 }
@@ -278,6 +291,19 @@ struct SettingsView: View {
                 }
 
                 Text("On: audio voices read guest memory directly, which uses less CPU. Off: the old, slower way. Turn off only to compare, or if audio sounds wrong. Changes apply on the next launch.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
+                Picker(selection: $store.efficiencyThreadsMode) {
+                    ForEach(EfficiencyThreadsMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                } label: {
+                    Label("CPU: Efficiency Threads", systemImage: "leaf")
+                }
+                .pickerStyle(.segmented)
+
+                Text("Off (default): as before. Shaders: shader building runs at utility priority, which lets iOS use the efficiency cores (less heat, but new shaders can take a little longer, so models may pop in for a moment in new areas). Shaders + Audio: also the audio voice workers; if sound crackles, go back to Shaders or Off. Changes apply on the next launch.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 

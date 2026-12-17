@@ -77,6 +77,16 @@ final class EmulatorFileStore: ObservableObject {
             UserDefaults.standard.set(resolutionScale.rawValue, forKey: ResolutionScale.defaultsKey)
         }
     }
+    @Published var presentScaleCap: PresentScaleCap {
+        didSet {
+            UserDefaults.standard.set(presentScaleCap.rawValue, forKey: PresentScaleCap.defaultsKey)
+        }
+    }
+    @Published var efficiencyThreadsMode: EfficiencyThreadsMode {
+        didSet {
+            UserDefaults.standard.set(efficiencyThreadsMode.rawValue, forKey: EfficiencyThreadsMode.defaultsKey)
+        }
+    }
     static let metalFXAAEnabledKey = "DukeXMetalFXAAEnabled"
     @Published var metalFXAAEnabled: Bool {
         didSet {
@@ -567,6 +577,8 @@ final class EmulatorFileStore: ObservableObject {
         displayAspectMode = DisplayAspectMode.current
         displayFitMode = DisplayFitMode.current
         resolutionScale = ResolutionScale.current
+        presentScaleCap = PresentScaleCap.current
+        efficiencyThreadsMode = EfficiencyThreadsMode.current
         metalFXAAEnabled = UserDefaults.standard.bool(forKey: Self.metalFXAAEnabledKey)
         consoleVideoMode = ConsoleVideoMode.current
         metalHUDEnabled = UserDefaults.standard.object(forKey: Self.metalHUDEnabledKey) as? Bool ?? false

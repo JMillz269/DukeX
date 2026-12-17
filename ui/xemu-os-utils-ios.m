@@ -28,6 +28,25 @@ void xemu_ios_set_metal_renderer_presenting(bool presenting)
     g_metal_renderer_presenting = presenting;
 }
 
+/*
+ * XEMU_IOS_PRESENT_SCALE_CAP: the most pixels per point the presented picture
+ * uses (0 = the screen's own scale). The game is drawn at its own size and
+ * stretched to the screen, so a lower cap makes the final present pass
+ * cheaper and the display hardware does the stretching.
+ */
+static CGFloat present_pixel_scale(CGFloat screen_scale)
+{
+    const char *env = getenv("XEMU_IOS_PRESENT_SCALE_CAP");
+    double cap = env ? atof(env) : 0.0;
+    static double logged = -1.0;
+    if (logged != cap) {
+        logged = cap;
+        fprintf(stderr, "xemu_ios: present scale cap %.2f (screen scale %.2f)\n",
+                cap, screen_scale);
+    }
+    return (cap > 0.0 && cap < screen_scale) ? cap : screen_scale;
+}
+
 void xemu_ios_configure_presenter_metal_layer(void *metal_layer)
 {
     if (!metal_layer) {
@@ -58,8 +77,10 @@ void xemu_ios_configure_presenter_metal_layer(void *metal_layer)
     layer.contentsScale = scale;
 
     if (bounds.size.width > 0.0 && bounds.size.height > 0.0) {
-        layer.drawableSize = CGSizeMake(MAX(1.0, bounds.size.width * scale),
-                                        MAX(1.0, bounds.size.height * scale));
+        CGFloat pixel_scale = present_pixel_scale(scale);
+        layer.drawableSize =
+            CGSizeMake(MAX(1.0, bounds.size.width * pixel_scale),
+                       MAX(1.0, bounds.size.height * pixel_scale));
     }
 
     xemu_ios_configure_metal_layer_hud(metal_layer);

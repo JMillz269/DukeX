@@ -23,6 +23,7 @@
 #include "adpcm.h"
 #ifdef CONFIG_IOS
 #include "ui/xemu-ios-tcg-profile.h"
+#include "ui/xemu-ios-qos.h"
 #endif
 
 static const struct {
@@ -1912,6 +1913,7 @@ static void *voice_worker_thread(void *arg)
     VoiceWorkDispatch *vwd = &d->vp.voice_work_dispatch;
 
     rcu_register_thread();
+    xemu_ios_thread_qos(XEMU_IOS_QOS_AUDIO, "mcpx.voice_worker");
     qemu_mutex_lock(&vwd->lock);
 
     int worker_id = ctz64(vwd->workers_pending);
