@@ -303,7 +303,7 @@ struct SettingsView: View {
                 }
                 .pickerStyle(.segmented)
 
-                Text("Off (default): as before. Shaders: shader building runs at utility priority, which lets iOS use the efficiency cores (less heat, but new shaders can take a little longer, so models may pop in for a moment in new areas). Shaders + Audio: also the audio voice workers; if sound crackles, go back to Shaders or Off. Changes apply on the next launch.")
+                Text("Off (default): as before. Shaders: shader building runs at utility priority, which lets iOS use the efficiency cores (less heat, but new shaders can take a little longer, so models may pop in for a moment in new areas). Audio: the audio voice workers run at utility priority instead; if sound crackles, turn it off. Both: shaders and audio. Changes apply on the next launch.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 

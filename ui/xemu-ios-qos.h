@@ -3,9 +3,8 @@
  *
  * Setting a thread's quality-of-service class to utility lets iOS run it on
  * the efficiency cores, which use much less power than the performance cores.
- * Controlled by XEMU_IOS_LOW_QOS (read each time a thread starts):
- *   0 off (default), 1 shader build threads, 2 shader builds and audio voice
- *   workers.
+ * Controlled by XEMU_IOS_LOW_QOS, a bit mask read each time a thread starts:
+ *   0 off (default), 1 shader build threads, 2 audio voice workers, 3 both.
  */
 
 #ifndef XEMU_IOS_QOS_H
@@ -28,7 +27,7 @@ static inline void xemu_ios_thread_qos(XemuIosQosKind kind, const char *name)
 {
     const char *env = getenv("XEMU_IOS_LOW_QOS");
     int level = env ? atoi(env) : 0;
-    if (level < (int)kind) {
+    if (!(level & (int)kind)) {
         return;
     }
     int rc = pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);

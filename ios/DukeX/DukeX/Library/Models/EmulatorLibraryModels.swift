@@ -844,11 +844,12 @@ enum PresentScaleCap: Int, CaseIterable, Identifiable {
 }
 
 /// Which background threads run at utility priority, which lets iOS put them
-/// on the efficiency cores. XEMU_IOS_LOW_QOS.
+/// on the efficiency cores. XEMU_IOS_LOW_QOS (bit 1: shaders, bit 2: audio).
 enum EfficiencyThreadsMode: Int, CaseIterable, Identifiable {
     case off = 0
     case shaders = 1
-    case shadersAndAudio = 2
+    case audio = 2
+    case shadersAndAudio = 3
 
     var id: Int { rawValue }
 
@@ -862,7 +863,8 @@ enum EfficiencyThreadsMode: Int, CaseIterable, Identifiable {
         switch self {
         case .off: return "Off"
         case .shaders: return "Shaders"
-        case .shadersAndAudio: return "Shaders + Audio"
+        case .audio: return "Audio"
+        case .shadersAndAudio: return "Both"
         }
     }
 
