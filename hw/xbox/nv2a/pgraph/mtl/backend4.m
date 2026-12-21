@@ -284,10 +284,12 @@ struct MtlDepthState {
 
 struct MtlTexture {
     id<MTLTexture> texture;
+    MTLResourceID gpu; /* What an argument table holds for it */
 };
 
 struct MtlSampler {
     id<MTLSamplerState> state;
+    MTLResourceID gpu;
 };
 
 /*
@@ -373,6 +375,14 @@ typedef struct PassState {
     float blend_color[4];
     unsigned int stencil_ref;
     id<MTLDepthStencilState> depth_state;
+    /*
+     * What the draw pass put in the argument tables (0: nothing yet). Other
+     * passes use the same tables, but only after this one ended.
+     */
+    MTLGPUAddress vertex_at[MTL_NUM_ATTRIBUTES], vertex_uniforms_at;
+    MTLGPUAddress fragment_uniforms_at;
+    uint64_t textures[MTL_NUM_TEXTURE_SLOTS], samplers[MTL_NUM_TEXTURE_SLOTS];
+    bool texture_set[MTL_NUM_TEXTURE_SLOTS];
 } PassState;
 
 struct MtlBackend {
@@ -2820,34 +2830,48 @@ void mtl_draw(MtlBackend *backend, const MtlDraw *draw)
                          alpha:draw->blend_color[3]];
     }
 
-    /* The argument tables are read when the draw is made */
+    /* The argument tables are read when the draw is made, and keep the rest */
     MTLGPUAddress ring = backend->ring_gpu;
     for (unsigned int i = 0; i < MTL_NUM_ATTRIBUTES; i++) {
-        if (draw->attributes & (1u << i)) {
-            [lane->vtable setAddress:ring + draw->attribute_offsets[i]
-                             atIndex:i];
+        MTLGPUAddress at = ring + draw->attribute_offsets[i];
+        if ((draw->attributes & (1u << i)) && st->vertex_at[i] != at) {
+            st->vertex_at[i] = at;
+            [lane->vtable setAddress:at atIndex:i];
         }
     }
-    if (draw->has_vertex_uniforms) {
-        [lane->vtable setAddress:ring + draw->vertex_uniforms
+    if (draw->has_vertex_uniforms &&
+        st->vertex_uniforms_at != ring + draw->vertex_uniforms) {
+        st->vertex_uniforms_at = ring + draw->vertex_uniforms;
+        [lane->vtable setAddress:st->vertex_uniforms_at
                          atIndex:MTL_VERTEX_UNIFORM_INDEX];
     }
-    if (draw->has_fragment_uniforms) {
-        [lane->ftable setAddress:ring + draw->fragment_uniforms
+    if (draw->has_fragment_uniforms &&
+        st->fragment_uniforms_at != ring + draw->fragment_uniforms) {
+        st->fragment_uniforms_at = ring + draw->fragment_uniforms;
+        [lane->ftable setAddress:st->fragment_uniforms_at
                          atIndex:MTL_FRAGMENT_UNIFORM_INDEX];
     }
     for (unsigned int i = 0; i < MTL_NUM_TEXTURE_SLOTS; i++) {
         unsigned int kind = draw->samplers[i];
         if (kind != MTL_SAMPLER_NONE && kind <= MTL_SAMPLER_CUBE) {
             bool real = draw->textures[i] && draw->texture_samplers[i];
-            id<MTLTexture> texture = real ? draw->textures[i]->texture :
-                                            backend->dummy_textures[kind];
-            id<MTLSamplerState> sampler = real ?
-                draw->texture_samplers[i]->state : backend->dummy_sampler;
-            [lane->ftable setTexture:texture.gpuResourceID
-                             atIndex:MTL_FIRST_TEXTURE_INDEX + i];
-            [lane->ftable setSamplerState:sampler.gpuResourceID
-                                  atIndex:MTL_FIRST_TEXTURE_INDEX + i];
+            MTLResourceID texture =
+                real ? draw->textures[i]->gpu :
+                       backend->dummy_textures[kind].gpuResourceID;
+            MTLResourceID sampler = real ?
+                                        draw->texture_samplers[i]->gpu :
+                                        backend->dummy_sampler.gpuResourceID;
+            if (!st->texture_set[i] || st->textures[i] != texture._impl) {
+                st->textures[i] = texture._impl;
+                [lane->ftable setTexture:texture
+                                 atIndex:MTL_FIRST_TEXTURE_INDEX + i];
+            }
+            if (!st->texture_set[i] || st->samplers[i] != sampler._impl) {
+                st->samplers[i] = sampler._impl;
+                [lane->ftable setSamplerState:sampler
+                                      atIndex:MTL_FIRST_TEXTURE_INDEX + i];
+            }
+            st->texture_set[i] = true;
         }
     }
 
@@ -3001,6 +3025,7 @@ static MtlTexture *wrap_texture(id<MTLTexture> texture)
     }
     MtlTexture *wrapper = calloc(1, sizeof(*wrapper));
     wrapper->texture = texture;
+    wrapper->gpu = texture.gpuResourceID;
     return wrapper;
 }
 
@@ -3233,6 +3258,7 @@ MtlSampler *mtl_sampler_create(MtlBackend *backend, const MtlSamplerDesc *info)
 
         MtlSampler *sampler = calloc(1, sizeof(*sampler));
         sampler->state = state;
+        sampler->gpu = state.gpuResourceID;
         return sampler;
     }
 }
