@@ -65,6 +65,12 @@
 /* The largest texture side on the GPUs this runs on */
 #define MAX_TEXTURE_SIZE 16384
 #define MAX_LAYER_SETS 16
+/*
+ * Frame copies for late presents. A copy is only reused once nothing is still
+ * going to show it: the present lane can fall behind the main lane, and a
+ * copy overwritten while a present read it showed as coloured blocks.
+ */
+#define LATE_SLOTS 6
 
 static NSString *const shader_source =
     @"#include <metal_stdlib>\n"
@@ -383,8 +389,9 @@ struct MtlBackend {
      * drawable_queue. A drawable is then held for the short present pass
      * plus the time iOS keeps it, not for the whole frame's GPU work too.
      */
-    id<MTLTexture> late_textures[3];
+    id<MTLTexture> late_textures[LATE_SLOTS];
     unsigned int late_next;
+    int late_users[LATE_SLOTS]; /* Presents of each copy not done (atomic) */
     uint64_t late_seq;     /* Latest late present queued (atomic) */
     unsigned int late_skipped, late_presented; /* atomic */
     unsigned int submit_draws, draws_since_submit, submits;
@@ -518,6 +525,11 @@ struct MtlBackend {
         uint64_t res_ns, res_commits;        /* residency set commits */
         uint64_t commit_ns, commits;         /* committing to the queue */
         uint64_t feedback_calls, feedback_zero, errors;
+        /* Late presents: from the request to the present thread taking it,
+         * and waiting for a drawable there; frames dropped for lack of a
+         * free copy */
+        uint64_t late_runs, late_start_ns, late_start_max;
+        uint64_t late_drawable_ns, late_drawable_max, late_full;
         double last_report;
     } stats; /* Fields are added to from several threads: atomics */
 };
@@ -532,6 +544,16 @@ static uint64_t now_ns(void)
 
 #define STAT_ADD(backend, field, value) \
     __atomic_fetch_add(&(backend)->stats.field, (value), __ATOMIC_RELAXED)
+
+static void stat_max(uint64_t *field, uint64_t value)
+{
+    uint64_t old = __atomic_load_n(field, __ATOMIC_RELAXED);
+
+    while (value > old &&
+           !__atomic_compare_exchange_n(field, &old, value, true,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+    }
+}
 
 /* Images, textures and the like are destroyed without a backend argument */
 static MtlBackend *g_backend;
@@ -931,11 +953,33 @@ static void lane_commit(MtlBackend *backend, Lane *lane,
     __atomic_store_n(&lane->submitted, value, __ATOMIC_RELEASE);
 }
 
-/* Order everything this encoder does after all earlier work of the queue */
-static void barrier_before(id<MTL4CommandEncoder> encoder)
+/*
+ * Order this encoder after the earlier work of its queue that it depends on.
+ * The GPU only writes memory from fragment work (attachments, visibility
+ * results), blits and dispatches; vertex shaders only read what the CPU wrote
+ * (the ring and constants). So a render pass's fragment work, and a compute
+ * encoder's blits and dispatches, wait for earlier fragment, blit and
+ * dispatch work, and vertex work may start early, as it did with Metal's
+ * own hazard tracking. A full barrier on every encoder drained the GPU many
+ * times a frame (log 70d6d1ba: GPU 15-24 ms per frame vs ~10-20 ms classic).
+ * XEMU_IOS_METAL4_FULL_BARRIERS=1 restores the full barrier.
+ */
+static void barrier_before(id<MTL4CommandEncoder> encoder, bool render)
 {
-    [encoder barrierAfterQueueStages:MTLStageAll
-                         beforeStages:MTLStageAll
+    static int full = -1;
+    if (full < 0) {
+        const char *env = getenv("XEMU_IOS_METAL4_FULL_BARRIERS");
+        full = env && !strcmp(env, "1");
+        fprintf(stderr, "xemu_ios: metal4: %s barriers between passes\n",
+                full ? "full" : "stage");
+    }
+
+    MTLStages writers = MTLStageFragment | MTLStageTile | MTLStageBlit |
+                        MTLStageDispatch;
+    MTLStages mine = render ? MTLStageFragment | MTLStageTile :
+                              MTLStageBlit | MTLStageDispatch;
+    [encoder barrierAfterQueueStages:full ? MTLStageAll : writers
+                         beforeStages:full ? MTLStageAll : mine
                     visibilityOptions:MTL4VisibilityOptionDevice];
 }
 
@@ -951,7 +995,7 @@ static id<MTL4RenderCommandEncoder> lane_render(Lane *lane,
         [lane_open(lane) renderCommandEncoderWithDescriptor:desc];
 
     if (encoder) {
-        barrier_before(encoder);
+        barrier_before(encoder, true);
         [encoder setArgumentTable:lane->vtable atStages:MTLRenderStageVertex];
         [encoder setArgumentTable:lane->ftable atStages:MTLRenderStageFragment];
     }
@@ -964,7 +1008,7 @@ static id<MTL4ComputeCommandEncoder> lane_compute(Lane *lane)
         [lane_open(lane) computeCommandEncoder];
 
     if (encoder) {
-        barrier_before(encoder);
+        barrier_before(encoder, false);
     }
     return encoder;
 }
@@ -1091,6 +1135,11 @@ static void report_stats(MtlBackend *backend)
     uint64_t commit = TAKE(commit_ns), commits = TAKE(commits);
     uint64_t fb = TAKE(feedback_calls), fb_zero = TAKE(feedback_zero);
     uint64_t errors = TAKE(errors);
+    uint64_t late_runs = TAKE(late_runs), late_start = TAKE(late_start_ns);
+    uint64_t late_start_max = TAKE(late_start_max);
+    uint64_t late_drawable = TAKE(late_drawable_ns);
+    uint64_t late_drawable_max = TAKE(late_drawable_max);
+    uint64_t late_full = TAKE(late_full);
 #undef TAKE
     fprintf(stderr,
             "xemu_ios: metal4: per %.1fs: waits(any)=%.0fms/%llu "
@@ -1104,6 +1153,15 @@ static void report_stats(MtlBackend *backend)
             (unsigned long long)res_commits, res / 1e6,
             (unsigned long long)fb, (unsigned long long)fb_zero,
             (unsigned long long)errors, backend->dead_count);
+    fprintf(stderr,
+            "xemu_ios: metal4: late presents: runs=%llu request_to_start "
+            "avg=%.1fms max=%.1fms drawable_wait avg=%.1fms max=%.1fms "
+            "no_free_copy=%llu\n",
+            (unsigned long long)late_runs,
+            late_runs ? late_start / 1e6 / late_runs : 0.0,
+            late_start_max / 1e6,
+            late_runs ? late_drawable / 1e6 / late_runs : 0.0,
+            late_drawable_max / 1e6, (unsigned long long)late_full);
 }
 
 void mtl_backend_flush(MtlBackend *backend)
@@ -1550,7 +1608,7 @@ void mtl_backend_destroy(MtlBackend *backend)
     for (int i = 0; i <= MTL_SAMPLER_CUBE; i++) {
         [backend->dummy_textures[i] release];
     }
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < LATE_SLOTS; i++) {
         [backend->late_textures[i] release];
     }
     for (int i = 0; i < MTL_SKIN_MAX_QUADS; i++) {
@@ -3343,27 +3401,35 @@ void mtl_backend_take_late_stats(MtlBackend *backend, unsigned int *presented,
                                    __ATOMIC_RELAXED);
 }
 
-/* On drawable_queue, once the frame's copy has finished on the GPU */
-static void late_present_now(MtlBackend *backend, id<MTLTexture> frame,
-                             float aspect, const double *region,
-                             uint64_t seq)
+/*
+ * On drawable_queue, once the frame's copy has finished on the GPU. Returns
+ * the present lane value whose completion ends the use of frame, or 0 if it
+ * was not presented.
+ */
+static uint64_t late_present_now(MtlBackend *backend, id<MTLTexture> frame,
+                                 float aspect, const double *region,
+                                 uint64_t seq)
 {
     @autoreleasepool {
         /* A newer frame is on its way: show that one instead */
         if (__atomic_load_n(&backend->late_seq, __ATOMIC_RELAXED) != seq) {
             __atomic_fetch_add(&backend->late_skipped, 1, __ATOMIC_RELAXED);
-            return;
+            return 0;
         }
 
         pthread_mutex_lock(&backend->drawable_lock);
         CAMetalLayer *layer = [backend->layer retain];
         pthread_mutex_unlock(&backend->drawable_lock);
         /* May wait for iOS to hand one back: this queue, not the GPU thread */
+        uint64_t wait_start = now_ns();
         id<CAMetalDrawable> drawable = layer ? [layer nextDrawable] : nil;
+        uint64_t waited = now_ns() - wait_start;
+        STAT_ADD(backend, late_drawable_ns, waited);
+        stat_max(&backend->stats.late_drawable_max, waited);
         [layer release];
         if (!drawable) {
             __atomic_fetch_add(&backend->late_skipped, 1, __ATOMIC_RELAXED);
-            return;
+            return 0;
         }
 
         id<MTLTexture> target = drawable.texture;
@@ -3403,6 +3469,7 @@ static void late_present_now(MtlBackend *backend, id<MTLTexture> frame,
         lane_commit(backend, lane, drawable);
         [drawable present];
         __atomic_fetch_add(&backend->late_presented, 1, __ATOMIC_RELAXED);
+        return lane->submitted;
     }
 }
 
@@ -3417,10 +3484,27 @@ bool mtl_backend_present_late(MtlBackend *backend, MtlImage *image,
         end_pass(backend);
         open_commands(backend);
 
+        int slot = -1;
         if (image) {
+            for (unsigned int k = 0; k < LATE_SLOTS; k++) {
+                unsigned int s = (backend->late_next + k) % LATE_SLOTS;
+                if (!__atomic_load_n(&backend->late_users[s],
+                                     __ATOMIC_ACQUIRE)) {
+                    slot = s;
+                    break;
+                }
+            }
+            if (slot < 0) {
+                /* Every copy is still on its way to the screen */
+                __atomic_fetch_add(&backend->late_skipped, 1,
+                                   __ATOMIC_RELAXED);
+                STAT_ADD(backend, late_full, 1);
+                mtl_backend_flush(backend);
+                *wait_for_gpu = !backend->frame_ahead;
+                return true;
+            }
+            backend->late_next = (slot + 1) % LATE_SLOTS;
             id<MTLTexture> source = image->texture;
-            unsigned int slot = backend->late_next;
-            backend->late_next = (slot + 1) % 3;
             id<MTLTexture> copy = frame_texture(
                 backend, &backend->late_textures[slot], source);
             if (!copy) {
@@ -3444,6 +3528,8 @@ bool mtl_backend_present_late(MtlBackend *backend, MtlImage *image,
                 [blit endEncoding];
             }
             frame = [copy retain];
+            __atomic_add_fetch(&backend->late_users[slot], 1,
+                               __ATOMIC_RELEASE);
         }
 
         uint64_t seq = __atomic_add_fetch(&backend->late_seq, 1,
@@ -3460,15 +3546,38 @@ bool mtl_backend_present_late(MtlBackend *backend, MtlImage *image,
         *wait_for_gpu = !backend->frame_ahead;
 
         MtlBackend *owner = backend;
+        uint64_t requested = now_ns();
         [backend->main.event notifyListener:backend->listener
                                     atValue:backend->main.submitted
                                       block:^(id<MTLSharedEvent> event,
                                               uint64_t value) {
             dispatch_async(owner->drawable_queue, ^{
-                late_present_now(owner, frame, aspect,
-                                 has_region ? area.v : NULL, seq);
+                uint64_t start = now_ns() - requested;
+                STAT_ADD(owner, late_runs, 1);
+                STAT_ADD(owner, late_start_ns, start);
+                stat_max(&owner->stats.late_start_max, start);
+                uint64_t done = late_present_now(owner, frame, aspect,
+                                                 has_region ? area.v : NULL,
+                                                 seq);
                 /* The present commit may still be using the copy */
                 retire(owner, frame, false);
+                if (slot < 0) {
+                    return;
+                }
+                if (!done) {
+                    __atomic_sub_fetch(&owner->late_users[slot], 1,
+                                       __ATOMIC_RELEASE);
+                    return;
+                }
+                /* Free for the main lane once the present lane is done */
+                [owner->present.event
+                    notifyListener:owner->listener
+                           atValue:done
+                             block:^(id<MTLSharedEvent> event2,
+                                     uint64_t value2) {
+                    __atomic_sub_fetch(&owner->late_users[slot], 1,
+                                       __ATOMIC_RELEASE);
+                }];
             });
         }];
         return true;
