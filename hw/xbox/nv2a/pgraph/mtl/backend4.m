@@ -510,7 +510,29 @@ struct MtlBackend {
     uint64_t gpu_ns;
     unsigned int command_errors;
     bool profile_note;
+
+    /* Where the CPU spends time on this backend, logged every 5 s */
+    struct {
+        uint64_t lane_wait_ns, lane_waits;   /* waiting for a command buffer */
+        uint64_t full_wait_ns, full_waits;   /* mtl_backend_wait */
+        uint64_t frame_wait_ns, frames;      /* the frame-ahead wait */
+        uint64_t res_ns, res_commits;        /* residency set commits */
+        uint64_t commit_ns, commits;         /* committing to the queue */
+        uint64_t feedback_calls, feedback_zero;
+        double last_report;
+    } stats; /* Fields are added to from several threads: atomics */
 };
+
+static uint64_t now_ns(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec;
+}
+
+#define STAT_ADD(backend, field, value) \
+    __atomic_fetch_add(&(backend)->stats.field, (value), __ATOMIC_RELAXED)
 
 /* Images, textures and the like are destroyed without a backend argument */
 static MtlBackend *g_backend;
@@ -687,8 +709,12 @@ static void res_sync(MtlBackend *backend)
 {
     pthread_mutex_lock(&backend->res_lock);
     if (backend->resident_dirty) {
+        uint64_t start = now_ns();
+
         [backend->resident commit];
         backend->resident_dirty = false;
+        STAT_ADD(backend, res_ns, now_ns() - start);
+        STAT_ADD(backend, res_commits, 1);
     }
     pthread_mutex_unlock(&backend->res_lock);
 }
@@ -831,7 +857,13 @@ static void lane_destroy(Lane *lane)
 static void lane_wait(Lane *lane, uint64_t value)
 {
     if (lane->event.signaledValue < value) {
+        uint64_t start = now_ns();
+
         [lane->event waitUntilSignaledValue:value timeoutMS:UINT64_MAX];
+        if (g_backend) {
+            STAT_ADD(g_backend, lane_wait_ns, now_ns() - start);
+            STAT_ADD(g_backend, lane_waits, 1);
+        }
     }
 }
 
@@ -863,6 +895,8 @@ static void lane_commit(MtlBackend *backend, Lane *lane,
 {
     id<MTL4CommandBuffer> buffers[1] = { lane->open };
 
+    uint64_t commit_start = now_ns();
+
     [lane->open endCommandBuffer];
     if (drawable) {
         [lane->queue waitForDrawable:drawable];
@@ -874,6 +908,8 @@ static void lane_commit(MtlBackend *backend, Lane *lane,
     uint64_t value = lane->submitted + 1;
     [lane->queue signalEvent:lane->event value:value];
     lane->done_at[lane->open_index] = value;
+    STAT_ADD(backend, commit_ns, now_ns() - commit_start);
+    STAT_ADD(backend, commits, 1);
     lane->open = nil;
     __atomic_store_n(&lane->recording, false, __ATOMIC_RELEASE);
     __atomic_store_n(&lane->submitted, value, __ATOMIC_RELEASE);
@@ -990,6 +1026,10 @@ static bool main_const(MtlBackend *backend, const void *data, size_t size,
 static void count_gpu_time(MtlBackend *owner, double start, double end,
                            NSError *error)
 {
+    STAT_ADD(owner, feedback_calls, 1);
+    if (end <= 0.0) {
+        STAT_ADD(owner, feedback_zero, 1);
+    }
     if (error && owner->command_errors++ < 8) {
         fprintf(stderr, "xemu_ios: metal4: command buffer failed: %s\n",
                 error.localizedDescription.UTF8String);
@@ -1002,6 +1042,45 @@ static void count_gpu_time(MtlBackend *owner, double start, double end,
         __atomic_fetch_add(&owner->gpu_ns, (uint64_t)((end - start) * 1e9),
                            __ATOMIC_RELAXED);
     }
+}
+
+/* One line every 5 s on where this backend's CPU time and waiting went */
+static void report_stats(MtlBackend *backend)
+{
+    uint64_t now = now_ns();
+    double seconds = now / 1e9;
+
+    if (backend->stats.last_report == 0.0) {
+        backend->stats.last_report = seconds;
+        return;
+    }
+    if (seconds - backend->stats.last_report < 5.0) {
+        return;
+    }
+
+    double elapsed = seconds - backend->stats.last_report;
+    backend->stats.last_report = seconds;
+#define TAKE(field) __atomic_exchange_n(&backend->stats.field, 0, \
+                                        __ATOMIC_RELAXED)
+    uint64_t lane_wait = TAKE(lane_wait_ns), lane_waits = TAKE(lane_waits);
+    uint64_t full_wait = TAKE(full_wait_ns), full_waits = TAKE(full_waits);
+    uint64_t frame_wait = TAKE(frame_wait_ns), frames = TAKE(frames);
+    uint64_t res = TAKE(res_ns), res_commits = TAKE(res_commits);
+    uint64_t commit = TAKE(commit_ns), commits = TAKE(commits);
+    uint64_t fb = TAKE(feedback_calls), fb_zero = TAKE(feedback_zero);
+#undef TAKE
+    fprintf(stderr,
+            "xemu_ios: metal4: per %.1fs: waits(any)=%.0fms/%llu "
+            "(full=%.0fms/%llu frame=%.0fms/%llu) commits=%llu/%.0fms "
+            "residency_commits=%llu/%.0fms feedback=%llu zero_time=%llu "
+            "dead_pending=%u\n",
+            elapsed, lane_wait / 1e6, (unsigned long long)lane_waits,
+            full_wait / 1e6, (unsigned long long)full_waits,
+            frame_wait / 1e6, (unsigned long long)frames,
+            (unsigned long long)commits, commit / 1e6,
+            (unsigned long long)res_commits, res / 1e6,
+            (unsigned long long)fb, (unsigned long long)fb_zero,
+            backend->dead_count);
 }
 
 void mtl_backend_flush(MtlBackend *backend)
@@ -1048,15 +1127,20 @@ void mtl_backend_flush(MtlBackend *backend)
             backend->submits++;
         }
         reap(backend);
+        report_stats(backend);
     }
 }
 
 void mtl_backend_wait(MtlBackend *backend)
 {
     @autoreleasepool {
+        uint64_t start = now_ns();
+
         mtl_backend_flush(backend);
         /* Commits of one queue finish in order, so the last covers all */
         wait_for(backend, backend->main.submitted);
+        STAT_ADD(backend, full_wait_ns, now_ns() - start);
+        STAT_ADD(backend, full_waits, 1);
         queries_finished(backend, backend->queries_submitted);
         backend->frame_value = 0;
         backend->ring_offset = 0;
@@ -1080,9 +1164,13 @@ void mtl_backend_end_frame(MtlBackend *backend)
     @autoreleasepool {
         mtl_backend_flush(backend);
         if (backend->frame_value) {
+            uint64_t start = now_ns();
+
             wait_for(backend, backend->frame_value);
+            STAT_ADD(backend, frame_wait_ns, now_ns() - start);
             queries_finished(backend, backend->frame_queries);
         }
+        STAT_ADD(backend, frames, 1);
         backend->frame_value = backend->main.submitted;
         backend->frame_queries = backend->queries_submitted;
 

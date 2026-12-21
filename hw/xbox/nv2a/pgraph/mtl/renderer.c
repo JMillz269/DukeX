@@ -187,13 +187,15 @@ static void pgraph_mtl_log_stats(PGRAPHMtlState *r)
             "failed=%u build=%.0fms pipelines=%u failed=%u "
             "pipeline_build=%.0fms | total states=%u pipelines=%u "
             "failed_shaders=%u failed_pipelines=%u | background: "
-            "shaders=%u pipelines=%u skipped_draws=%u\n",
+            "shaders=%u pipelines=%u skipped_draws=%u | cached: jobs=%u "
+            "late=%u waited=%.0fms\n",
             s->shader_states, s->vertex_shaders, s->fragment_shaders,
             s->failed_shaders, s->shader_us / 1000.0, s->pipelines,
             s->failed_pipelines, s->pipeline_us / 1000.0,
             g_hash_table_size(r->programs), g_hash_table_size(r->pipelines),
             r->total_failed_shaders, r->total_failed_pipelines,
-            s->async_shaders, s->async_pipelines, s->waiting_draws);
+            s->async_shaders, s->async_pipelines, s->waiting_draws,
+            s->cached_jobs, s->cached_late, s->cached_wait_us / 1000.0);
 
     fprintf(stderr,
             "xemu_ios: metal: textures: uploads=%u/%.1fMiB/%.0fms cached=%u/"

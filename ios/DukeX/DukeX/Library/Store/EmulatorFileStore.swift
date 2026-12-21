@@ -170,6 +170,11 @@ final class EmulatorFileStore: ObservableObject {
             UserDefaults.standard.set(asyncShadersEnabled, forKey: Self.asyncShadersEnabledKey)
         }
     }
+    @Published var asyncCachedShadersEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(asyncCachedShadersEnabled, forKey: Self.asyncCachedShadersEnabledKey)
+        }
+    }
     @Published var audioAllCoresEnabled: Bool {
         didSet {
             UserDefaults.standard.set(audioAllCoresEnabled, forKey: Self.audioAllCoresEnabledKey)
@@ -419,6 +424,7 @@ final class EmulatorFileStore: ObservableObject {
     static let metalLatePresentEnabledKey = "DukeXMetalLatePresentEnabled"
     static let metalRelaxedMathEnabledKey = "DukeXMetalRelaxedMathEnabled"
     static let asyncShadersEnabledKey = "DukeXAsyncShadersEnabled"
+    static let asyncCachedShadersEnabledKey = "DukeXAsyncCachedShadersEnabled"
     static let depthWritebackEnabledKey = "DukeXDepthWritebackEnabled"
     static let firstFitLocksEnabledKey = "DukeXFirstFitLocksEnabled"
     static let presentUnlockedEnabledKey = "DukeXPresentUnlockedEnabled"
@@ -614,6 +620,7 @@ final class EmulatorFileStore: ObservableObject {
         metalLatePresentEnabled = UserDefaults.standard.object(forKey: Self.metalLatePresentEnabledKey) as? Bool ?? true
         metalRelaxedMathEnabled = UserDefaults.standard.object(forKey: Self.metalRelaxedMathEnabledKey) as? Bool ?? true
         asyncShadersEnabled = UserDefaults.standard.object(forKey: Self.asyncShadersEnabledKey) as? Bool ?? true
+        asyncCachedShadersEnabled = UserDefaults.standard.object(forKey: Self.asyncCachedShadersEnabledKey) as? Bool ?? true
         depthWritebackEnabled = UserDefaults.standard.object(forKey: Self.depthWritebackEnabledKey) as? Bool ?? true
         firstFitLocksEnabled = UserDefaults.standard.object(forKey: Self.firstFitLocksEnabledKey) as? Bool ?? false
         presentUnlockedEnabled = UserDefaults.standard.object(forKey: Self.presentUnlockedEnabledKey) as? Bool ?? true

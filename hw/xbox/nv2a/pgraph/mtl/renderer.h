@@ -181,6 +181,12 @@ typedef struct MtlStats {
     unsigned int pipelines, failed_pipelines;
     int64_t pipeline_us;
     unsigned int async_shaders, async_pipelines, waiting_draws;
+    /*
+     * Disk cache hits and their pipelines sent to the compiler threads, and
+     * how many of those were not done within the short wait for them.
+     */
+    unsigned int cached_jobs, cached_late;
+    int64_t cached_wait_us;
     unsigned int drawn, no_target, no_shader, bad_vertices;
     unsigned int counted_draws, reports, report_clears, report_waits;
     unsigned int reports_immediate; /* written without a GPU wait */
@@ -284,6 +290,11 @@ struct PGRAPHMtlState {
     MtlCompiler *compiler; /* NULL: everything is built on this thread */
     /* Virtual time before which draws wait for builds instead of skipping */
     int64_t boot_builds_until_ns;
+    /*
+     * How long a disk cache hit (or its pipeline) is waited for on this
+     * thread before its draws are skipped; 0: built here (the old way)
+     */
+    int64_t cached_wait_us;
     GHashTable *depth_states;
     PrimRewriteBuf rewrite_buf;
     /* Depth buffer of the last draw that used one (keep_pass_depth) */

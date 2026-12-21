@@ -27,6 +27,16 @@
 #define BOOT_INTRO_NS (15 * NANOSECONDS_PER_SECOND)
 
 /*
+ * Disk cache hits used to be built here, on the assumption that Metal's own
+ * cache makes them quick (about 0.1 ms). When that cache is cold (after an iOS
+ * update, for one) each takes 50-150 ms and its pipeline about 20 ms, and a
+ * new area stalled the game for seconds (log 5cc9eda7: up to 2.8 s between
+ * frames, 1-2.7 s of builds per 5 s). They now go to the front of the
+ * compiler threads' queue and are waited for briefly (cached_wait_us), so
+ * with a warm cache nothing is skipped and with a cold one draws are skipped
+ * instead of the game stopping. XEMU_IOS_CACHED_SHADER_WAIT_US (default
+ * 4000; 0 builds them here as before).
+ *
  * Shaders that are not in the disk cache take tens of milliseconds to
  * translate and compile, and a new pipeline for them about as long. Done on
  * the PFIFO thread under pgraph.lock, that stalls the guest (and, through the
@@ -56,6 +66,9 @@ typedef struct CompileJob {
     /* MSL written without translation, tried before glsl, or NULL */
     char *direct;
     MtlShaderLayout direct_layout;
+    /* MSL from the disk cache (layout already in entry), tried first */
+    char *cached_msl;
+    bool cache_hit; /* cached_msl compiled */
 
     /* JOB_PIPELINE */
     MtlPipelineSlot *slot;
@@ -147,12 +160,22 @@ void pgraph_mtl_init_shaders(PGRAPHState *pg)
         r->compiler = compiler;
         r->boot_builds_until_ns =
             qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + BOOT_INTRO_NS;
+        const char *wait = getenv("XEMU_IOS_CACHED_SHADER_WAIT_US");
+        r->cached_wait_us = wait ? MAX(atoi(wait), 0) : 4000;
     }
     if (r->compiler) {
         fprintf(stderr, "xemu_ios: metal: shader builds on %d background "
                 "thread(s), after %d s of boot intro on the PFIFO thread\n",
                 r->compiler->num_threads,
                 (int)(BOOT_INTRO_NS / NANOSECONDS_PER_SECOND));
+        if (r->cached_wait_us) {
+            fprintf(stderr, "xemu_ios: metal: cached shaders also built in "
+                    "the background, waited for up to %.1f ms\n",
+                    r->cached_wait_us / 1000.0);
+        } else {
+            fprintf(stderr, "xemu_ios: metal: cached shaders built on the "
+                    "PFIFO thread\n");
+        }
     } else {
         fprintf(stderr, "xemu_ios: metal: shader builds on the PFIFO "
                 "thread\n");
@@ -163,6 +186,36 @@ static bool build_in_background(const PGRAPHMtlState *r)
 {
     return r->compiler && qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) >=
                               r->boot_builds_until_ns;
+}
+
+static bool build_cached_in_background(const PGRAPHMtlState *r)
+{
+    return r->cached_wait_us > 0 && build_in_background(r);
+}
+
+/*
+ * Queue a disk cache hit's job ahead of slower work and wait a little for it.
+ * Returns whether it was done in time.
+ */
+static bool queue_cached_job(PGRAPHMtlState *r, CompileJob *job,
+                             const int *ready)
+{
+    int64_t start = g_get_monotonic_time();
+    int64_t end = start + r->cached_wait_us;
+    bool done;
+
+    job->async = true;
+    r->stats.cached_jobs++;
+    g_async_queue_push_front(r->compiler->jobs, job);
+    while (!(done = qatomic_load_acquire(ready)) &&
+           g_get_monotonic_time() < end) {
+        g_usleep(50);
+    }
+    if (!done) {
+        r->stats.cached_late++;
+    }
+    r->stats.cached_wait_us += g_get_monotonic_time() - start;
+    return done;
 }
 
 void pgraph_mtl_finalize_shaders(PGRAPHState *pg)
@@ -229,6 +282,22 @@ static void run_shader_job(CompileJob *job)
 
     int64_t start;
 
+    if (job->cached_msl) {
+        char message[1024] = "";
+        start = g_get_monotonic_time();
+        entry->shader = mtl_shader_create(job->backend, job->cached_msl,
+                                          message, sizeof(message));
+        job->compile_us = g_get_monotonic_time() - start;
+        if (entry->shader) {
+            job->cache_hit = true;
+            set_locs(entry, job->fragment);
+            qatomic_store_release(&entry->ready, 1);
+            return;
+        }
+        /* What was cached no longer compiles: build it again */
+        memset(&entry->layout, 0, sizeof(entry->layout));
+    }
+
     if (job->direct) {
         char message[1024] = "";
         entry->layout = job->direct_layout;
@@ -294,9 +363,23 @@ static void finish_job(PGRAPHMtlState *r, CompileJob *job)
     if (job->kind == JOB_SHADER) {
         r->stats.translate_us += job->translate_us;
         r->stats.compile_us += job->compile_us;
-        if (job->async) {
-            /* Otherwise build_program timed it */
+        if (job->async && !job->cached_msl) {
+            /* Otherwise build_program timed it (cached: its wait) */
             r->stats.shader_us += job->translate_us + job->compile_us;
+        }
+        if (job->cache_hit) {
+            r->stats.cache_hits++;
+            if (job->fragment) {
+                r->stats.fragment_shaders++;
+            } else {
+                r->stats.vertex_shaders++;
+            }
+            g_free(job->glsl);
+            g_free(job->path);
+            g_free(job->direct);
+            g_free(job->cached_msl);
+            g_free(job);
+            return;
         }
         r->stats.cache_misses++;
         if (job->direct_error) {
@@ -338,6 +421,7 @@ static void finish_job(PGRAPHMtlState *r, CompileJob *job)
     g_free(job->error);
     g_free(job->direct);
     g_free(job->direct_error);
+    g_free(job->cached_msl);
     g_free(job);
 }
 
@@ -423,6 +507,11 @@ void pgraph_mtl_build_pipeline(PGRAPHMtlState *r, MtlPipelineSlot *slot,
         g_async_queue_push(r->compiler->jobs, job);
         return;
     }
+    if (build_cached_in_background(r)) {
+        /* Usually in Metal's cache, but not after an iOS update */
+        queue_cached_job(r, job, &slot->ready);
+        return;
+    }
     run_pipeline_job(job);
     finish_job(r, job);
 }
@@ -472,6 +561,22 @@ static MtlGuestShader *get_shader(PGRAPHMtlState *r, bool fragment,
 
     if (path) {
         char *msl = pgraph_mtl_cache_load(path, &entry->layout);
+        if (msl && build_cached_in_background(r)) {
+            CompileJob *job = g_new0(CompileJob, 1);
+            job->kind = JOB_SHADER;
+            job->backend = r->backend;
+            job->entry = entry;
+            job->fragment = fragment;
+            job->glsl = g_strdup(glsl);
+            job->path = path;
+            job->cached_msl = msl;
+            if (direct) {
+                job->direct = g_strdup(direct);
+                job->direct_layout = *direct_layout;
+            }
+            queue_cached_job(r, job, &entry->ready);
+            return entry;
+        }
         if (msl) {
             entry->shader = compile_msl(r, msl, NULL);
             g_free(msl);

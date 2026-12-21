@@ -238,6 +238,14 @@ struct SettingsView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 
+                Toggle(isOn: $store.asyncCachedShadersEnabled) {
+                    Label("Metal: Build Saved Shaders in Background", systemImage: "hammer.circle")
+                }
+
+                Text("On: saved shaders are also built on the background threads; the game waits up to 4 ms for each, then skips the object until it is ready. Usually they take well under that, but after an iOS update iOS has to rebuild them all, which stalled the game for seconds at a time. Off: the game always waits, as before. Needs Build New Shaders in Background. Changes apply on the next launch.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
                 Toggle(isOn: $store.audioAllCoresEnabled) {
                     Label("Audio: Use All CPU Cores (Test)", systemImage: "waveform")
                 }
