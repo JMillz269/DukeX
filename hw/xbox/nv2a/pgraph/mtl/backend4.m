@@ -812,6 +812,18 @@ static uint64_t lane_submitted(Lane *lane)
 }
 
 /*
+ * The event value after which nothing recorded so far is in use anymore. The
+ * lane may be committing on another thread, which raises submitted before it
+ * clears recording: read in the other order, one of them has the new value.
+ */
+static uint64_t lane_tag(Lane *lane)
+{
+    bool recording = __atomic_load_n(&lane->recording, __ATOMIC_ACQUIRE);
+
+    return lane_submitted(lane) + (recording ? 1 : 0);
+}
+
+/*
  * Give up a reference (and the residency of a buffer or texture) once the GPU
  * has finished everything submitted so far, and what is being recorded now.
  * Metal 4 command buffers do not keep their resources alive.
@@ -822,11 +834,8 @@ static void retire(MtlBackend *backend, id object, bool in_set)
         return;
     }
 
-    uint64_t main_tag = lane_submitted(&backend->main) +
-                        (backend->main.open ? 1 : 0);
-    uint64_t present_tag =
-        lane_submitted(&backend->present) +
-        (__atomic_load_n(&backend->present.recording, __ATOMIC_ACQUIRE) ? 1 : 0);
+    uint64_t main_tag = lane_tag(&backend->main);
+    uint64_t present_tag = lane_tag(&backend->present);
 
     pthread_mutex_lock(&backend->dead_lock);
     if (backend->dead_count == backend->dead_capacity) {
@@ -1108,8 +1117,9 @@ static void lane_commit_timed(MtlBackend *backend, Lane *lane,
     STAT_ADD(backend, commit_ns, now_ns() - commit_start);
     STAT_ADD(backend, commits, 1);
     lane->open = nil;
-    __atomic_store_n(&lane->recording, false, __ATOMIC_RELEASE);
+    /* In this order: see lane_tag */
     __atomic_store_n(&lane->submitted, value, __ATOMIC_RELEASE);
+    __atomic_store_n(&lane->recording, false, __ATOMIC_RELEASE);
 }
 
 static void lane_commit(MtlBackend *backend, Lane *lane,
