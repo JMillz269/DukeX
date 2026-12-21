@@ -71,6 +71,7 @@
  * copy overwritten while a present read it showed as coloured blocks.
  */
 #define LATE_SLOTS 6
+#define SCREEN_TIMES 32 /* Late presents being timed to the screen */
 
 static NSString *const shader_source =
     @"#include <metal_stdlib>\n"
@@ -416,10 +417,11 @@ struct MtlBackend {
      * through at the GPU load where classic managed ~45/s (logs 0cbf9796 vs
      * 7bdc2afe, same spot); with it, ~49/s (log 78027b9f).
      * XEMU_IOS_METAL4_PRESENT_QUEUE=metal4 (setting "Metal 4: Present Path")
-     * uses the Metal 4 present lane instead.
+     * uses the Metal 4 present lane instead; metal4-done does too, but calls
+     * present only once the GPU has finished the present pass.
      */
     id<MTLCommandQueue> legacy_present;
-    bool present_legacy;
+    bool present_legacy, present_when_done;
     unsigned int late_skipped, late_presented; /* atomic */
     unsigned int submit_draws, draws_since_submit, submits;
     bool defer_submit;
@@ -563,8 +565,20 @@ struct MtlBackend {
         uint64_t present_gpu_ns;
         uint64_t present_done_cbs, present_done_ns, present_done_max;
         uint64_t present_pending_max;
+        /* From the GPU finishing a present pass to its frame on screen */
+        uint64_t to_screen_count, to_screen_ns, to_screen_max;
         double last_report;
     } stats; /* Fields are added to from several threads: atomics */
+
+    /*
+     * Late presents whose GPU end and on-screen times are still coming in,
+     * in either order; seq 0 is unused. Guarded by shown_lock.
+     */
+    struct {
+        uint64_t seq;
+        double gpu_end, shown;
+    } screen_times[SCREEN_TIMES];
+    uint64_t screen_seq; /* drawable_queue only */
 };
 
 static uint64_t now_ns(void)
@@ -945,6 +959,55 @@ static id<MTL4CommandBuffer> lane_open(Lane *lane)
     return lane->open;
 }
 
+/* Start timing a late present; returns its id for note_screen_time */
+static uint64_t begin_screen_time(MtlBackend *backend)
+{
+    uint64_t seq = ++backend->screen_seq;
+    unsigned int i = seq % SCREEN_TIMES;
+
+    pthread_mutex_lock(&backend->shown_lock);
+    backend->screen_times[i].seq = seq;
+    backend->screen_times[i].gpu_end = 0.0;
+    backend->screen_times[i].shown = 0.0;
+    pthread_mutex_unlock(&backend->shown_lock);
+    return seq;
+}
+
+/*
+ * One of the two times of late present seq (the other 0); counts the delay
+ * when both are known. A dropped frame never gets an on-screen time.
+ */
+static void note_screen_time(MtlBackend *backend, uint64_t seq, double gpu_end,
+                             double shown)
+{
+    unsigned int i = seq % SCREEN_TIMES;
+    double delay = 0.0;
+
+    pthread_mutex_lock(&backend->shown_lock);
+    if (backend->screen_times[i].seq == seq) {
+        if (gpu_end > 0.0) {
+            backend->screen_times[i].gpu_end = gpu_end;
+        }
+        if (shown > 0.0) {
+            backend->screen_times[i].shown = shown;
+        }
+        if (backend->screen_times[i].gpu_end > 0.0 &&
+            backend->screen_times[i].shown > 0.0) {
+            delay = backend->screen_times[i].shown -
+                    backend->screen_times[i].gpu_end;
+            backend->screen_times[i].seq = 0;
+        }
+    }
+    pthread_mutex_unlock(&backend->shown_lock);
+
+    if (delay > 0.0) {
+        uint64_t ns = (uint64_t)(delay * 1e9);
+        STAT_ADD(backend, to_screen_ns, ns);
+        STAT_ADD(backend, to_screen_count, 1);
+        stat_max(&backend->stats.to_screen_max, ns);
+    }
+}
+
 /*
  * One present command buffer, for the present pass line. committed is the
  * host time (CACurrentMediaTime) just before the commit; copy_done says
@@ -983,12 +1046,13 @@ static bool main_done(MtlBackend *backend, uint64_t value)
 /*
  * Submit the open command buffer. With a drawable, the queue waits for it
  * before the work and signals it after, and it is then ready to present.
- * A present pass passes timed; its GPU timing then goes to the present pass
- * line, with copy_done as for count_present_time.
+ * A late present passes its begin_screen_time id (0: none); its GPU timing
+ * then goes to the present pass line, with copy_done as for
+ * count_present_time.
  */
 static void lane_commit_timed(MtlBackend *backend, Lane *lane,
-                              id<CAMetalDrawable> drawable, bool timed,
-                              bool copy_done)
+                              id<CAMetalDrawable> drawable,
+                              uint64_t screen_seq, bool copy_done)
 {
     id<MTL4CommandBuffer> buffers[1] = { lane->open };
 
@@ -1005,13 +1069,14 @@ static void lane_commit_timed(MtlBackend *backend, Lane *lane,
      */
     MTL4CommitOptions *options = [[MTL4CommitOptions alloc] init];
     MtlBackend *owner = backend;
-    double committed = timed ? CACurrentMediaTime() : 0.0;
+    double committed = screen_seq ? CACurrentMediaTime() : 0.0;
     [options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
         count_gpu_time(owner, feedback.GPUStartTime, feedback.GPUEndTime,
                        feedback.error);
-        if (timed) {
+        if (screen_seq) {
             count_present_time(owner, committed, feedback.GPUStartTime,
                                feedback.GPUEndTime, copy_done);
+            note_screen_time(owner, screen_seq, feedback.GPUEndTime, 0.0);
         }
     }];
     [lane->queue commit:buffers count:1 options:options];
@@ -1032,7 +1097,7 @@ static void lane_commit_timed(MtlBackend *backend, Lane *lane,
 static void lane_commit(MtlBackend *backend, Lane *lane,
                         id<CAMetalDrawable> drawable)
 {
-    lane_commit_timed(backend, lane, drawable, false, false);
+    lane_commit_timed(backend, lane, drawable, 0, false);
 }
 
 /*
@@ -1192,6 +1257,13 @@ static void count_gpu_time(MtlBackend *owner, double start, double end,
     }
 }
 
+static const char *present_path_name(MtlBackend *backend)
+{
+    return backend->present_legacy    ? "plain" :
+           backend->present_when_done ? "metal4-done" :
+                                        "metal4";
+}
+
 /* One line every 5 s on where this backend's CPU time and waiting went */
 static void report_stats(MtlBackend *backend)
 {
@@ -1231,6 +1303,9 @@ static void report_stats(MtlBackend *backend)
     uint64_t present_queue = TAKE(present_queue_ns);
     uint64_t present_queue_max = TAKE(present_queue_max);
     uint64_t present_gpu = TAKE(present_gpu_ns);
+    uint64_t to_screen_count = TAKE(to_screen_count);
+    uint64_t to_screen = TAKE(to_screen_ns);
+    uint64_t to_screen_max = TAKE(to_screen_max);
 #undef TAKE
     fprintf(stderr,
             "xemu_ios: metal4: per %.1fs: waits(any)=%.0fms/%llu "
@@ -1263,7 +1338,7 @@ static void report_stats(MtlBackend *backend)
                 "avg=%.1fms max=%.1fms gpu_span avg=%.1fms | copy done at "
                 "commit: n=%llu avg=%.1fms max=%.1fms | copy pending: n=%llu "
                 "avg=%.1fms max=%.1fms\n",
-                backend->present_legacy ? "plain" : "metal4",
+                present_path_name(backend),
                 present_queue / 1e6 / present_cbs, present_queue_max / 1e6,
                 present_gpu / 1e6 / present_cbs, (unsigned long long)done_cbs,
                 done_cbs ? done_queue / 1e6 / done_cbs : 0.0, done_max / 1e6,
@@ -1271,6 +1346,13 @@ static void report_stats(MtlBackend *backend)
                 pending_cbs ? (present_queue - done_queue) / 1e6 / pending_cbs :
                               0.0,
                 pending_max / 1e6);
+    }
+    if (to_screen_count) {
+        fprintf(stderr,
+                "xemu_ios: metal4: gpu_end_to_screen (%s queue): n=%llu "
+                "avg=%.1fms max=%.1fms\n",
+                present_path_name(backend), (unsigned long long)to_screen_count,
+                to_screen / 1e6 / to_screen_count, to_screen_max / 1e6);
     }
 }
 
@@ -1563,11 +1645,15 @@ MtlBackend *mtl_backend_create(void *metal_layer, void *vram, size_t vram_size,
         [backend->present.queue addResidencySet:backend->resident];
         const char *present_queue = getenv("XEMU_IOS_METAL4_PRESENT_QUEUE");
         backend->legacy_present = [backend->device newCommandQueue];
+        backend->present_when_done =
+            present_queue && !strcmp(present_queue, "metal4-done");
         backend->present_legacy = backend->legacy_present &&
+                                  !backend->present_when_done &&
                                   !(present_queue &&
                                     !strcmp(present_queue, "metal4"));
-        fprintf(stderr, "xemu_ios: metal4: late presents on the %s queue\n",
-                backend->present_legacy ? "plain Metal" : "Metal 4");
+        fprintf(stderr, "xemu_ios: metal4: late presents on the %s queue%s\n",
+                backend->present_legacy ? "plain Metal" : "Metal 4",
+                backend->present_when_done ? ", once the GPU is done" : "");
 
         backend->submit_draws = 256;
         backend->vram = [backend->device
@@ -3607,8 +3693,10 @@ static void late_present_legacy(MtlBackend *backend,
     draw_skin_legacy(backend, encoder, target.width, target.height);
     [encoder endEncoding];
 
+    uint64_t screen_seq = begin_screen_time(backend);
     [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
         note_presented(backend, shown.presentedTime);
+        note_screen_time(backend, screen_seq, 0.0, shown.presentedTime);
     }];
     [commands presentDrawable:drawable];
     bool copy_done = main_done(backend, ready);
@@ -3617,6 +3705,7 @@ static void late_present_legacy(MtlBackend *backend,
     [commands addCompletedHandler:^(id<MTLCommandBuffer> cb) {
         count_present_time(owner, committed, cb.GPUStartTime, cb.GPUEndTime,
                            copy_done);
+        note_screen_time(owner, screen_seq, cb.GPUEndTime, 0.0);
         if (cb.error) {
             STAT_ADD(owner, errors, 1);
             if (__atomic_fetch_add(&owner->command_errors, 1,
@@ -3728,15 +3817,20 @@ static void late_present_now(MtlBackend *backend)
         draw_skin(backend, lane, encoder, target.width, target.height, &arena);
         [encoder endEncoding];
 
+        uint64_t screen_seq = begin_screen_time(backend);
         [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
             note_presented(backend, shown.presentedTime);
+            note_screen_time(backend, screen_seq, 0.0, shown.presentedTime);
         }];
         res_sync(backend);
         /* The GPU, not this thread, waits for the frame's copy */
         [lane->queue waitForEvent:backend->main.event value:ready];
-        lane_commit_timed(backend, lane, drawable, true,
+        lane_commit_timed(backend, lane, drawable, screen_seq,
                           main_done(backend, ready));
-        [drawable present];
+        bool when_done = backend->present_when_done;
+        if (!when_done) {
+            [drawable present];
+        }
         __atomic_fetch_add(&backend->late_presented, 1, __ATOMIC_RELAXED);
 
         uint64_t latency = now_ns() - requested;
@@ -3751,6 +3845,9 @@ static void late_present_now(MtlBackend *backend)
                             atValue:done
                               block:^(id<MTLSharedEvent> event,
                                       uint64_t value) {
+            if (when_done) {
+                [drawable present]; /* The block keeps it until here */
+            }
             late_release_slot(owner, slot);
             retire(owner, frame, false);
         }];

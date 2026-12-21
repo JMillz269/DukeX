@@ -881,6 +881,7 @@ enum MetalRendererMode: Int, CaseIterable, Identifiable {
 enum Metal4PresentPath: Int, CaseIterable, Identifiable {
     case plain = 0
     case metal4 = 1
+    case metal4WhenDone = 2
 
     var id: Int { rawValue }
 
@@ -894,6 +895,7 @@ enum Metal4PresentPath: Int, CaseIterable, Identifiable {
         switch self {
         case .plain: return "Plain"
         case .metal4: return "Metal 4"
+        case .metal4WhenDone: return "Metal 4 Wait"
         }
     }
 
@@ -901,6 +903,7 @@ enum Metal4PresentPath: Int, CaseIterable, Identifiable {
         switch self {
         case .plain: return "plain"
         case .metal4: return "metal4"
+        case .metal4WhenDone: return "metal4-done"
         }
     }
 }

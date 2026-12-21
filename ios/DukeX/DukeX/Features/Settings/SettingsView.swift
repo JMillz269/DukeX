@@ -252,7 +252,7 @@ struct SettingsView: View {
                 }
                 .pickerStyle(.segmented)
 
-                Text("Only used by the Metal 4 renderer. Plain (default): finished frames go to the screen through a plain Metal command queue, as Classic does; all drawing stays on Metal 4. Metal 4 (test): frames go to the screen through a Metal 4 queue, which so far showed fewer frames when the GPU is busy. Both log their timing on the \"present pass\" line. Changes apply on the next launch.")
+                Text("Only used by the Metal 4 renderer. Plain (default): finished frames go to the screen through a plain Metal command queue, as Classic does; all drawing stays on Metal 4. Metal 4 (test): frames go to the screen through a Metal 4 queue, which so far showed fewer frames when the GPU is busy. Metal 4 Wait (test): the same, but each frame is handed to iOS only after the GPU has finished it. All three log their timing. Changes apply on the next launch.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 
