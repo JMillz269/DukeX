@@ -414,8 +414,9 @@ struct MtlBackend {
      * Late presents through a plain Metal command queue (presentDrawable),
      * as the classic backend does: on Metal 4 queues only ~31 presents/s got
      * through at the GPU load where classic managed ~45/s (logs 0cbf9796 vs
-     * 7bdc2afe, same spot). XEMU_IOS_METAL4_PRESENT_QUEUE=metal4 uses the
-     * Metal 4 present lane instead.
+     * 7bdc2afe, same spot); with it, ~49/s (log 78027b9f).
+     * XEMU_IOS_METAL4_PRESENT_QUEUE=metal4 (setting "Metal 4: Present Path")
+     * uses the Metal 4 present lane instead.
      */
     id<MTLCommandQueue> legacy_present;
     bool present_legacy;
@@ -556,9 +557,12 @@ struct MtlBackend {
          * free copy */
         uint64_t late_runs, late_start_ns, late_start_max;
         uint64_t late_drawable_ns, late_drawable_max, late_full;
-        /* Present command buffers: commit to GPU start, and GPU span */
+        /* Present command buffers: commit to GPU start, and GPU span; also
+         * split by whether the frame's copy was already done at commit */
         uint64_t present_cbs, present_queue_ns, present_queue_max;
         uint64_t present_gpu_ns;
+        uint64_t present_done_cbs, present_done_ns, present_done_max;
+        uint64_t present_pending_max;
         double last_report;
     } stats; /* Fields are added to from several threads: atomics */
 };
@@ -942,11 +946,49 @@ static id<MTL4CommandBuffer> lane_open(Lane *lane)
 }
 
 /*
+ * One present command buffer, for the present pass line. committed is the
+ * host time (CACurrentMediaTime) just before the commit; copy_done says
+ * whether the frame's copy had already finished on the GPU by then, so a
+ * delay there is not the wait for the frame.
+ */
+static void count_present_time(MtlBackend *owner, double committed,
+                               double start, double end, bool copy_done)
+{
+    if (start > committed) {
+        uint64_t delay = (uint64_t)((start - committed) * 1e9);
+        STAT_ADD(owner, present_queue_ns, delay);
+        stat_max(&owner->stats.present_queue_max, delay);
+        if (copy_done) {
+            STAT_ADD(owner, present_done_ns, delay);
+            stat_max(&owner->stats.present_done_max, delay);
+        } else {
+            stat_max(&owner->stats.present_pending_max, delay);
+        }
+    }
+    if (end > start) {
+        STAT_ADD(owner, present_gpu_ns, (uint64_t)((end - start) * 1e9));
+    }
+    STAT_ADD(owner, present_cbs, 1);
+    if (copy_done) {
+        STAT_ADD(owner, present_done_cbs, 1);
+    }
+}
+
+/* Whether the GPU has finished the main lane's work up to value */
+static bool main_done(MtlBackend *backend, uint64_t value)
+{
+    return backend->main.event.signaledValue >= value;
+}
+
+/*
  * Submit the open command buffer. With a drawable, the queue waits for it
  * before the work and signals it after, and it is then ready to present.
+ * A present pass passes timed; its GPU timing then goes to the present pass
+ * line, with copy_done as for count_present_time.
  */
-static void lane_commit(MtlBackend *backend, Lane *lane,
-                        id<CAMetalDrawable> drawable)
+static void lane_commit_timed(MtlBackend *backend, Lane *lane,
+                              id<CAMetalDrawable> drawable, bool timed,
+                              bool copy_done)
 {
     id<MTL4CommandBuffer> buffers[1] = { lane->open };
 
@@ -963,9 +1005,14 @@ static void lane_commit(MtlBackend *backend, Lane *lane,
      */
     MTL4CommitOptions *options = [[MTL4CommitOptions alloc] init];
     MtlBackend *owner = backend;
+    double committed = timed ? CACurrentMediaTime() : 0.0;
     [options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
         count_gpu_time(owner, feedback.GPUStartTime, feedback.GPUEndTime,
                        feedback.error);
+        if (timed) {
+            count_present_time(owner, committed, feedback.GPUStartTime,
+                               feedback.GPUEndTime, copy_done);
+        }
     }];
     [lane->queue commit:buffers count:1 options:options];
     [options release];
@@ -980,6 +1027,12 @@ static void lane_commit(MtlBackend *backend, Lane *lane,
     lane->open = nil;
     __atomic_store_n(&lane->recording, false, __ATOMIC_RELEASE);
     __atomic_store_n(&lane->submitted, value, __ATOMIC_RELEASE);
+}
+
+static void lane_commit(MtlBackend *backend, Lane *lane,
+                        id<CAMetalDrawable> drawable)
+{
+    lane_commit_timed(backend, lane, drawable, false, false);
 }
 
 /*
@@ -1169,6 +1222,11 @@ static void report_stats(MtlBackend *backend)
     uint64_t late_drawable = TAKE(late_drawable_ns);
     uint64_t late_drawable_max = TAKE(late_drawable_max);
     uint64_t late_full = TAKE(late_full);
+    /* The parts before the totals: they are added after them */
+    uint64_t done_cbs = TAKE(present_done_cbs);
+    uint64_t done_queue = TAKE(present_done_ns);
+    uint64_t done_max = TAKE(present_done_max);
+    uint64_t pending_max = TAKE(present_pending_max);
     uint64_t present_cbs = TAKE(present_cbs);
     uint64_t present_queue = TAKE(present_queue_ns);
     uint64_t present_queue_max = TAKE(present_queue_max);
@@ -1196,12 +1254,23 @@ static void report_stats(MtlBackend *backend)
             late_runs ? late_drawable / 1e6 / late_runs : 0.0,
             late_drawable_max / 1e6, (unsigned long long)late_full);
     if (present_cbs) {
+        /* Relaxed counters: keep a part from passing its total */
+        done_cbs = MIN(done_cbs, present_cbs);
+        done_queue = MIN(done_queue, present_queue);
+        uint64_t pending_cbs = present_cbs - done_cbs;
         fprintf(stderr,
                 "xemu_ios: metal4: present pass (%s queue): commit_to_gpu "
-                "avg=%.1fms max=%.1fms gpu_span avg=%.1fms\n",
+                "avg=%.1fms max=%.1fms gpu_span avg=%.1fms | copy done at "
+                "commit: n=%llu avg=%.1fms max=%.1fms | copy pending: n=%llu "
+                "avg=%.1fms max=%.1fms\n",
                 backend->present_legacy ? "plain" : "metal4",
                 present_queue / 1e6 / present_cbs, present_queue_max / 1e6,
-                present_gpu / 1e6 / present_cbs);
+                present_gpu / 1e6 / present_cbs, (unsigned long long)done_cbs,
+                done_cbs ? done_queue / 1e6 / done_cbs : 0.0, done_max / 1e6,
+                (unsigned long long)pending_cbs,
+                pending_cbs ? (present_queue - done_queue) / 1e6 / pending_cbs :
+                              0.0,
+                pending_max / 1e6);
     }
 }
 
@@ -3542,19 +3611,12 @@ static void late_present_legacy(MtlBackend *backend,
         note_presented(backend, shown.presentedTime);
     }];
     [commands presentDrawable:drawable];
+    bool copy_done = main_done(backend, ready);
     double committed = CACurrentMediaTime();
     MtlBackend *owner = backend;
     [commands addCompletedHandler:^(id<MTLCommandBuffer> cb) {
-        double start = cb.GPUStartTime, end = cb.GPUEndTime;
-        if (start > committed) {
-            uint64_t delay = (uint64_t)((start - committed) * 1e9);
-            STAT_ADD(owner, present_queue_ns, delay);
-            stat_max(&owner->stats.present_queue_max, delay);
-        }
-        if (end > start) {
-            STAT_ADD(owner, present_gpu_ns, (uint64_t)((end - start) * 1e9));
-        }
-        STAT_ADD(owner, present_cbs, 1);
+        count_present_time(owner, committed, cb.GPUStartTime, cb.GPUEndTime,
+                           copy_done);
         if (cb.error) {
             STAT_ADD(owner, errors, 1);
             if (__atomic_fetch_add(&owner->command_errors, 1,
@@ -3672,7 +3734,8 @@ static void late_present_now(MtlBackend *backend)
         res_sync(backend);
         /* The GPU, not this thread, waits for the frame's copy */
         [lane->queue waitForEvent:backend->main.event value:ready];
-        lane_commit(backend, lane, drawable);
+        lane_commit_timed(backend, lane, drawable, true,
+                          main_done(backend, ready));
         [drawable present];
         __atomic_fetch_add(&backend->late_presented, 1, __ATOMIC_RELAXED);
 

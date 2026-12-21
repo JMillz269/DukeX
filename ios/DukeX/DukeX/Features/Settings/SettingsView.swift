@@ -243,6 +243,19 @@ struct SettingsView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 
+                Picker(selection: $store.metal4PresentPath) {
+                    ForEach(Metal4PresentPath.allCases) { path in
+                        Text(path.title).tag(path)
+                    }
+                } label: {
+                    Label("Metal 4: Present Path", systemImage: "rectangle.on.rectangle")
+                }
+                .pickerStyle(.segmented)
+
+                Text("Only used by the Metal 4 renderer. Plain (default): finished frames go to the screen through a plain Metal command queue, as Classic does; all drawing stays on Metal 4. Metal 4 (test): frames go to the screen through a Metal 4 queue, which so far showed fewer frames when the GPU is busy. Both log their timing on the \"present pass\" line. Changes apply on the next launch.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
                 Toggle(isOn: $store.asyncShadersEnabled) {
                     Label("Metal: Build New Shaders in Background", systemImage: "hammer")
                 }

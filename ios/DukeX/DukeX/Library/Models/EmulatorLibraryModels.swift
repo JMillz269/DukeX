@@ -876,6 +876,35 @@ enum MetalRendererMode: Int, CaseIterable, Identifiable {
     }
 }
 
+/// Which command queue the Metal 4 backend presents frames on.
+/// XEMU_IOS_METAL4_PRESENT_QUEUE.
+enum Metal4PresentPath: Int, CaseIterable, Identifiable {
+    case plain = 0
+    case metal4 = 1
+
+    var id: Int { rawValue }
+
+    static let defaultsKey = "DukeXMetal4PresentPath"
+
+    static var current: Metal4PresentPath {
+        Metal4PresentPath(rawValue: UserDefaults.standard.integer(forKey: defaultsKey)) ?? .plain
+    }
+
+    var title: String {
+        switch self {
+        case .plain: return "Plain"
+        case .metal4: return "Metal 4"
+        }
+    }
+
+    var environmentValue: String {
+        switch self {
+        case .plain: return "plain"
+        case .metal4: return "metal4"
+        }
+    }
+}
+
 enum EfficiencyThreadsMode: Int, CaseIterable, Identifiable {
     case off = 0
     case shaders = 1

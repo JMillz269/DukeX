@@ -87,6 +87,11 @@ final class EmulatorFileStore: ObservableObject {
             UserDefaults.standard.set(metalRendererMode.rawValue, forKey: MetalRendererMode.defaultsKey)
         }
     }
+    @Published var metal4PresentPath: Metal4PresentPath {
+        didSet {
+            UserDefaults.standard.set(metal4PresentPath.rawValue, forKey: Metal4PresentPath.defaultsKey)
+        }
+    }
     @Published var efficiencyThreadsMode: EfficiencyThreadsMode {
         didSet {
             UserDefaults.standard.set(efficiencyThreadsMode.rawValue, forKey: EfficiencyThreadsMode.defaultsKey)
@@ -591,6 +596,7 @@ final class EmulatorFileStore: ObservableObject {
         presentScaleCap = PresentScaleCap.current
         efficiencyThreadsMode = EfficiencyThreadsMode.current
         metalRendererMode = MetalRendererMode.current
+        metal4PresentPath = Metal4PresentPath.current
         metalFXAAEnabled = UserDefaults.standard.bool(forKey: Self.metalFXAAEnabledKey)
         consoleVideoMode = ConsoleVideoMode.current
         metalHUDEnabled = UserDefaults.standard.object(forKey: Self.metalHUDEnabledKey) as? Bool ?? false

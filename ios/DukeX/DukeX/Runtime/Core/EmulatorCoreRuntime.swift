@@ -864,6 +864,7 @@ final class EmulatorCoreRuntime: ObservableObject {
             ("XEMU_IOS_PRESENT_SCALE_CAP", PresentScaleCap.launchValue.environmentValue),
             ("XEMU_IOS_LOW_QOS", EfficiencyThreadsMode.current.environmentValue),
             ("XEMU_IOS_METAL_API", MetalRendererMode.current.environmentValue),
+            ("XEMU_IOS_METAL4_PRESENT_QUEUE", Metal4PresentPath.current.environmentValue),
             ("XEMU_IOS_METAL_FXAA",
              UserDefaults.standard.bool(forKey: EmulatorFileStore.metalFXAAEnabledKey) ? "1" : "0"),
             ("XEMU_IOS_PRESENTER_LINEAR_FILTER", "1"),
