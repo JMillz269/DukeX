@@ -144,8 +144,9 @@ static void pgraph_mtl_log_stats(PGRAPHMtlState *r)
     if (r->late_present) {
         fprintf(stderr,
                 "xemu_ios: metal: late present: presented=%.1f/s "
-                "replaced_or_failed=%.1f/s\n",
-                late_done / seconds, late_skipped / seconds);
+                "replaced_or_failed=%.1f/s controls_only=%.1f/s\n",
+                late_done / seconds, late_skipped / seconds,
+                s->skin_repeats / seconds);
     }
     fprintf(stderr,
             "xemu_ios: metal: on-screen: shown=%.1f/s dropped=%.1f/s "
@@ -621,8 +622,20 @@ static void pgraph_mtl_present(NV2AState *d)
     sync_skin(r);
     bool skin_changed = r->skin_dirty;
     r->skin_dirty = false;
-    if (!skin_changed && present_would_repeat(d, r)) {
-        r->stats.skipped_presents++;
+    bool repeat = (!skin_changed || (r->skin_repeat && r->late_present)) &&
+                  present_would_repeat(d, r);
+    /* Only the controls changed: show the same copy of the frame again */
+    if (repeat && skin_changed) {
+        repeat = r->last_present.late &&
+                 mtl_backend_present_late_again(r->backend);
+    }
+    if (repeat) {
+        if (skin_changed) {
+            r->stats.presents++;
+            r->stats.skin_repeats++;
+        } else {
+            r->stats.skipped_presents++;
+        }
         /*
          * Keep the CPU-waits-for-GPU point of a present when frame ahead is
          * off: removing waits caused frame drops elsewhere (Neroli).
@@ -716,6 +729,7 @@ static void pgraph_mtl_present(NV2AState *d)
 
         /* Remember a target's image; memory and blank images always present. */
         r->last_present.valid = !from_vram && image != NULL;
+        r->last_present.late = late;
         r->last_present.surface = surface;
         r->last_present.write_seq = surface ? surface->write_seq : 0;
         r->last_present.addr = d->pcrtc.start + params.line_offset;
@@ -1179,6 +1193,10 @@ static void pgraph_mtl_init(NV2AState *d, Error **errp)
     fprintf(stderr, "xemu_ios: metal: late present: %s\n",
             r->late_present ? "on (drawable taken after the frame's GPU work)"
                             : "off");
+    const char *skin_repeat = getenv("XEMU_IOS_METAL_SKIN_REPEAT");
+    r->skin_repeat = !skin_repeat || strcmp(skin_repeat, "0");
+    fprintf(stderr, "xemu_ios: metal: controls-only presents: %s\n",
+            r->skin_repeat ? "reuse the frame copy" : "copy the frame again");
     const char *fold = getenv("XEMU_IOS_METAL_FOLD_CLEARS");
     bool fold_clears = !fold || strcmp(fold, "0");
     mtl_backend_set_fold_clears(backend, fold_clears);

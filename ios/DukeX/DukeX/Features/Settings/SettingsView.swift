@@ -280,6 +280,14 @@ struct SettingsView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 
+                Toggle(isOn: $store.skinRepeatEnabled) {
+                    Label("Touch Controls: Quick Redraw", systemImage: "hand.tap")
+                }
+
+                Text("On: when only the touch controls changed, they are redrawn over the picture already on screen, without interrupting the frame being drawn. Off: the picture is copied again each time, as before. Needs Present After the Frame. Changes apply on the next launch.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
                 Toggle(isOn: $store.audioAllCoresEnabled) {
                     Label("Audio: Use All CPU Cores (Test)", systemImage: "waveform")
                 }

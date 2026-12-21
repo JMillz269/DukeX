@@ -78,6 +78,7 @@ void mtl_classic_backend_take_shown_stats(MtlBackend *backend, MtlShownStats *ou
 void mtl_classic_backend_set_submit(MtlBackend *backend, unsigned int draws, bool defer);
 void mtl_classic_backend_set_fold_clears(MtlBackend *backend, bool fold);
 bool mtl_classic_backend_present_late(MtlBackend *backend, MtlImage *image, float aspect, const double *region, bool *wait_for_gpu);
+bool mtl_classic_backend_present_late_again(MtlBackend *backend);
 void mtl_classic_backend_take_late_stats(MtlBackend *backend, unsigned int *presented, unsigned int *skipped);
 void mtl_classic_backend_skin_upload(MtlBackend *backend, unsigned int index, const void *pixels, unsigned int width, unsigned int height, unsigned int stride);
 void mtl_classic_backend_set_skin_quads(MtlBackend *backend, const MtlSkinQuad *quads, unsigned int count);
@@ -139,6 +140,7 @@ void mtl4_backend_take_shown_stats(MtlBackend *backend, MtlShownStats *out);
 void mtl4_backend_set_submit(MtlBackend *backend, unsigned int draws, bool defer);
 void mtl4_backend_set_fold_clears(MtlBackend *backend, bool fold);
 bool mtl4_backend_present_late(MtlBackend *backend, MtlImage *image, float aspect, const double *region, bool *wait_for_gpu);
+bool mtl4_backend_present_late_again(MtlBackend *backend);
 void mtl4_backend_take_late_stats(MtlBackend *backend, unsigned int *presented, unsigned int *skipped);
 void mtl4_backend_skin_upload(MtlBackend *backend, unsigned int index, const void *pixels, unsigned int width, unsigned int height, unsigned int stride);
 void mtl4_backend_set_skin_quads(MtlBackend *backend, const MtlSkinQuad *quads, unsigned int count);
@@ -203,6 +205,7 @@ typedef struct MtlOps {
     void (*backend_set_submit)(MtlBackend *backend, unsigned int draws, bool defer);
     void (*backend_set_fold_clears)(MtlBackend *backend, bool fold);
     bool (*backend_present_late)(MtlBackend *backend, MtlImage *image, float aspect, const double *region, bool *wait_for_gpu);
+    bool (*backend_present_late_again)(MtlBackend *backend);
     void (*backend_take_late_stats)(MtlBackend *backend, unsigned int *presented, unsigned int *skipped);
     void (*backend_skin_upload)(MtlBackend *backend, unsigned int index, const void *pixels, unsigned int width, unsigned int height, unsigned int stride);
     void (*backend_set_skin_quads)(MtlBackend *backend, const MtlSkinQuad *quads, unsigned int count);
@@ -267,6 +270,7 @@ static const MtlOps ops_classic = {
     .backend_set_submit = mtl_classic_backend_set_submit,
     .backend_set_fold_clears = mtl_classic_backend_set_fold_clears,
     .backend_present_late = mtl_classic_backend_present_late,
+    .backend_present_late_again = mtl_classic_backend_present_late_again,
     .backend_take_late_stats = mtl_classic_backend_take_late_stats,
     .backend_skin_upload = mtl_classic_backend_skin_upload,
     .backend_set_skin_quads = mtl_classic_backend_set_skin_quads,
@@ -331,6 +335,7 @@ static const MtlOps ops_v4 = {
     .backend_set_submit = mtl4_backend_set_submit,
     .backend_set_fold_clears = mtl4_backend_set_fold_clears,
     .backend_present_late = mtl4_backend_present_late,
+    .backend_present_late_again = mtl4_backend_present_late_again,
     .backend_take_late_stats = mtl4_backend_take_late_stats,
     .backend_skin_upload = mtl4_backend_skin_upload,
     .backend_set_skin_quads = mtl4_backend_set_skin_quads,
@@ -616,6 +621,11 @@ void mtl_backend_set_fold_clears(MtlBackend *backend, bool fold)
 bool mtl_backend_present_late(MtlBackend *backend, MtlImage *image, float aspect, const double *region, bool *wait_for_gpu)
 {
     return g_ops->backend_present_late(backend, image, aspect, region, wait_for_gpu);
+}
+
+bool mtl_backend_present_late_again(MtlBackend *backend)
+{
+    return g_ops->backend_present_late_again(backend);
 }
 
 void mtl_backend_take_late_stats(MtlBackend *backend, unsigned int *presented, unsigned int *skipped)

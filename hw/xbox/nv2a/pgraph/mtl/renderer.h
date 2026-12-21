@@ -153,6 +153,7 @@ typedef struct MtlStats {
     int64_t start_us;
     unsigned int presents, failed_presents, vram_presents, blank_presents;
     unsigned int skipped_presents; /* the screen already showed this image */
+    unsigned int skin_repeats; /* same image, only the controls changed */
     int64_t present_us;
     int64_t acquire_us; /* Of present_us: waiting for a drawable */
     unsigned int flips;
@@ -252,6 +253,7 @@ struct PGRAPHMtlState {
     MtlSkinQuad skin_quads[MTL_SKIN_MAX_QUADS];
     unsigned int skin_quad_count;
     bool skin_dirty;
+    bool skin_repeat; /* Controls changed, frame did not: no new copy */
     bool rescale_layouts; /* Change layout and scale without a round trip */
     bool depth_writeback; /* Depth buffers are written back to video memory */
     hwaddr shadow_maps[8]; /* Depth buffers that were sampled as shadow maps */
@@ -337,6 +339,7 @@ struct PGRAPHMtlState {
     /* What the last present showed, to skip presenting the same image again */
     struct {
         bool valid;
+        bool late; /* Through mtl_backend_present_late */
         const MtlSurface *surface;
         uint64_t write_seq;
         hwaddr addr;

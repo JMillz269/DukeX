@@ -363,6 +363,14 @@ struct MtlBackend {
     unsigned int late_next;
     uint64_t late_seq;     /* Latest late present queued (atomic) */
     unsigned int late_skipped, late_presented; /* atomic */
+    /* The last late present, to repeat it (PFIFO thread only) */
+    struct {
+        id<MTLTexture> frame; /* Retained; nil: nothing to repeat */
+        id<MTLCommandBuffer> commands; /* Retained; holds its copy */
+        float aspect;
+        double region[4];
+        bool has_region;
+    } late_last;
     unsigned int submit_draws, draws_since_submit, submits;
     bool defer_submit;
     CAMetalLayer *layer;
@@ -1420,6 +1428,8 @@ void mtl_backend_destroy(MtlBackend *backend)
     [backend->unswizzle_pipeline release];
     [backend->library release];
     [backend->vram release];
+    [backend->late_last.frame release];
+    [backend->late_last.commands release];
     [backend->queue release];
     [backend->present_queue release];
     [backend->device release];
@@ -3129,11 +3139,20 @@ static void late_present_now(MtlBackend *backend, id<MTLTexture> frame,
     }
 }
 
+static void late_forget(MtlBackend *backend)
+{
+    [backend->late_last.frame release];
+    [backend->late_last.commands release];
+    backend->late_last.frame = nil;
+    backend->late_last.commands = nil;
+}
+
 bool mtl_backend_present_late(MtlBackend *backend, MtlImage *image,
                               float aspect, const double *region,
                               bool *wait_for_gpu)
 {
     *wait_for_gpu = false;
+    late_forget(backend);
 
     @autoreleasepool {
         id<MTLTexture> frame = nil;
@@ -3177,6 +3196,13 @@ bool mtl_backend_present_late(MtlBackend *backend, MtlImage *image,
         if (has_region) {
             memcpy(area.v, region, sizeof(area.v));
         }
+        if (frame) {
+            backend->late_last.frame = [frame retain];
+            backend->late_last.commands = [commands retain];
+            backend->late_last.aspect = aspect;
+            backend->late_last.has_region = has_region;
+            memcpy(backend->late_last.region, area.v, sizeof(area.v));
+        }
         MtlBackend *owner = backend;
         [commands addCompletedHandler:^(id<MTLCommandBuffer> cb) {
             dispatch_async(owner->drawable_queue, ^{
@@ -3191,6 +3217,32 @@ bool mtl_backend_present_late(MtlBackend *backend, MtlImage *image,
         *wait_for_gpu = !backend->frame_ahead;
         return true;
     }
+}
+
+bool mtl_backend_present_late_again(MtlBackend *backend)
+{
+    id<MTLTexture> frame = backend->late_last.frame;
+
+    if (!frame) {
+        return false;
+    }
+    if (backend->late_last.commands.status < MTLCommandBufferStatusCompleted) {
+        /* Its first present is still to come, and draws the new controls */
+        return true;
+    }
+
+    uint64_t seq = __atomic_add_fetch(&backend->late_seq, 1, __ATOMIC_RELAXED);
+    float aspect = backend->late_last.aspect;
+    bool has_region = backend->late_last.has_region;
+    struct { double v[4]; } area;
+    memcpy(area.v, backend->late_last.region, sizeof(area.v));
+    [frame retain];
+    dispatch_async(backend->drawable_queue, ^{
+        late_present_now(backend, frame, aspect, has_region ? area.v : NULL,
+                         seq);
+        [frame release];
+    });
+    return true;
 }
 
 bool mtl_backend_present(MtlBackend *backend, MtlImage *image, float aspect)

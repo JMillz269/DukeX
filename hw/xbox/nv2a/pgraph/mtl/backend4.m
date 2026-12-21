@@ -411,6 +411,8 @@ struct MtlBackend {
         bool has_region;
     } late_latest;
     uint64_t late_shown_seq; /* drawable_queue only */
+    /* late_latest is the last frame given to present_late (PFIFO thread) */
+    bool late_repeatable;
     /*
      * Late presents through a plain Metal command queue (presentDrawable),
      * as the classic backend does: on Metal 4 queues only ~31 presents/s got
@@ -3859,6 +3861,7 @@ bool mtl_backend_present_late(MtlBackend *backend, MtlImage *image,
                               bool *wait_for_gpu)
 {
     *wait_for_gpu = false;
+    backend->late_repeatable = false;
 
     @autoreleasepool {
         id<MTLTexture> frame = nil;
@@ -3939,6 +3942,7 @@ bool mtl_backend_present_late(MtlBackend *backend, MtlImage *image,
         pthread_mutex_unlock(&backend->late_lock);
         late_release_slot(backend, old_slot);
         [old_frame release];
+        backend->late_repeatable = frame != nil;
 
         MtlBackend *owner = backend;
         dispatch_async(backend->drawable_queue, ^{
@@ -3946,6 +3950,25 @@ bool mtl_backend_present_late(MtlBackend *backend, MtlImage *image,
         });
         return true;
     }
+}
+
+bool mtl_backend_present_late_again(MtlBackend *backend)
+{
+    if (!backend->late_repeatable) {
+        return false;
+    }
+
+    /* Newest still, so its copy is held; only the present is new */
+    pthread_mutex_lock(&backend->late_lock);
+    backend->late_latest.seq =
+        __atomic_add_fetch(&backend->late_seq, 1, __ATOMIC_RELAXED);
+    backend->late_latest.requested_ns = now_ns();
+    pthread_mutex_unlock(&backend->late_lock);
+
+    dispatch_async(backend->drawable_queue, ^{
+        late_present_now(backend);
+    });
+    return true;
 }
 
 bool mtl_backend_present(MtlBackend *backend, MtlImage *image, float aspect)

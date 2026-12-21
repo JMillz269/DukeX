@@ -381,6 +381,12 @@ void mtl_backend_set_fold_clears(MtlBackend *backend, bool fold);
 bool mtl_backend_present_late(MtlBackend *backend, MtlImage *image,
                               float aspect, const double *region,
                               bool *wait_for_gpu);
+/*
+ * Present the frame of the last mtl_backend_present_late again, with the
+ * on-screen controls as they are now: no copy, and the open render pass goes
+ * on. False if there is no such frame; then present it the usual way.
+ */
+bool mtl_backend_present_late_again(MtlBackend *backend);
 void mtl_backend_take_late_stats(MtlBackend *backend, unsigned int *presented,
                                  unsigned int *skipped);
 

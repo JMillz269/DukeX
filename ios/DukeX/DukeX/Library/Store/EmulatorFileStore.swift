@@ -190,6 +190,11 @@ final class EmulatorFileStore: ObservableObject {
             UserDefaults.standard.set(rescaleLayoutsEnabled, forKey: Self.rescaleLayoutsEnabledKey)
         }
     }
+    @Published var skinRepeatEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(skinRepeatEnabled, forKey: Self.skinRepeatEnabledKey)
+        }
+    }
     @Published var audioAllCoresEnabled: Bool {
         didSet {
             UserDefaults.standard.set(audioAllCoresEnabled, forKey: Self.audioAllCoresEnabledKey)
@@ -441,6 +446,7 @@ final class EmulatorFileStore: ObservableObject {
     static let asyncShadersEnabledKey = "DukeXAsyncShadersEnabled"
     static let asyncCachedShadersEnabledKey = "DukeXAsyncCachedShadersEnabled"
     static let rescaleLayoutsEnabledKey = "DukeXRescaleLayoutsEnabled"
+    static let skinRepeatEnabledKey = "DukeXSkinRepeatEnabled"
     static let depthWritebackEnabledKey = "DukeXDepthWritebackEnabled"
     static let firstFitLocksEnabledKey = "DukeXFirstFitLocksEnabled"
     static let presentUnlockedEnabledKey = "DukeXPresentUnlockedEnabled"
@@ -640,6 +646,7 @@ final class EmulatorFileStore: ObservableObject {
         asyncShadersEnabled = UserDefaults.standard.object(forKey: Self.asyncShadersEnabledKey) as? Bool ?? true
         asyncCachedShadersEnabled = UserDefaults.standard.object(forKey: Self.asyncCachedShadersEnabledKey) as? Bool ?? true
         rescaleLayoutsEnabled = UserDefaults.standard.object(forKey: Self.rescaleLayoutsEnabledKey) as? Bool ?? true
+        skinRepeatEnabled = UserDefaults.standard.object(forKey: Self.skinRepeatEnabledKey) as? Bool ?? true
         depthWritebackEnabled = UserDefaults.standard.object(forKey: Self.depthWritebackEnabledKey) as? Bool ?? true
         firstFitLocksEnabled = UserDefaults.standard.object(forKey: Self.firstFitLocksEnabledKey) as? Bool ?? false
         presentUnlockedEnabled = UserDefaults.standard.object(forKey: Self.presentUnlockedEnabledKey) as? Bool ?? true

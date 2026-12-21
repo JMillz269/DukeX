@@ -51,6 +51,7 @@
 #define mtl_backend_set_submit mtl4_backend_set_submit
 #define mtl_backend_set_fold_clears mtl4_backend_set_fold_clears
 #define mtl_backend_present_late mtl4_backend_present_late
+#define mtl_backend_present_late_again mtl4_backend_present_late_again
 #define mtl_backend_take_late_stats mtl4_backend_take_late_stats
 #define mtl_backend_skin_upload mtl4_backend_skin_upload
 #define mtl_backend_set_skin_quads mtl4_backend_set_skin_quads
