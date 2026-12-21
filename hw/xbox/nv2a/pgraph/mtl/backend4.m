@@ -468,6 +468,8 @@ struct MtlBackend {
     Lane main, present;
     /* Runs the blocks of events the GPU reached (queries, late presents) */
     dispatch_queue_t event_queue;
+    /* Handlers still to come that use the backend; destroying waits for them */
+    int handlers; /* atomic */
     MTLSharedEventListener *listener;
     id<CAMetalDrawable> pending_drawable; /* Rendered to by the open buffer */
 
@@ -623,6 +625,18 @@ static void stat_max(uint64_t *field, uint64_t value)
 
 /* Images, textures and the like are destroyed without a backend argument */
 static MtlBackend *g_backend;
+
+/* Around every block Metal calls later: enter when it is handed over */
+static void handler_enter(MtlBackend *backend)
+{
+    __atomic_add_fetch(&backend->handlers, 1, __ATOMIC_RELAXED);
+}
+
+/* Last thing in the block: the backend may be gone right after */
+static void handler_leave(MtlBackend *backend)
+{
+    __atomic_sub_fetch(&backend->handlers, 1, __ATOMIC_RELEASE);
+}
 
 static MTLPixelFormat pixel_format(MtlImageFormat format)
 {
@@ -1097,6 +1111,7 @@ static void lane_commit_timed(MtlBackend *backend, Lane *lane,
     MTL4CommitOptions *options = [[MTL4CommitOptions alloc] init];
     MtlBackend *owner = backend;
     double committed = screen_seq ? CACurrentMediaTime() : 0.0;
+    handler_enter(backend);
     [options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
         count_gpu_time(owner, feedback.GPUStartTime, feedback.GPUEndTime,
                        feedback.error);
@@ -1105,6 +1120,7 @@ static void lane_commit_timed(MtlBackend *backend, Lane *lane,
                                feedback.GPUEndTime, copy_done);
             note_screen_time(owner, screen_seq, feedback.GPUEndTime, 0.0);
         }
+        handler_leave(owner);
     }];
     [lane->queue commit:buffers count:1 options:options];
     [options release];
@@ -1408,6 +1424,7 @@ void mtl_backend_flush(MtlBackend *backend)
                 MtlBackend *owner = backend;
 
                 backend->queries_submitted = upto;
+                handler_enter(backend);
                 [lane->event notifyListener:backend->listener
                                     atValue:lane->submitted
                                       block:^(id<MTLSharedEvent> event,
@@ -1422,6 +1439,7 @@ void mtl_backend_flush(MtlBackend *backend)
                                            QOS_CLASS_USER_INTERACTIVE, 0),
                                        ^{ done(opaque); });
                     }
+                    handler_leave(owner);
                 }];
             }
             backend->draws_since_submit = 0;
@@ -1847,6 +1865,19 @@ void mtl_backend_destroy(MtlBackend *backend)
     if (backend->event_queue) {
         dispatch_sync(backend->event_queue, ^{});
     }
+    /*
+     * The GPU is done, but its handlers may still be on their way, and iOS may
+     * never call a presented handler while the app goes away: do not wait long,
+     * and then leave what they use allocated.
+     */
+    bool handlers_done = false;
+    for (int ms = 0; ms < 250 && !handlers_done; ms++) {
+        handlers_done =
+            __atomic_load_n(&backend->handlers, __ATOMIC_ACQUIRE) <= 0;
+        if (!handlers_done) {
+            usleep(1000);
+        }
+    }
     if (backend->main.queue) {
         reap(backend);
     }
@@ -1908,11 +1939,13 @@ void mtl_backend_destroy(MtlBackend *backend)
     [backend->resident release];
     [backend->device release];
     [backend->layer release];
-    free(backend->dead);
     if (g_backend == backend) {
         g_backend = NULL;
     }
-    free(backend);
+    if (handlers_done) {
+        free(backend->dead);
+        free(backend);
+    }
 }
 
 static MtlImage *new_image(MtlBackend *backend, MtlImageFormat format,
@@ -3630,14 +3663,17 @@ static void commit_legacy_present(MtlBackend *backend,
                                   void (^done)(void))
 {
     uint64_t screen_seq = begin_screen_time(backend);
+    handler_enter(backend);
     [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
         note_presented(backend, shown.presentedTime);
         note_screen_time(backend, screen_seq, 0.0, shown.presentedTime);
+        handler_leave(backend);
     }];
     [commands presentDrawable:drawable];
     bool copy_done = main_done(backend, ready);
     double committed = CACurrentMediaTime();
     MtlBackend *owner = backend;
+    handler_enter(backend);
     [commands addCompletedHandler:^(id<MTLCommandBuffer> cb) {
         count_present_time(owner, committed, cb.GPUStartTime, cb.GPUEndTime,
                            copy_done);
@@ -3653,6 +3689,7 @@ static void commit_legacy_present(MtlBackend *backend,
             }
         }
         done();
+        handler_leave(owner);
     }];
     [commands commit];
 }
@@ -3804,12 +3841,11 @@ bool mtl_backend_present_drawable(MtlBackend *backend, void *handle,
         draw_skin(backend, lane, encoder, target.width, target.height, arena);
 
         [encoder endEncoding];
-        /*
-         * presentedTime is 0 when the drawable never reached the screen.
-         * The backend lives until the app exits, so the handler may use it.
-         */
+        /* presentedTime is 0 when the drawable never reached the screen */
+        handler_enter(backend);
         [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
             note_presented(backend, shown.presentedTime);
+            handler_leave(backend);
         }];
         /* The flush waits for the drawable, then presents it and lets go */
         backend->pending_drawable = drawable;
@@ -3971,9 +4007,11 @@ static void late_present_now(MtlBackend *backend)
         [encoder endEncoding];
 
         uint64_t screen_seq = begin_screen_time(backend);
+        handler_enter(backend);
         [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
             note_presented(backend, shown.presentedTime);
             note_screen_time(backend, screen_seq, 0.0, shown.presentedTime);
+            handler_leave(backend);
         }];
         res_sync(backend);
         /* The GPU, not this thread, waits for the frame's copy */
@@ -3994,6 +4032,7 @@ static void late_present_now(MtlBackend *backend)
         /* The copy is free again once the present lane is done with it */
         uint64_t done = lane->submitted;
         MtlBackend *owner = backend;
+        handler_enter(backend);
         [lane->event notifyListener:backend->listener
                             atValue:done
                               block:^(id<MTLSharedEvent> event,
@@ -4003,6 +4042,7 @@ static void late_present_now(MtlBackend *backend)
             }
             late_release_slot(owner, slot);
             retire(owner, frame, false);
+            handler_leave(owner);
         }];
     }
 }
