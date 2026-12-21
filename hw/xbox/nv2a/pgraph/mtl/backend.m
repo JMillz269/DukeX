@@ -20,6 +20,8 @@
 #include <time.h>
 #include <unistd.h>
 
+/* This backend's functions are mtl_classic_*; backend-select.c picks one */
+#include "backend-names-classic.h"
 #include "backend.h"
 #include "translate.h"
 

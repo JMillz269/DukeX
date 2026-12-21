@@ -4,6 +4,8 @@ specific_ss.add([
 	spirv_cross,
 	files(
 		'backend.m',
+		'backend4.m',
+		'backend-select.c',
 		'blit.c',
 		'cache.c',
 		'draw.c',

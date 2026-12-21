@@ -1,0 +1,60 @@
+/*
+ * Geforce NV2A PGRAPH Metal Renderer: choosing a Metal backend
+ *
+ * There are two implementations of backend.h: the classic one (backend.m,
+ * command buffers on an MTLCommandQueue) and the Metal 4 one (backend4.m,
+ * MTL4CommandQueue with argument tables). This file picks one when the
+ * renderer starts, and every mtl_* call goes to it.
+ *
+ * XEMU_IOS_METAL_API: "auto" (default; Metal 4 where the OS and GPU support
+ * it, else classic), "4" (Metal 4 if possible, else classic) or "classic".
+ *
+ * This library is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2 of the License, or (at your option) any later version.
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "backend.h"
+
+/* True when this OS, SDK and GPU can run the Metal 4 backend */
+bool mtl4_backend_supported(void);
+
+@@GENERATED@@
+
+MtlBackend *mtl_backend_create(void *metal_layer, void *vram, size_t vram_size,
+                               const char **error)
+{
+    const char *want = getenv("XEMU_IOS_METAL_API");
+    bool classic_only = want && !strcmp(want, "classic");
+
+    if (!classic_only && mtl4_backend_supported()) {
+        const char *error4 = NULL;
+        MtlBackend *backend =
+            mtl4_backend_create(metal_layer, vram, vram_size, &error4);
+        if (backend) {
+            g_ops = &ops_v4;
+            return backend;
+        }
+        fprintf(stderr,
+                "xemu_ios: metal: Metal 4 backend unavailable (%s); "
+                "using the classic backend\n",
+                error4 ? error4 : "unknown error");
+    } else {
+        fprintf(stderr, "xemu_ios: metal: using the classic backend (%s)\n",
+                classic_only ? "XEMU_IOS_METAL_API=classic" :
+                               "Metal 4 not supported here");
+    }
+
+    g_ops = &ops_classic;
+    return mtl_classic_backend_create(metal_layer, vram, vram_size, error);
+}
+
+@@WRAPPERS@@
