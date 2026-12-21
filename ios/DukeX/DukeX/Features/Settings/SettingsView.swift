@@ -272,6 +272,14 @@ struct SettingsView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 
+                Toggle(isOn: $store.rescaleLayoutsEnabled) {
+                    Label("Metal: Quick Layout Changes", systemImage: "arrow.left.arrow.right.square")
+                }
+
+                Text("On: when a game clears a small effect image and switches its memory layout (Halo does this several times a frame), the switch happens on the GPU without copying the image through the console's memory. Only makes a difference with Resolution above 1x. Off: the old copies. Changes apply on the next launch.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
                 Toggle(isOn: $store.audioAllCoresEnabled) {
                     Label("Audio: Use All CPU Cores (Test)", systemImage: "waveform")
                 }

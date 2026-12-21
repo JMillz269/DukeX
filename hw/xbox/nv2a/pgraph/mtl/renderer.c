@@ -214,13 +214,14 @@ static void pgraph_mtl_log_stats(PGRAPHMtlState *r)
             "xemu_ios: metal: surface_io: downloads_evict=%u downloads_cpu=%u "
             "downloads_read=%u swizzled_target_draws=%u queued_stores=%u "
             "store_waits=%u (cpu=%u texture=%u avoided=%u) "
-            "layout_changes=%u depth_writebacks=%u "
+            "layout_changes=%u (rescaled=%u) depth_writebacks=%u "
             "depth_saves_queued=%u depth_waits=%u "
             "gpu_waits=%u/%.0fms\n",
             s->evict_downloads, s->cpu_downloads, s->read_downloads,
             s->swizzled_targets, s->queued_stores, s->store_waits,
             s->cpu_store_waits, s->texture_store_waits,
-            s->store_waits_avoided, s->layout_changes, s->depth_downloads,
+            s->store_waits_avoided, s->layout_changes, s->rescaled_changes,
+            s->depth_downloads,
             s->depth_saves_queued, s->depth_waits,
             s->gpu_waits, s->gpu_wait_us / 1000.0);
 
@@ -1158,6 +1159,10 @@ static void pgraph_mtl_init(NV2AState *d, Error **errp)
             r->async_reports ? "async" : "wait");
     const char *depth_writeback = getenv("XEMU_IOS_DEPTH_WRITEBACK");
     r->depth_writeback = !depth_writeback || strcmp(depth_writeback, "0");
+    const char *rescale = getenv("XEMU_IOS_METAL_RESCALE_LAYOUTS");
+    r->rescale_layouts = !rescale || strcmp(rescale, "0");
+    fprintf(stderr, "xemu_ios: metal: layout changes across scales: %s\n",
+            r->rescale_layouts ? "in place" : "through memory");
     const char *keep_depth = getenv("XEMU_IOS_METAL_KEEP_DEPTH");
     r->keep_pass_depth = !keep_depth || strcmp(keep_depth, "0");
     const char *keep_color = getenv("XEMU_IOS_METAL_KEEP_COLOR");

@@ -33,6 +33,7 @@ typedef struct MtlSurface {
     bool swizzled; /* Layout in video memory; pitch is then width * bpp */
     uint64_t write_seq; /* When the guest last wrote it */
     bool uniform; /* One clear color all over, so either layout reads the same */
+    float clear_color[4]; /* That color, while uniform */
     uint64_t retired_flip; /* Frame whose commands hold the write back */
     bool draw_dirty;       /* The GPU copy is newer than video memory */
     bool upload_pending;   /* Video memory is newer than the GPU copy */
@@ -40,6 +41,11 @@ typedef struct MtlSurface {
     int frame_time;
 
     MtlImage *image;
+    /*
+     * The image this target used at its other resolution scale, for a layout
+     * change back (rescale_surface). Contents are stale.
+     */
+    MtlImage *other_scale;
     MemAccessCallback *access_cb;
 } MtlSurface;
 
@@ -155,6 +161,7 @@ typedef struct MtlStats {
     unsigned int uploads, downloads;
     unsigned int evict_downloads, cpu_downloads, read_downloads;
     unsigned int queued_stores, store_waits, layout_changes;
+    unsigned int rescaled_changes; /* Of those, to another resolution scale */
     unsigned int cpu_store_waits, texture_store_waits; /* Of those */
     unsigned int store_waits_avoided; /* Write backs under GPU copies */
     unsigned int swizzled_targets; /* Draws and clears into them */
@@ -245,6 +252,7 @@ struct PGRAPHMtlState {
     MtlSkinQuad skin_quads[MTL_SKIN_MAX_QUADS];
     unsigned int skin_quad_count;
     bool skin_dirty;
+    bool rescale_layouts; /* Change layout and scale without a round trip */
     bool depth_writeback; /* Depth buffers are written back to video memory */
     hwaddr shadow_maps[8]; /* Depth buffers that were sampled as shadow maps */
     unsigned int next_shadow_map;

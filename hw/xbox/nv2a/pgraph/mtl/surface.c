@@ -466,9 +466,11 @@ static void remove_surface(NV2AState *d, MtlSurface *surface, bool store_queued)
     r->num_surfaces--;
     r->surface_generation++;
     mtl_image_destroy(surface->image);
+    mtl_image_destroy(surface->other_scale);
 
     if (store_queued) {
         surface->image = NULL;
+        surface->other_scale = NULL;
         surface->retired_flip = r->guest_flips;
         QTAILQ_INSERT_TAIL(&r->retired, surface, entry);
         return;
@@ -696,6 +698,38 @@ static unsigned int target_half_scale(PGRAPHState *pg, bool swizzled,
                                       pg->surface_scale_factor * 2;
 }
 
+/*
+ * Give a target an image at another resolution scale, when no pixel of the
+ * old one matters: they are about to be replaced, or are all one color. The
+ * old image is kept for the way back, as games that do this do it every frame.
+ */
+static bool rescale_surface(PGRAPHMtlState *r, MtlSurface *surface,
+                            unsigned int half_scale, bool discarding)
+{
+    MtlImage *image = surface->other_scale;
+
+    if (image && mtl_image_half_scale(image) != half_scale) {
+        mtl_image_destroy(image);
+        surface->other_scale = image = NULL;
+    }
+    if (!image) {
+        image = mtl_target_create_scaled(r->backend, surface->format,
+                                         surface->width, surface->height,
+                                         half_scale);
+        if (!image) {
+            return false;
+        }
+    }
+    if (!discarding) {
+        mtl_image_clear(r->backend, image, 0, 0, surface->width,
+                        surface->height, surface->clear_color,
+                        MTL_CHANNEL_ALL);
+    }
+    surface->other_scale = surface->image;
+    surface->image = image;
+    return true;
+}
+
 /* Find or create the surface for the current color render target. */
 static MtlSurface *color_surface(NV2AState *d, bool discarding)
 {
@@ -747,11 +781,15 @@ static MtlSurface *color_surface(NV2AState *d, bool discarding)
          */
         if (surface->format == format && surface->swizzled != swizzled &&
             surface->width == width && surface->height == height &&
-            surface->pitch == pitch && same_scale &&
-            (discarding || (surface->uniform && !surface->upload_pending))) {
+            surface->pitch == pitch &&
+            (discarding || (surface->uniform && !surface->upload_pending)) &&
+            (same_scale ||
+             (r->rescale_layouts &&
+              rescale_surface(r, surface, half_scale, discarding)))) {
             surface->swizzled = swizzled;
             r->surface_generation++;
             r->stats.layout_changes++;
+            r->stats.rescaled_changes += !same_scale;
             return surface;
         }
         pgraph_mtl_note(r, "target %08x changes from %ux%u pitch %u%s to "
@@ -1130,6 +1168,7 @@ static bool clear_color(NV2AState *d, uint32_t parameter, MtlSurface *surface)
 
     surface->draw_dirty = true;
     surface->uniform = whole;
+    memcpy(surface->clear_color, rgba, sizeof(rgba));
     surface->write_seq = ++r->write_seq;
     surface->frame_time = pg->frame_time;
     return true;

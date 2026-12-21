@@ -797,6 +797,8 @@ final class EmulatorCoreRuntime: ObservableObject {
             UserDefaults.standard.object(forKey: EmulatorFileStore.metalRelaxedMathEnabledKey) as? Bool ?? true
         let asyncShaders =
             UserDefaults.standard.object(forKey: EmulatorFileStore.asyncShadersEnabledKey) as? Bool ?? true
+        let rescaleLayouts =
+            UserDefaults.standard.object(forKey: EmulatorFileStore.rescaleLayoutsEnabledKey) as? Bool ?? true
         let asyncCachedShaders =
             UserDefaults.standard.object(forKey: EmulatorFileStore.asyncCachedShadersEnabledKey) as? Bool ?? true
         let depthWriteback =
@@ -886,6 +888,7 @@ final class EmulatorCoreRuntime: ObservableObject {
             ("XEMU_IOS_METAL_RELAXED_MATH", metalRelaxedMath ? "1" : "0"),
             ("XEMU_IOS_DEPTH_WRITEBACK", depthWriteback ? "1" : "0"),
             ("XEMU_IOS_ASYNC_SHADERS", asyncShaders ? "1" : "0"),
+            ("XEMU_IOS_METAL_RESCALE_LAYOUTS", rescaleLayouts ? "1" : "0"),
             ("XEMU_IOS_CACHED_SHADER_WAIT_US", asyncCachedShaders ? "4000" : "0"),
             ("XEMU_IOS_AUDIO_ALL_CORES", audioAllCores ? "1" : "0"),
             ("XEMU_IOS_TIMER_BUSY_WAIT", timerBusyWait ? "1" : "0"),
