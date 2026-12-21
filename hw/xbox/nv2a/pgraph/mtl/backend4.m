@@ -433,6 +433,9 @@ struct MtlBackend {
      * present only once the GPU has finished the present pass.
      */
     id<MTLCommandQueue> legacy_present;
+    /* Signaled by direct presents there, for the main lane to wait on */
+    id<MTLSharedEvent> legacy_event;
+    uint64_t legacy_value;
     bool present_legacy, present_when_done;
     unsigned int late_skipped, late_presented; /* atomic */
     unsigned int submit_draws, draws_since_submit, submits;
@@ -590,7 +593,7 @@ struct MtlBackend {
         uint64_t seq;
         double gpu_end, shown;
     } screen_times[SCREEN_TIMES];
-    uint64_t screen_seq; /* drawable_queue only */
+    uint64_t screen_seq;
 };
 
 static uint64_t now_ns(void)
@@ -974,10 +977,9 @@ static id<MTL4CommandBuffer> lane_open(Lane *lane)
 /* Start timing a late present; returns its id for note_screen_time */
 static uint64_t begin_screen_time(MtlBackend *backend)
 {
+    pthread_mutex_lock(&backend->shown_lock);
     uint64_t seq = ++backend->screen_seq;
     unsigned int i = seq % SCREEN_TIMES;
-
-    pthread_mutex_lock(&backend->shown_lock);
     backend->screen_times[i].seq = seq;
     backend->screen_times[i].gpu_end = 0.0;
     backend->screen_times[i].shown = 0.0;
@@ -1657,13 +1659,15 @@ MtlBackend *mtl_backend_create(void *metal_layer, void *vram, size_t vram_size,
         [backend->present.queue addResidencySet:backend->resident];
         const char *present_queue = getenv("XEMU_IOS_METAL4_PRESENT_QUEUE");
         backend->legacy_present = [backend->device newCommandQueue];
+        backend->legacy_event = [backend->device newSharedEvent];
         backend->present_when_done =
             present_queue && !strcmp(present_queue, "metal4-done");
         backend->present_legacy = backend->legacy_present &&
+                                  backend->legacy_event &&
                                   !backend->present_when_done &&
                                   !(present_queue &&
                                     !strcmp(present_queue, "metal4"));
-        fprintf(stderr, "xemu_ios: metal4: late presents on the %s queue%s\n",
+        fprintf(stderr, "xemu_ios: metal4: presents on the %s queue%s\n",
                 backend->present_legacy ? "plain Metal" : "Metal 4",
                 backend->present_when_done ? ", once the GPU is done" : "");
 
@@ -1853,6 +1857,7 @@ void mtl_backend_destroy(MtlBackend *backend)
     }
     [backend->listener release];
     [backend->legacy_present release];
+    [backend->legacy_event release];
     lane_destroy(&backend->main);
     lane_destroy(&backend->present);
     [backend->resident release];
@@ -3527,6 +3532,142 @@ static void encode_fxaa(MtlBackend *backend, Lane *lane, id<MTLTexture> dst,
     [encoder endEncoding];
 }
 
+/* draw_skin for a plain Metal encoder (the classic backend's version) */
+static void draw_skin_legacy(MtlBackend *backend,
+                             id<MTLRenderCommandEncoder> encoder,
+                             double target_width, double target_height)
+{
+    if (!backend->skin_pipeline) {
+        return;
+    }
+    pthread_mutex_lock(&backend->skin_lock);
+    bool pipeline_set = false;
+    for (unsigned int i = 0; i < backend->skin_count; i++) {
+        const MtlSkinQuad *q = &backend->skin_quads[i];
+        id<MTLTexture> texture = q->texture < MTL_SKIN_MAX_QUADS ?
+                                     backend->skin_textures[q->texture] : nil;
+        if (!texture || q->alpha <= 0.0f || q->w <= 0.0f || q->h <= 0.0f) {
+            continue;
+        }
+        if (!pipeline_set) {
+            [encoder setRenderPipelineState:backend->skin_pipeline];
+            pipeline_set = true;
+        }
+        MTLViewport viewport = {
+            q->x * target_width, q->y * target_height,
+            q->w * target_width, q->h * target_height, 0.0, 1.0,
+        };
+        float alpha = q->alpha;
+        [encoder setViewport:viewport];
+        [encoder setFragmentTexture:texture atIndex:0];
+        [encoder setFragmentBytes:&alpha length:sizeof(alpha) atIndex:0];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangle
+                    vertexStart:0
+                    vertexCount:3];
+    }
+    pthread_mutex_unlock(&backend->skin_lock);
+}
+
+/*
+ * A present pass on the plain command queue, for the frame the main lane has
+ * finished at event value ready. The command buffer keeps what it uses alive
+ * and resident.
+ */
+static id<MTLRenderCommandEncoder>
+begin_legacy_present(id<MTLCommandBuffer> commands, id<MTLTexture> target)
+{
+    MTLRenderPassDescriptor *pass =
+        [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = target;
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+    return [commands renderCommandEncoderWithDescriptor:pass];
+}
+
+/* Present and commit it; done runs once the GPU has finished */
+static void commit_legacy_present(MtlBackend *backend,
+                                  id<MTLCommandBuffer> commands,
+                                  id<CAMetalDrawable> drawable, uint64_t ready,
+                                  void (^done)(void))
+{
+    uint64_t screen_seq = begin_screen_time(backend);
+    [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
+        note_presented(backend, shown.presentedTime);
+        note_screen_time(backend, screen_seq, 0.0, shown.presentedTime);
+    }];
+    [commands presentDrawable:drawable];
+    bool copy_done = main_done(backend, ready);
+    double committed = CACurrentMediaTime();
+    MtlBackend *owner = backend;
+    [commands addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+        count_present_time(owner, committed, cb.GPUStartTime, cb.GPUEndTime,
+                           copy_done);
+        note_screen_time(owner, screen_seq, cb.GPUEndTime, 0.0);
+        if (cb.error) {
+            STAT_ADD(owner, errors, 1);
+            if (__atomic_fetch_add(&owner->command_errors, 1,
+                                   __ATOMIC_RELAXED) < 8) {
+                fprintf(stderr,
+                        "xemu_ios: metal4: present command buffer failed: "
+                        "%s\n",
+                        cb.error.localizedDescription.UTF8String);
+            }
+        }
+        done();
+    }];
+    [commands commit];
+}
+
+/*
+ * mtl_backend_present_drawable on the plain queue. It reads the frame and the
+ * video directly, so it waits for the main lane's work so far, and what the
+ * main lane is given next waits for it. Both waits are on the GPU.
+ */
+static void direct_present_legacy(MtlBackend *backend,
+                                  id<CAMetalDrawable> drawable,
+                                  id<MTLTexture> frame, id<MTLTexture> video,
+                                  const OverlayParams *params, float aspect,
+                                  const double *region)
+{
+    mtl_backend_flush(backend);
+    uint64_t ready = backend->main.submitted;
+
+    id<MTLCommandBuffer> commands = [backend->legacy_present commandBuffer];
+    [commands encodeWaitForEvent:backend->main.event value:ready];
+
+    id<MTLTexture> target = drawable.texture;
+    id<MTLRenderCommandEncoder> encoder =
+        begin_legacy_present(commands, target);
+    if (frame) {
+        [encoder setViewport:fit_viewport(target.width, target.height, aspect,
+                                          region)];
+        [encoder setRenderPipelineState:video ? backend->overlay_pipeline :
+                                                backend->display_pipeline];
+        [encoder setFragmentTexture:frame atIndex:0];
+        if (video) {
+            [encoder setFragmentTexture:video atIndex:1];
+            [encoder setFragmentBytes:params length:sizeof(*params) atIndex:0];
+        }
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangle
+                    vertexStart:0
+                    vertexCount:3];
+    }
+    draw_skin_legacy(backend, encoder, target.width, target.height);
+    [encoder endEncoding];
+
+    id<MTLSharedEvent> event = backend->legacy_event;
+    uint64_t value = ++backend->legacy_value;
+    [commands encodeSignalEvent:event value:value];
+    commit_legacy_present(backend, commands, drawable, ready, ^{
+        /* A failed command buffer may not signal: never hang the main lane */
+        if (event.signaledValue < value) {
+            event.signaledValue = value;
+        }
+    });
+    [backend->main.queue waitForEvent:event value:value];
+}
+
 bool mtl_backend_present_drawable(MtlBackend *backend, void *handle,
                                   MtlImage *image, float aspect,
                                   const double *region,
@@ -3545,13 +3686,6 @@ bool mtl_backend_present_drawable(MtlBackend *backend, void *handle,
         /* May wait for the GPU: before anything is being encoded */
         ConstArena *arena = consts_reserve(backend, PRESENT_CONST_NEED);
         end_pass(backend);
-
-        id<MTLTexture> target = drawable.texture;
-        MTL4RenderPassDescriptor *pass = new_pass();
-        pass.colorAttachments[0].texture = target;
-        pass.colorAttachments[0].loadAction = MTLLoadActionClear;
-        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-        pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
 
         /* Video frames are left alone: the overlay keys on their pixels */
         id<MTLTexture> smoothed = nil;
@@ -3581,9 +3715,29 @@ bool mtl_backend_present_drawable(MtlBackend *backend, void *handle,
                 .color_key = overlay->color_key,
                 .frame_scale = image->half_scale / 2.0f,
             };
+        }
+
+        if (backend->present_legacy) {
+            direct_present_legacy(backend, drawable,
+                                  smoothed ? smoothed :
+                                  image    ? image->texture : nil,
+                                  use_overlay ? overlay->video->texture : nil,
+                                  &params, aspect, region);
+            [drawable release]; /* The command buffer has it now */
+            *wait_for_gpu = !backend->frame_ahead;
+            return true;
+        }
+        if (use_overlay) {
             use_overlay = arena_alloc(arena, &params, sizeof(params),
                                       &params_at);
         }
+
+        id<MTLTexture> target = drawable.texture;
+        MTL4RenderPassDescriptor *pass = new_pass();
+        pass.colorAttachments[0].texture = target;
+        pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
 
         id<MTL4RenderCommandEncoder> encoder = lane_render(lane, pass);
         if (!encoder) {
@@ -3649,46 +3803,9 @@ static void late_release_slot(MtlBackend *backend, int slot)
     }
 }
 
-/* draw_skin for a plain Metal encoder (the classic backend's version) */
-static void draw_skin_legacy(MtlBackend *backend,
-                             id<MTLRenderCommandEncoder> encoder,
-                             double target_width, double target_height)
-{
-    if (!backend->skin_pipeline) {
-        return;
-    }
-    pthread_mutex_lock(&backend->skin_lock);
-    bool pipeline_set = false;
-    for (unsigned int i = 0; i < backend->skin_count; i++) {
-        const MtlSkinQuad *q = &backend->skin_quads[i];
-        id<MTLTexture> texture = q->texture < MTL_SKIN_MAX_QUADS ?
-                                     backend->skin_textures[q->texture] : nil;
-        if (!texture || q->alpha <= 0.0f || q->w <= 0.0f || q->h <= 0.0f) {
-            continue;
-        }
-        if (!pipeline_set) {
-            [encoder setRenderPipelineState:backend->skin_pipeline];
-            pipeline_set = true;
-        }
-        MTLViewport viewport = {
-            q->x * target_width, q->y * target_height,
-            q->w * target_width, q->h * target_height, 0.0, 1.0,
-        };
-        float alpha = q->alpha;
-        [encoder setViewport:viewport];
-        [encoder setFragmentTexture:texture atIndex:0];
-        [encoder setFragmentBytes:&alpha length:sizeof(alpha) atIndex:0];
-        [encoder drawPrimitives:MTLPrimitiveTypeTriangle
-                    vertexStart:0
-                    vertexCount:3];
-    }
-    pthread_mutex_unlock(&backend->skin_lock);
-}
-
 /*
- * The present pass on a plain command queue. The command buffer keeps what
- * it uses alive and resident; it waits on the GPU for the frame's copy.
- * Takes over the reference to frame and the hold on slot.
+ * A late present on the plain command queue; it waits on the GPU for the
+ * frame's copy. Takes over the reference to frame and the hold on slot.
  */
 static void late_present_legacy(MtlBackend *backend,
                                 id<CAMetalDrawable> drawable,
@@ -3700,15 +3817,8 @@ static void late_present_legacy(MtlBackend *backend,
     [commands encodeWaitForEvent:backend->main.event value:ready];
 
     id<MTLTexture> target = drawable.texture;
-    MTLRenderPassDescriptor *pass =
-        [MTLRenderPassDescriptor renderPassDescriptor];
-    pass.colorAttachments[0].texture = target;
-    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
-    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-    pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
-
     id<MTLRenderCommandEncoder> encoder =
-        [commands renderCommandEncoderWithDescriptor:pass];
+        begin_legacy_present(commands, target);
     if (frame) {
         [encoder setViewport:fit_viewport(target.width, target.height, aspect,
                                           region)];
@@ -3721,33 +3831,10 @@ static void late_present_legacy(MtlBackend *backend,
     draw_skin_legacy(backend, encoder, target.width, target.height);
     [encoder endEncoding];
 
-    uint64_t screen_seq = begin_screen_time(backend);
-    [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
-        note_presented(backend, shown.presentedTime);
-        note_screen_time(backend, screen_seq, 0.0, shown.presentedTime);
-    }];
-    [commands presentDrawable:drawable];
-    bool copy_done = main_done(backend, ready);
-    double committed = CACurrentMediaTime();
-    MtlBackend *owner = backend;
-    [commands addCompletedHandler:^(id<MTLCommandBuffer> cb) {
-        count_present_time(owner, committed, cb.GPUStartTime, cb.GPUEndTime,
-                           copy_done);
-        note_screen_time(owner, screen_seq, cb.GPUEndTime, 0.0);
-        if (cb.error) {
-            STAT_ADD(owner, errors, 1);
-            if (__atomic_fetch_add(&owner->command_errors, 1,
-                                   __ATOMIC_RELAXED) < 8) {
-                fprintf(stderr,
-                        "xemu_ios: metal4: present command buffer failed: "
-                        "%s\n",
-                        cb.error.localizedDescription.UTF8String);
-            }
-        }
-        late_release_slot(owner, slot);
+    commit_legacy_present(backend, commands, drawable, ready, ^{
+        late_release_slot(backend, slot);
         [frame release];
-    }];
-    [commands commit];
+    });
 }
 
 /*
