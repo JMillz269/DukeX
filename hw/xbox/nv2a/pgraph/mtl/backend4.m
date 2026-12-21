@@ -414,7 +414,6 @@ struct MtlBackend {
     /* Runs the blocks of events the GPU reached (queries, late presents) */
     dispatch_queue_t event_queue;
     MTLSharedEventListener *listener;
-    MTL4CommitOptions *commit_opts; /* Adds the GPU time of each commit */
     id<CAMetalDrawable> pending_drawable; /* Rendered to by the open buffer */
 
     /* Everything the GPU reads or writes, under res_lock */
@@ -518,7 +517,7 @@ struct MtlBackend {
         uint64_t frame_wait_ns, frames;      /* the frame-ahead wait */
         uint64_t res_ns, res_commits;        /* residency set commits */
         uint64_t commit_ns, commits;         /* committing to the queue */
-        uint64_t feedback_calls, feedback_zero;
+        uint64_t feedback_calls, feedback_zero, errors;
         double last_report;
     } stats; /* Fields are added to from several threads: atomics */
 };
@@ -804,6 +803,8 @@ static MTL4ArgumentTableDescriptor *table_descriptor(NSUInteger buffers,
     desc.maxBufferBindCount = buffers;
     desc.maxTextureBindCount = textures;
     desc.maxSamplerStateBindCount = samplers;
+    /* A slot nothing was bound to reads as nil, not leftover memory */
+    desc.initializeBindings = YES;
     return desc;
 }
 
@@ -840,6 +841,9 @@ static bool lane_create(MtlBackend *backend, Lane *lane)
     return lane->queue && lane->event && lane->vtable && lane->ftable &&
            lane->ctable;
 }
+
+static void count_gpu_time(MtlBackend *owner, double start, double end,
+                           NSError *error);
 
 static void lane_destroy(Lane *lane)
 {
@@ -901,7 +905,19 @@ static void lane_commit(MtlBackend *backend, Lane *lane,
     if (drawable) {
         [lane->queue waitForDrawable:drawable];
     }
-    [lane->queue commit:buffers count:1 options:backend->commit_opts];
+    /*
+     * Feedback (GPU time, errors) comes once per options object: the first
+     * build shared one and got a single callback for the whole run
+     * (log 6d038bd7: feedback=1, then 0 per 5 s).
+     */
+    MTL4CommitOptions *options = [[MTL4CommitOptions alloc] init];
+    MtlBackend *owner = backend;
+    [options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
+        count_gpu_time(owner, feedback.GPUStartTime, feedback.GPUEndTime,
+                       feedback.error);
+    }];
+    [lane->queue commit:buffers count:1 options:options];
+    [options release];
     if (drawable) {
         [lane->queue signalDrawable:drawable];
     }
@@ -1030,9 +1046,15 @@ static void count_gpu_time(MtlBackend *owner, double start, double end,
     if (end <= 0.0) {
         STAT_ADD(owner, feedback_zero, 1);
     }
-    if (error && owner->command_errors++ < 8) {
-        fprintf(stderr, "xemu_ios: metal4: command buffer failed: %s\n",
-                error.localizedDescription.UTF8String);
+    if (error) {
+        STAT_ADD(owner, errors, 1);
+        if (__atomic_fetch_add(&owner->command_errors, 1, __ATOMIC_RELAXED) <
+            8) {
+            fprintf(stderr,
+                    "xemu_ios: metal4: command buffer failed: %s (%s %ld)\n",
+                    error.localizedDescription.UTF8String,
+                    error.domain.UTF8String, (long)error.code);
+        }
     }
     pthread_mutex_lock(&owner->gpu_lock);
     start = MAX(start, owner->gpu_last_end);
@@ -1068,19 +1090,20 @@ static void report_stats(MtlBackend *backend)
     uint64_t res = TAKE(res_ns), res_commits = TAKE(res_commits);
     uint64_t commit = TAKE(commit_ns), commits = TAKE(commits);
     uint64_t fb = TAKE(feedback_calls), fb_zero = TAKE(feedback_zero);
+    uint64_t errors = TAKE(errors);
 #undef TAKE
     fprintf(stderr,
             "xemu_ios: metal4: per %.1fs: waits(any)=%.0fms/%llu "
             "(full=%.0fms/%llu frame=%.0fms/%llu) commits=%llu/%.0fms "
             "residency_commits=%llu/%.0fms feedback=%llu zero_time=%llu "
-            "dead_pending=%u\n",
+            "gpu_errors=%llu dead_pending=%u\n",
             elapsed, lane_wait / 1e6, (unsigned long long)lane_waits,
             full_wait / 1e6, (unsigned long long)full_waits,
             frame_wait / 1e6, (unsigned long long)frames,
             (unsigned long long)commits, commit / 1e6,
             (unsigned long long)res_commits, res / 1e6,
             (unsigned long long)fb, (unsigned long long)fb_zero,
-            backend->dead_count);
+            (unsigned long long)errors, backend->dead_count);
 }
 
 void mtl_backend_flush(MtlBackend *backend)
@@ -1359,13 +1382,6 @@ MtlBackend *mtl_backend_create(void *metal_layer, void *vram, size_t vram_size,
                                                                       error:&set_error];
         backend->listener = [[MTLSharedEventListener alloc]
             initWithDispatchQueue:backend->event_queue];
-        backend->commit_opts = [[MTL4CommitOptions alloc] init];
-        MtlBackend *owner = backend;
-        [backend->commit_opts
-            addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
-            count_gpu_time(owner, feedback.GPUStartTime, feedback.GPUEndTime,
-                           feedback.error);
-        }];
         if (!backend->resident || !backend->listener ||
             !lane_create(backend, &backend->main) ||
             !lane_create(backend, &backend->present)) {
@@ -1553,7 +1569,6 @@ void mtl_backend_destroy(MtlBackend *backend)
     for (unsigned int i = 0; i < backend->num_layer_sets; i++) {
         [backend->layer_sets[i] release];
     }
-    [backend->commit_opts release];
     [backend->listener release];
     lane_destroy(&backend->main);
     lane_destroy(&backend->present);

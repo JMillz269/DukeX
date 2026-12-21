@@ -845,6 +845,37 @@ enum PresentScaleCap: Int, CaseIterable, Identifiable {
 
 /// Which background threads run at utility priority, which lets iOS put them
 /// on the efficiency cores. XEMU_IOS_LOW_QOS (bit 1: shaders, bit 2: audio).
+/// Which Metal backend the renderer uses. XEMU_IOS_METAL_API.
+enum MetalRendererMode: Int, CaseIterable, Identifiable {
+    case classic = 0
+    case automatic = 1
+    case metal4 = 2
+
+    var id: Int { rawValue }
+
+    static let defaultsKey = "DukeXMetalRendererMode"
+
+    static var current: MetalRendererMode {
+        MetalRendererMode(rawValue: UserDefaults.standard.integer(forKey: defaultsKey)) ?? .classic
+    }
+
+    var title: String {
+        switch self {
+        case .classic: return "Classic"
+        case .automatic: return "Automatic"
+        case .metal4: return "Metal 4"
+        }
+    }
+
+    var environmentValue: String {
+        switch self {
+        case .classic: return "classic"
+        case .automatic: return "auto"
+        case .metal4: return "4"
+        }
+    }
+}
+
 enum EfficiencyThreadsMode: Int, CaseIterable, Identifiable {
     case off = 0
     case shaders = 1
