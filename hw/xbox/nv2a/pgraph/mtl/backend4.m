@@ -64,7 +64,11 @@
 #define PRESENT_CONST_NEED (MTL_SKIN_MAX_QUADS * RING_ALIGN + 2 * RING_ALIGN)
 /* The largest texture side on the GPUs this runs on */
 #define MAX_TEXTURE_SIZE 16384
-#define MAX_LAYER_SETS 16
+/*
+ * Layers whose drawables stay resident: the current one, and earlier ones the
+ * GPU may still be presenting to.
+ */
+#define MAX_LAYER_SETS 4
 /*
  * Frame copies for late presents. A copy is only reused once nothing is still
  * going to show it: the present lane can fall behind the main lane, and a
@@ -471,7 +475,7 @@ struct MtlBackend {
     pthread_mutex_t res_lock;
     id<MTLResidencySet> resident;
     bool resident_dirty;
-    id<MTLResidencySet> layer_sets[MAX_LAYER_SETS]; /* Of layers used so far */
+    id<MTLResidencySet> layer_sets[MAX_LAYER_SETS]; /* Oldest layer first */
     unsigned int num_layer_sets;
     /* Objects waiting for the GPU, under dead_lock */
     pthread_mutex_t dead_lock;
@@ -1594,6 +1598,45 @@ static bool create_depth_fill(MtlBackend *backend)
     return true;
 }
 
+/*
+ * Make a layer's drawables resident on both queues, as the newest layer. The
+ * oldest one leaves when there are too many: nothing is drawn there anymore.
+ */
+static void add_layer_set(MtlBackend *backend, CAMetalLayer *layer)
+{
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+        id<MTLResidencySet> set = layer.residencySet;
+        unsigned int n = backend->num_layer_sets, at = 0;
+
+        if (!set) {
+            return;
+        }
+        while (at < n && backend->layer_sets[at] != set) {
+            at++;
+        }
+        bool known = at < n;
+        if (known || n == MAX_LAYER_SETS) {
+            at = known ? at : 0;
+            id<MTLResidencySet> old = backend->layer_sets[at];
+            memmove(&backend->layer_sets[at], &backend->layer_sets[at + 1],
+                    (n - at - 1) * sizeof(backend->layer_sets[0]));
+            n--;
+            if (known) {
+                /* Back to an earlier layer: only its place changes */
+                backend->layer_sets[n] = old;
+                return;
+            }
+            [backend->main.queue removeResidencySet:old];
+            [backend->present.queue removeResidencySet:old];
+            [old release];
+        }
+        [backend->main.queue addResidencySet:set];
+        [backend->present.queue addResidencySet:set];
+        backend->layer_sets[n] = [set retain];
+        backend->num_layer_sets = n + 1;
+    }
+}
+
 MtlBackend *mtl_backend_create(void *metal_layer, void *vram, size_t vram_size,
                                const char **error)
 {
@@ -1744,15 +1787,7 @@ MtlBackend *mtl_backend_create(void *metal_layer, void *vram, size_t vram_size,
         layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
         if (!mtl_backend_set_layer(backend, layer)) {
             /* Same layer as the one given above: just its residency set */
-            if (@available(iOS 26.0, macOS 26.0, *)) {
-                id<MTLResidencySet> set = layer.residencySet;
-                if (set && backend->num_layer_sets < MAX_LAYER_SETS) {
-                    backend->layer_sets[backend->num_layer_sets++] =
-                        [set retain];
-                    [backend->main.queue addResidencySet:set];
-                    [backend->present.queue addResidencySet:set];
-                }
-            }
+            add_layer_set(backend, layer);
         }
         res_sync(backend);
 
@@ -3349,14 +3384,7 @@ bool mtl_backend_set_layer(MtlBackend *backend, void *metal_layer)
         layer.device = backend->device;
         layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
         layer.framebufferOnly = YES;
-        if (@available(iOS 26.0, macOS 26.0, *)) {
-            id<MTLResidencySet> set = layer.residencySet;
-            if (set && backend->num_layer_sets < MAX_LAYER_SETS) {
-                backend->layer_sets[backend->num_layer_sets++] = [set retain];
-                [backend->main.queue addResidencySet:set];
-                [backend->present.queue addResidencySet:set];
-            }
-        }
+        add_layer_set(backend, layer);
         [layer retain];
         pthread_mutex_lock(&backend->drawable_lock);
         [backend->layer release];
