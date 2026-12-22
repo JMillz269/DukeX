@@ -26,6 +26,12 @@
 #include "exec/target_page.h"
 #include "accel/tcg/cpu-ops.h"
 #include "tcg-cpu.h"
+#ifdef CONFIG_IOS
+#include "tcg/ios-page-map.h"
+
+QEMU_BUILD_BUG_ON(TCG_IOS_PAGE_MAP_MMU_IDX != MMU_KNOSMAP32_IDX);
+QEMU_BUILD_BUG_ON(TCG_IOS_PAGE_MAP_BITS != TARGET_PAGE_BITS);
+#endif
 
 /* Frob eflags into and out of the CPU temporary format.  */
 

@@ -52,6 +52,10 @@
 #include "qemu/plugin-memory.h"
 #endif
 #include "tcg/tcg-ldst.h"
+#ifdef CONFIG_IOS
+#include <sys/mman.h>
+#include "tcg/ios-page-map.h"
+#endif
 #include "backend-ldst.h"
 
 
@@ -92,6 +96,73 @@
 QEMU_BUILD_BUG_ON(sizeof(vaddr) > sizeof(run_on_cpu_data));
 
 #define ALL_MMUIDX_BITS ((1 << NB_MMU_MODES) - 1)
+
+#ifdef CONFIG_IOS
+/*
+ * Direct page map (see tcg/ios-page-map.h). Every place below that fills,
+ * replaces, empties or changes the flags of a main TLB entry calls one of
+ * these with the TLB lock held; victim TLB entries are never mapped. There is
+ * one map, for the only vCPU.
+ */
+void tlb_ios_page_map_init(void)
+{
+    const char *v = getenv("XEMU_IOS_PAGE_MAP");
+
+    if (tcg_ios_page_map) {
+        munmap(tcg_ios_page_map, TCG_IOS_PAGE_MAP_SIZE);
+        tcg_ios_page_map = NULL;
+    }
+    if (v && v[0] == '1') {
+        /* Zero pages: only the parts that get used take up memory. */
+        void *map = mmap(NULL, TCG_IOS_PAGE_MAP_SIZE, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANON, -1, 0);
+
+        if (map == MAP_FAILED) {
+            fprintf(stderr, "xemu_ios: tlb: page map: no memory (%s)\n",
+                    strerror(errno));
+        } else {
+            tcg_ios_page_map = map;
+        }
+    }
+    fprintf(stderr, "xemu_ios: tlb: direct page map %s\n",
+            tcg_ios_page_map ? "on" : "off");
+}
+
+static inline void page_map_set_locked(int mmu_idx, const CPUTLBEntry *te,
+                                       bool valid)
+{
+    uintptr_t rd = te->addr_read, wr = te->addr_write;
+    uintptr_t page;
+
+    if (!tcg_ios_page_map || mmu_idx != TCG_IOS_PAGE_MAP_MMU_IDX) {
+        return;
+    }
+    if (rd == -1 && wr == -1) {
+        return; /* empty, or only mapped for execution */
+    }
+    page = (uint32_t)(rd != -1 ? rd : wr) >> TARGET_PAGE_BITS;
+    /* Any flag below the page number means slow path (or no access, -1) */
+    rd = valid && !(rd & ~TARGET_PAGE_MASK) ? te->addend : 0;
+    wr = valid && !(wr & ~TARGET_PAGE_MASK) ? te->addend : 0;
+    qatomic_set(&tcg_ios_page_map[page], rd);
+    qatomic_set(&tcg_ios_page_map[TCG_IOS_PAGE_MAP_PAGES + page], wr);
+}
+
+/* Main TLB entry @te was filled, or its flags changed */
+static inline void page_map_sync_locked(int mmu_idx, const CPUTLBEntry *te)
+{
+    page_map_set_locked(mmu_idx, te, true);
+}
+
+/* Main TLB entry @te is about to be replaced or emptied */
+static inline void page_map_drop_locked(int mmu_idx, const CPUTLBEntry *te)
+{
+    page_map_set_locked(mmu_idx, te, false);
+}
+#else
+#define page_map_sync_locked(mmu_idx, te) do { } while (0)
+#define page_map_drop_locked(mmu_idx, te) do { } while (0)
+#endif
 
 static inline size_t tlb_n_entries(CPUTLBDescFast *fast)
 {
@@ -336,6 +407,14 @@ static void tlb_flush_one_mmuidx_locked(CPUState *cpu, int mmu_idx,
     CPUTLBDesc *desc = &cpu->neg.tlb.d[mmu_idx];
     CPUTLBDescFast *fast = cpu_tlb_fast(cpu, mmu_idx);
 
+#ifdef CONFIG_IOS
+    if (tcg_ios_page_map && mmu_idx == TCG_IOS_PAGE_MAP_MMU_IDX) {
+        /* Before the resize, which may free the table */
+        for (size_t i = 0; i < tlb_n_entries(fast); i++) {
+            page_map_drop_locked(mmu_idx, &fast->table[i]);
+        }
+    }
+#endif
     tlb_mmu_resize_locked(desc, fast, now);
     tlb_mmu_flush_locked(desc, fast);
 }
@@ -508,21 +587,26 @@ static inline bool tlb_entry_is_empty(const CPUTLBEntry *te)
     return te->addr_read == -1 && te->addr_write == -1 && te->addr_code == -1;
 }
 
-/* Called with tlb_c.lock held */
-static bool tlb_flush_entry_mask_locked(CPUTLBEntry *tlb_entry,
+/*
+ * Called with tlb_c.lock held. For a victim TLB entry the page map drop does
+ * nothing: a page is never in both tables, so its slots are already 0.
+ */
+static bool tlb_flush_entry_mask_locked(int mmu_idx, CPUTLBEntry *tlb_entry,
                                         vaddr page,
                                         vaddr mask)
 {
     if (tlb_hit_page_mask_anyprot(tlb_entry, page, mask)) {
+        page_map_drop_locked(mmu_idx, tlb_entry);
         memset(tlb_entry, -1, sizeof(*tlb_entry));
         return true;
     }
     return false;
 }
 
-static inline bool tlb_flush_entry_locked(CPUTLBEntry *tlb_entry, vaddr page)
+static inline bool tlb_flush_entry_locked(int mmu_idx, CPUTLBEntry *tlb_entry,
+                                          vaddr page)
 {
-    return tlb_flush_entry_mask_locked(tlb_entry, page, -1);
+    return tlb_flush_entry_mask_locked(mmu_idx, tlb_entry, page, -1);
 }
 
 /* Called with tlb_c.lock held */
@@ -535,7 +619,7 @@ static void tlb_flush_vtlb_page_mask_locked(CPUState *cpu, int mmu_idx,
 
     assert_cpu_is_self(cpu);
     for (k = 0; k < CPU_VTLB_SIZE; k++) {
-        if (tlb_flush_entry_mask_locked(&d->vtable[k], page, mask)) {
+        if (tlb_flush_entry_mask_locked(mmu_idx, &d->vtable[k], page, mask)) {
             tlb_n_used_entries_dec(cpu, mmu_idx);
         }
     }
@@ -559,7 +643,7 @@ static void tlb_flush_page_locked(CPUState *cpu, int midx, vaddr page)
                   midx, lp_addr, lp_mask);
         tlb_flush_one_mmuidx_locked(cpu, midx, get_clock_realtime());
     } else {
-        if (tlb_flush_entry_locked(tlb_entry(cpu, midx, page), page)) {
+        if (tlb_flush_entry_locked(midx, tlb_entry(cpu, midx, page), page)) {
             tlb_n_used_entries_dec(cpu, midx);
         }
         tlb_flush_vtlb_page_locked(cpu, midx, page);
@@ -754,7 +838,7 @@ static void tlb_flush_range_locked(CPUState *cpu, int midx,
         vaddr page = addr + i;
         CPUTLBEntry *entry = tlb_entry(cpu, midx, page);
 
-        if (tlb_flush_entry_mask_locked(entry, page, mask)) {
+        if (tlb_flush_entry_mask_locked(midx, entry, page, mask)) {
             tlb_n_used_entries_dec(cpu, midx);
         }
         tlb_flush_vtlb_page_mask_locked(cpu, midx, page, mask);
@@ -938,9 +1022,9 @@ void tlb_unprotect_code(ram_addr_t ram_addr)
  * te->addr_write with qatomic_set. We don't need to worry about this for
  * oversized guests as MTTCG is disabled for them.
  *
- * Called with tlb_c.lock held.
+ * Called with tlb_c.lock held. True if @ent changed.
  */
-static void tlb_reset_dirty_range_locked(CPUTLBEntryFull *full, CPUTLBEntry *ent,
+static bool tlb_reset_dirty_range_locked(CPUTLBEntryFull *full, CPUTLBEntry *ent,
                                          uintptr_t start, uintptr_t length)
 {
     const uintptr_t addr = ent->addr_write;
@@ -951,8 +1035,10 @@ static void tlb_reset_dirty_range_locked(CPUTLBEntryFull *full, CPUTLBEntry *ent
         uintptr_t host = (addr & TARGET_PAGE_MASK) + ent->addend;
         if ((host - start) < length) {
             qatomic_set(&ent->addr_write, addr | TLB_NOTDIRTY);
+            return true;
         }
     }
+    return false;
 }
 
 /*
@@ -971,7 +1057,8 @@ static inline void copy_tlb_helper_locked(CPUTLBEntry *d, const CPUTLBEntry *s)
  */
 #ifdef XBOX
 /* Called with tlb_c.lock held: drop @te if it maps RAM in [start, end) */
-static bool tlb_flush_ram_entry_locked(CPUTLBEntry *te, CPUTLBEntryFull *full,
+static bool tlb_flush_ram_entry_locked(int mmu_idx, CPUTLBEntry *te,
+                                       CPUTLBEntryFull *full,
                                        ram_addr_t start, ram_addr_t end)
 {
     uint64_t addr = te->addr_read != -1 ? te->addr_read :
@@ -986,6 +1073,7 @@ static bool tlb_flush_ram_entry_locked(CPUTLBEntry *te, CPUTLBEntryFull *full,
     if (ram + TARGET_PAGE_SIZE <= start || ram >= end) {
         return false;
     }
+    page_map_drop_locked(mmu_idx, te);
     memset(te, -1, sizeof(*te));
     return true;
 }
@@ -1012,14 +1100,14 @@ void tlb_flush_ram_range(CPUState *cpu, ram_addr_t start, ram_addr_t len)
             continue; /* flushed since last used */
         }
         for (unsigned int i = 0; i < n; i++) {
-            if (tlb_flush_ram_entry_locked(&fast->table[i], &desc->fulltlb[i],
-                                           start, end)) {
+            if (tlb_flush_ram_entry_locked(mmu_idx, &fast->table[i],
+                                           &desc->fulltlb[i], start, end)) {
                 tlb_n_used_entries_dec(cpu, mmu_idx);
             }
         }
         for (unsigned int i = 0; i < CPU_VTLB_SIZE; i++) {
-            tlb_flush_ram_entry_locked(&desc->vtable[i], &desc->vfulltlb[i],
-                                       start, end);
+            tlb_flush_ram_entry_locked(mmu_idx, &desc->vtable[i],
+                                       &desc->vfulltlb[i], start, end);
         }
     }
     qemu_spin_unlock(&cpu->neg.tlb.c.lock);
@@ -1050,8 +1138,10 @@ void tlb_reset_dirty(CPUState *cpu, uintptr_t start, uintptr_t length)
 #endif
 
         for (i = 0; i < n; i++) {
-            tlb_reset_dirty_range_locked(&desc->fulltlb[i], &fast->table[i],
-                                         start, length);
+            if (tlb_reset_dirty_range_locked(&desc->fulltlb[i], &fast->table[i],
+                                             start, length)) {
+                page_map_sync_locked(mmu_idx, &fast->table[i]);
+            }
         }
 
         for (i = 0; i < CPU_VTLB_SIZE; i++) {
@@ -1082,7 +1172,10 @@ static void tlb_set_dirty(CPUState *cpu, vaddr addr)
     addr &= TARGET_PAGE_MASK;
     qemu_spin_lock(&cpu->neg.tlb.c.lock);
     for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
-        tlb_set_dirty1_locked(tlb_entry(cpu, mmu_idx, addr), addr);
+        CPUTLBEntry *te = tlb_entry(cpu, mmu_idx, addr);
+
+        tlb_set_dirty1_locked(te, addr);
+        page_map_sync_locked(mmu_idx, te);
     }
 
     for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
@@ -1249,6 +1342,8 @@ void tlb_set_page_full(CPUState *cpu, int mmu_idx,
     /* Note that the tlb is no longer clean.  */
     tlb->c.dirty |= 1 << mmu_idx;
 
+    page_map_drop_locked(mmu_idx, te);
+
     /* Make sure there's no cached translation for the new page.  */
     tlb_flush_vtlb_page_locked(cpu, mmu_idx, addr_page);
 
@@ -1308,6 +1403,7 @@ void tlb_set_page_full(CPUState *cpu, int mmu_idx,
                     MMU_DATA_STORE, prot & PAGE_WRITE);
 
     copy_tlb_helper_locked(te, &tn);
+    page_map_sync_locked(mmu_idx, te);
     tlb_n_used_entries_inc(cpu, mmu_idx);
     qemu_spin_unlock(&tlb->c.lock);
 }
@@ -1447,9 +1543,11 @@ static bool victim_tlb_hit(CPUState *cpu, size_t mmu_idx, size_t index,
             CPUTLBEntry tmptlb, *tlb = &cpu_tlb_fast(cpu, mmu_idx)->table[index];
 
             qemu_spin_lock(&cpu->neg.tlb.c.lock);
+            page_map_drop_locked(mmu_idx, tlb);
             copy_tlb_helper_locked(&tmptlb, tlb);
             copy_tlb_helper_locked(tlb, vtlb);
             copy_tlb_helper_locked(vtlb, &tmptlb);
+            page_map_sync_locked(mmu_idx, tlb);
             qemu_spin_unlock(&cpu->neg.tlb.c.lock);
 
             CPUTLBEntryFull *f1 = &cpu->neg.tlb.d[mmu_idx].fulltlb[index];

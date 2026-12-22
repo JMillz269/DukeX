@@ -89,6 +89,8 @@ static TCGReg tcg_target_call_oarg_reg(TCGCallReturnKind kind, int slot)
 #define TCG_VEC_TMP0 TCG_REG_V31
 
 #define TCG_REG_GUEST_BASE TCG_REG_X28
+/* tcg_ios_page_map while that is on; there is no guest_base with softmmu */
+#define TCG_REG_IOS_PAGE_MAP TCG_REG_X28
 
 static bool reloc_pc26(tcg_insn_unit *src_rw, const tcg_insn_unit *target)
 {
@@ -1654,6 +1656,65 @@ static bool tcg_out_qemu_st_slow_path(TCGContext *s, TCGLabelQemuLdst *lb)
     return true;
 }
 
+#ifdef CONFIG_IOS
+/* Whether @oi can use the direct page map (tcg/ios-page-map.h) */
+static bool use_ios_page_map(TCGContext *s, MemOpIdx oi, unsigned a_mask,
+                             unsigned s_mask)
+{
+    /* An alignment check smaller than the access is left to the TLB path. */
+    return tcg_ios_page_map && s->addr_type == TCG_TYPE_I32 &&
+           get_mmuidx(oi) == TCG_IOS_PAGE_MAP_MMU_IDX &&
+           (!a_mask || a_mask >= s_mask);
+}
+
+/*
+ * Load the page's slot into TMP1, and branch to the slow path if it is 0, if
+ * the access is not aligned as @a_mask asks, or if it runs into the next page.
+ * The profiler recognises these instructions: ui/xemu-ios-tcg-profile.c.
+ */
+static void tcg_out_ios_page_map(TCGContext *s, TCGLabelQemuLdst *ldst,
+                                 TCGReg addr_reg, unsigned a_mask,
+                                 unsigned s_mask)
+{
+    TCGReg base = TCG_REG_IOS_PAGE_MAP;
+    TCGCond ok;
+
+    /* lsr w16, addr, #12 */
+    tcg_out_ubfm(s, TCG_TYPE_I32, TCG_REG_TMP0, addr_reg,
+                 TCG_IOS_PAGE_MAP_BITS, 31);
+    if (!ldst->is_ld) {
+        base = TCG_REG_TMP1;
+        tcg_out_insn(s, 3401, ADDI, TCG_TYPE_I64, base, TCG_REG_IOS_PAGE_MAP,
+                     TCG_IOS_PAGE_MAP_WRITE_OFS);
+    }
+    /* ldr x17, [base, x16, lsl #3] */
+    tcg_out32(s, 0xf8607800 | TCG_REG_TMP0 << 16 | base << 5 | TCG_REG_TMP1);
+
+    if (!a_mask && !s_mask) {
+        ldst->label_ptr[0] = s->code_ptr;
+        tcg_out_insn(s, 3201, CBZ, TCG_TYPE_I64, TCG_REG_TMP1, 0);
+        return;
+    }
+    if (a_mask) {
+        /* Aligned to at least its size, so it cannot cross a page. */
+        tcg_out_logicali(s, I3404_ANDSI, TCG_TYPE_I32, TCG_REG_XZR, addr_reg,
+                         a_mask);
+        ok = TCG_COND_EQ;
+    } else {
+        tcg_out_logicali(s, I3404_ANDI, TCG_TYPE_I32, TCG_REG_TMP2, addr_reg,
+                         (1u << TCG_IOS_PAGE_MAP_BITS) - 1);
+        tcg_out_insn(s, 3401, SUBSI, TCG_TYPE_I32, TCG_REG_XZR, TCG_REG_TMP2,
+                     (1u << TCG_IOS_PAGE_MAP_BITS) - 1 - s_mask);
+        ok = TCG_COND_LEU;
+    }
+    /* ccmp x17, #0, #Z, ok: equal if the slot is 0 or the check failed */
+    tcg_out32(s, 0xfa400804 | tcg_cond_to_aarch64[ok] << 12 |
+              TCG_REG_TMP1 << 5);
+    ldst->label_ptr[0] = s->code_ptr;
+    tcg_out_insn(s, 3202, B_C, TCG_COND_EQ, 0);
+}
+#endif
+
 /* We expect to use a 7-bit scaled negative offset from ENV.  */
 #define MIN_TLB_MASK_TABLE_OFS  -512
 
@@ -1689,6 +1750,16 @@ static TCGLabelQemuLdst *prepare_host_addr(TCGContext *s, HostAddress *h,
         ldst->is_ld = is_ld;
         ldst->oi = oi;
         ldst->addr_reg = addr_reg;
+
+#ifdef CONFIG_IOS
+        if (use_ios_page_map(s, oi, a_mask, s_mask)) {
+            tcg_out_ios_page_map(s, ldst, addr_reg, a_mask, s_mask);
+            h->base = TCG_REG_TMP1;
+            h->index = addr_reg;
+            h->index_ext = addr_type;
+            return ldst;
+        }
+#endif
 
         /* Load CPUTLBDescFast.{mask,table} into {tmp0,tmp1}. */
         QEMU_BUILD_BUG_ON(offsetof(CPUTLBDescFast, mask) != 0);
@@ -3510,6 +3581,13 @@ static void tcg_target_qemu_prologue(TCGContext *s)
         tcg_out_movi(s, TCG_TYPE_PTR, TCG_REG_GUEST_BASE, guest_base);
         tcg_regset_set_reg(s->reserved_regs, TCG_REG_GUEST_BASE);
     }
+#ifdef CONFIG_IOS
+    if (tcg_use_softmmu && tcg_ios_page_map) {
+        tcg_out_movi(s, TCG_TYPE_PTR, TCG_REG_IOS_PAGE_MAP,
+                     (uintptr_t)tcg_ios_page_map);
+        tcg_regset_set_reg(s->reserved_regs, TCG_REG_IOS_PAGE_MAP);
+    }
+#endif
 
     tcg_out_mov(s, TCG_TYPE_PTR, TCG_AREG0, tcg_target_call_iarg_regs[0]);
     tcg_out_insn(s, 3207, BR, tcg_target_call_iarg_regs[1]);

@@ -839,6 +839,8 @@ final class EmulatorCoreRuntime: ObservableObject {
             UserDefaults.standard.object(forKey: EmulatorFileStore.jumpCacheHashEnabledKey) as? Bool ?? true
         let inlineLookup =
             UserDefaults.standard.object(forKey: EmulatorFileStore.inlineLookupEnabledKey) as? Bool ?? true
+        let directPageMap =
+            UserDefaults.standard.object(forKey: EmulatorFileStore.directPageMapEnabledKey) as? Bool ?? false
         let gpuMipTargets =
             UserDefaults.standard.object(forKey: EmulatorFileStore.gpuMipTargetsEnabledKey) as? Bool ?? true
         let presentOnChange =
@@ -910,6 +912,7 @@ final class EmulatorCoreRuntime: ObservableObject {
             ("XEMU_IOS_XPAGE_CHAIN", crossPageChain ? "1" : "0"),
             ("XEMU_IOS_JC_HASH", jumpCacheHash ? "1" : "0"),
             ("XEMU_IOS_INLINE_LOOKUP", inlineLookup ? "1" : "0"),
+            ("XEMU_IOS_PAGE_MAP", directPageMap ? "1" : "0"),
             ("XEMU_IOS_HARD_FPU", hardFPU ? "1" : "0"),
             ("XEMU_IOS_HARD_SSE", hardSSE ? "1" : "0"),
             ("XEMU_IOS_FIRSTFIT_MUTEX", firstFitLocks ? "1" : "0"),

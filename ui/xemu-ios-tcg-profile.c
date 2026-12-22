@@ -322,51 +322,62 @@ static void add_host(const void *key, const char *name)
  * Samples in the address check that translated code runs before each guest
  * load or store. prepare_host_addr() in tcg/aarch64/tcg-target.c.inc emits it
  * as one fixed run of instructions, so it can be recognised from the code
- * around the sampled pc. Keep the patterns here in step with that function:
- * if they no longer match, the reported share drops to zero.
+ * around the sampled pc. There are two kinds: the TLB lookup, and the direct
+ * page map (XEMU_IOS_PAGE_MAP). Keep the patterns here in step with that
+ * function: if they no longer match, the reported share drops to zero.
  *
  * A sample lands on the instruction the core was waiting to finish, so the
  * shares are an estimate, and an upper limit on what a cheaper check can save.
  */
-enum {
-    MEM_LDP,    /* ldp x16, x17, [x19, #tlb]    table mask and address */
-    MEM_INDEX,  /* and x16, x16, xA, lsr #n     entry index */
-    MEM_ENTRY,  /* add x17, x17, x16            entry address */
-    MEM_TAG,    /* ldr w16, [x17, #0 or #8]     page of the entry */
-    MEM_ADDEND, /* ldr x17, [x17, #24]          host offset of the page */
-    MEM_LAST,   /* add w30, wA, #size - 1       only for unaligned accesses */
-    MEM_PAGE,   /* and w30, wA, #page mask      page of the access */
-    MEM_CMP,    /* cmp w16, w30 */
-    MEM_BRANCH, /* b.ne slow path */
-    MEM_ACCESS, /* ldr/str wD, [x17, wA, uxtw]  the access itself */
-    MEM_STEPS,
-};
+#define MEM_STEPS 10
 
-static const struct {
+typedef struct MemStep {
     uint32_t mask, value;
     const char *name;
-} mem_steps[MEM_STEPS] = {
-    [MEM_LDP]    = { 0xffc07fff, 0xa9404670, "ldp" },
-    [MEM_INDEX]  = { 0xffe003ff, 0x8a400210, "index" },
-    [MEM_ENTRY]  = { 0xffffffff, 0x8b100231, "entry" },
-    [MEM_TAG]    = { 0xbffff3ff, 0xb9400230, "tag" },
-    [MEM_ADDEND] = { 0xffffffff, 0xf9400e31, "addend" },
-    [MEM_LAST]   = { 0x7fc0001f, 0x1100001e, "last" },
-    [MEM_PAGE]   = { 0x7f80001f, 0x1200001e, "page" },
-    [MEM_CMP]    = { 0x7fffffff, 0x6b1e021f, "cmp" },
-    [MEM_BRANCH] = { 0xff00001f, 0x54000001, "branch" },
-    [MEM_ACCESS] = { 0x3f200fe0, 0x38200a20, "access" },
+    bool optional;
+} MemStep;
+
+/* The last step is the access itself: ldr/str wD, [x17, wA, uxtw] */
+static const MemStep mem_kinds[2][MEM_STEPS] = {
+    {
+        /* TLB lookup */
+        { 0xffc07fff, 0xa9404670, "ldp" },    /* ldp x16, x17, [x19, #tlb] */
+        { 0xffe003ff, 0x8a400210, "index" },  /* and x16, x16, xA, lsr #n */
+        { 0xffffffff, 0x8b100231, "entry" },  /* add x17, x17, x16 */
+        { 0xbffff3ff, 0xb9400230, "tag" },    /* ldr w16, [x17, #0 or #8] */
+        { 0xffffffff, 0xf9400e31, "addend" }, /* ldr x17, [x17, #24] */
+        { 0x7fc0001f, 0x1100001e, "last", true }, /* add w30, wA, #size - 1 */
+        { 0x7f80001f, 0x1200001e, "page" },   /* and w30, wA, #page mask */
+        { 0x7fffffff, 0x6b1e021f, "cmp" },    /* cmp w16, w30 */
+        { 0xff00001f, 0x54000001, "branch" }, /* b.ne slow path */
+        { 0x3f200fe0, 0x38200a20, "access" },
+    },
+    {
+        /* Direct page map */
+        { 0xfffffc1f, 0x530c7c10, "page" },   /* lsr w16, wA, #12 */
+        { 0xffffffff, 0x91600391, "wbase", true }, /* add x17, x28, #8 MB */
+        { 0xfffffc1f, 0xf8707811, "slot" },   /* ldr x17, [xB, x16, lsl #3] */
+        { 0xff80001f, 0x7200001f, "align", true }, /* tst wA, #align mask */
+        { 0xfffffc1f, 0x12002c1e, "offset", true }, /* and w30, wA, #0xfff */
+        { 0xffc003ff, 0x710003df, "edge", true }, /* cmp w30, #last start */
+        { 0xffff0fff, 0xfa400a24, "valid", true }, /* ccmp x17, #0, #4, ok */
+        { 0xff00001f, 0x54000000, "branch", true }, /* b.eq slow path */
+        { 0xff00001f, 0xb4000011, "zero", true }, /* cbz x17, slow path */
+        { 0x3f200fe0, 0x38200a20, "access" },
+    },
 };
 
-static unsigned int mem_hits[2][MEM_STEPS]; /* [is_write][step] */
+static unsigned int mem_hits[2][2][MEM_STEPS]; /* [kind][is_write][step] */
 
 /*
- * Which step of a guest memory access the instruction at @pc is, or -1.
- * Only reads code between @lo and @hi.
+ * Which step of a guest memory access of the given kind the instruction at
+ * @pc is, or -1. Only reads code between @lo and @hi.
  */
-static int classify_mem(uintptr_t pc, uintptr_t lo, uintptr_t hi,
+static int classify_mem(int kind, uintptr_t pc, uintptr_t lo, uintptr_t hi,
                         bool *is_write)
 {
+    const MemStep *steps = mem_kinds[kind];
+
     for (unsigned int back = 0; back < MEM_STEPS; back++) {
         const uint32_t *insn = (const uint32_t *)pc - back;
         int found = -1;
@@ -374,22 +385,25 @@ static int classify_mem(uintptr_t pc, uintptr_t lo, uintptr_t hi,
         if ((uintptr_t)insn < lo) {
             return -1;
         }
-        if ((*insn & mem_steps[MEM_LDP].mask) != mem_steps[MEM_LDP].value) {
+        if ((*insn & steps[0].mask) != steps[0].value) {
             continue;
         }
-        for (int step = MEM_LDP; step < MEM_STEPS; step++) {
+        *is_write = false;
+        for (int step = 0; step < MEM_STEPS; step++) {
             if ((uintptr_t)(insn + 1) > hi) {
                 return -1;
             }
-            if ((*insn & mem_steps[step].mask) != mem_steps[step].value) {
-                if (step == MEM_LAST) {
+            if ((*insn & steps[step].mask) != steps[step].value) {
+                if (steps[step].optional) {
                     continue;
                 }
                 /* A 16-byte access ends in other instructions. */
-                return step == MEM_ACCESS ? found : -1;
+                return step == MEM_STEPS - 1 ? found : -1;
             }
-            if (step == MEM_TAG) {
-                *is_write = *insn & 0xc00;
+            if (kind == 0 && step == 3) {
+                *is_write = *insn & 0xc00; /* addr_write, not addr_read */
+            } else if (kind == 1 && step == 1) {
+                *is_write = true;
             }
             if ((uintptr_t)insn == pc) {
                 found = step;
@@ -401,20 +415,35 @@ static int classify_mem(uintptr_t pc, uintptr_t lo, uintptr_t hi,
     return -1;
 }
 
+static void add_mem(uintptr_t pc)
+{
+    for (int kind = 0; kind < 2; kind++) {
+        bool is_write = false;
+        int step = classify_mem(kind, pc, jit_lo, jit_hi, &is_write);
+
+        if (step >= 0) {
+            mem_hits[kind][is_write][step]++;
+            return;
+        }
+    }
+}
+
 static void report_mem(void)
 {
+    static const char *const kind_names[2] = { "tlb", "page map" };
     char line[768];
-    unsigned int step_total[MEM_STEPS], check[2] = { 0, 0 };
+    unsigned int check[2] = { 0, 0 }, access = 0;
     size_t n;
 
     if (!in_jit) {
         return;
     }
-    for (int step = 0; step < MEM_STEPS; step++) {
-        step_total[step] = mem_hits[0][step] + mem_hits[1][step];
-        if (step != MEM_ACCESS) {
-            check[0] += mem_hits[0][step];
-            check[1] += mem_hits[1][step];
+    for (int kind = 0; kind < 2; kind++) {
+        for (int wr = 0; wr < 2; wr++) {
+            for (int step = 0; step < MEM_STEPS - 1; step++) {
+                check[wr] += mem_hits[kind][wr][step];
+            }
+            access += mem_hits[kind][wr][MEM_STEPS - 1];
         }
     }
     n = g_snprintf(line, sizeof(line),
@@ -423,12 +452,16 @@ static void report_mem(void)
                    "check=%.1f%% access=%.1f%% of jit | samples by step:",
                    100.0 * (check[0] + check[1]) / samples,
                    100.0 * check[0] / samples, 100.0 * check[1] / samples,
-                   100.0 * step_total[MEM_ACCESS] / samples,
+                   100.0 * access / samples,
                    100.0 * (check[0] + check[1]) / in_jit,
-                   100.0 * step_total[MEM_ACCESS] / in_jit);
-    for (int step = 0; step < MEM_STEPS; step++) {
-        n += g_snprintf(line + n, sizeof(line) - n, " %s=%u",
-                        mem_steps[step].name, step_total[step]);
+                   100.0 * access / in_jit);
+    for (int kind = 0; kind < 2; kind++) {
+        n += g_snprintf(line + n, sizeof(line) - n, " %s:", kind_names[kind]);
+        for (int step = 0; step < MEM_STEPS; step++) {
+            n += g_snprintf(line + n, sizeof(line) - n, " %s=%u",
+                            mem_kinds[kind][step].name,
+                            mem_hits[kind][0][step] + mem_hits[kind][1][step]);
+        }
     }
     fprintf(stderr, "%s\n", line);
     memset(mem_hits, 0, sizeof(mem_hits));
@@ -999,12 +1032,7 @@ static void *sampler_thread(void *opaque)
             memset(&info, 0, sizeof(info));
             samples++;
             if (pc >= jit_lo && pc < jit_hi) {
-                bool is_write = false;
-                int step = classify_mem(pc, jit_lo, jit_hi, &is_write);
-
-                if (step >= 0) {
-                    mem_hits[is_write][step]++;
-                }
+                add_mem(pc);
                 in_jit++;
                 add_host(&jit_lo, "JIT");
             } else if (find_symbol(pc)) {

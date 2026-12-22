@@ -290,6 +290,11 @@ final class EmulatorFileStore: ObservableObject {
             UserDefaults.standard.set(inlineLookupEnabled, forKey: Self.inlineLookupEnabledKey)
         }
     }
+    @Published var directPageMapEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(directPageMapEnabled, forKey: Self.directPageMapEnabledKey)
+        }
+    }
     @Published var gpuMipTargetsEnabled: Bool {
         didSet {
             UserDefaults.standard.set(gpuMipTargetsEnabled, forKey: Self.gpuMipTargetsEnabledKey)
@@ -434,6 +439,7 @@ final class EmulatorFileStore: ObservableObject {
     static let crossPageChainEnabledKey = "DukeXCrossPageChainEnabled"
     static let jumpCacheHashEnabledKey = "DukeXJumpCacheHashEnabled"
     static let inlineLookupEnabledKey = "DukeXInlineLookupEnabled"
+    static let directPageMapEnabledKey = "DukeXDirectPageMapEnabled"
     static let hardFPUEnabledKey = "DukeXHardFPUEnabled"
     static let hardSSEEnabledKey = "DukeXHardSSEEnabled"
     static let metalQueriesEnabledKey = "DukeXMetalQueriesEnabled"
@@ -635,6 +641,7 @@ final class EmulatorFileStore: ObservableObject {
         crossPageChainEnabled = UserDefaults.standard.object(forKey: Self.crossPageChainEnabledKey) as? Bool ?? true
         jumpCacheHashEnabled = UserDefaults.standard.object(forKey: Self.jumpCacheHashEnabledKey) as? Bool ?? true
         inlineLookupEnabled = UserDefaults.standard.object(forKey: Self.inlineLookupEnabledKey) as? Bool ?? true
+        directPageMapEnabled = UserDefaults.standard.object(forKey: Self.directPageMapEnabledKey) as? Bool ?? false
         hardFPUEnabled = UserDefaults.standard.object(forKey: Self.hardFPUEnabledKey) as? Bool ?? true
         hardSSEEnabled = UserDefaults.standard.object(forKey: Self.hardSSEEnabledKey) as? Bool ?? true
         metalQueriesEnabled = UserDefaults.standard.object(forKey: Self.metalQueriesEnabledKey) as? Bool ?? true

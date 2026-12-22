@@ -41,6 +41,9 @@
 #include "tcg/tcg-op-common.h"
 #ifdef CONFIG_IOS
 #include "tcg/ios-jit.h"
+#include "tcg/ios-page-map.h"
+
+uintptr_t *tcg_ios_page_map;
 #endif
 
 #if UINTPTR_MAX == UINT32_MAX
