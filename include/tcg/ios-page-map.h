@@ -33,4 +33,16 @@
 /* NULL when off. Set before the prologue is generated, then constant. */
 extern uintptr_t *tcg_ios_page_map;
 
+/*
+ * Whether new translated code uses the map. The same as having one, except
+ * while comparing (XEMU_IOS_PAGE_MAP=2, accel/tcg/ios-page-map-test.c).
+ */
+extern bool tcg_ios_page_map_on;
+
+/*
+ * Change that, for the calling vCPU thread's translator. The caller throws
+ * away all translated code before any of it runs again.
+ */
+void tcg_ios_page_map_select(bool on);
+
 #endif

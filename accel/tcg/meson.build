@@ -7,6 +7,7 @@ tcg_ss = ss.source_set()
 tcg_ss.add(files(
   'cpu-exec.c',
   'cpu-exec-common.c',
+  'ios-page-map-test.c',
   'tcg-runtime.c',
   'tcg-runtime-gvec.c',
   'tb-maint.c',

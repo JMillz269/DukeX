@@ -438,6 +438,14 @@ struct SettingsView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 
+                Toggle(isOn: $store.pageMapCompareEnabled) {
+                    Label("CPU: Compare Page Map (Test)", systemImage: "arrow.left.arrow.right")
+                }
+
+                Text("On: switches the direct page map on and off every 20 seconds and writes the result to the log, whatever the setting above says. Expect a short hitch at each switch. Stand still in a slow spot for a few minutes, then turn this off again. Changes apply on the next launch.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
                 Toggle(isOn: $store.gpuMipTargetsEnabled) {
                     Label("GPU: Mipmaps From Render Targets", systemImage: "square.stack.3d.down.right")
                 }

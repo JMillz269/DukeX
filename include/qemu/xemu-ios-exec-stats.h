@@ -9,6 +9,9 @@
 #include "qemu/atomic.h"
 
 #ifdef CONFIG_IOS
+/* Frames the guest has finished (always counted) */
+extern unsigned int xemu_ios_guest_flips;
+
 typedef struct XemuIosExecStats {
     uint64_t tb_exec;          /* TBs entered from cpu_exec_loop */
     uint64_t lookup_helper;    /* helper_lookup_tb_ptr calls */

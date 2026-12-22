@@ -1662,9 +1662,20 @@ static bool use_ios_page_map(TCGContext *s, MemOpIdx oi, unsigned a_mask,
                              unsigned s_mask)
 {
     /* An alignment check smaller than the access is left to the TLB path. */
-    return tcg_ios_page_map && s->addr_type == TCG_TYPE_I32 &&
+    return tcg_ios_page_map_on && s->addr_type == TCG_TYPE_I32 &&
            get_mmuidx(oi) == TCG_IOS_PAGE_MAP_MMU_IDX &&
            (!a_mask || a_mask >= s_mask);
+}
+
+void tcg_ios_page_map_select(bool on)
+{
+    /* The prologue loads the register again before each run of new code. */
+    if (on) {
+        tcg_regset_set_reg(tcg_ctx->reserved_regs, TCG_REG_IOS_PAGE_MAP);
+    } else {
+        tcg_regset_reset_reg(tcg_ctx->reserved_regs, TCG_REG_IOS_PAGE_MAP);
+    }
+    tcg_ios_page_map_on = on;
 }
 
 /*

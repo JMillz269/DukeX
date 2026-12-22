@@ -147,6 +147,8 @@ void tcg_get_stats(AccelState *accel, GString *buf);
 void tb_ios_options_init(void);
 /* Sets up the direct page map (XEMU_IOS_PAGE_MAP=1, off by default) */
 void tlb_ios_page_map_init(void);
+/* Starts switching it on and off to compare (XEMU_IOS_PAGE_MAP=2) */
+void tlb_ios_page_map_test_init(void);
 /* Before linking a cross-page jump into the block at @pc */
 void tb_ios_xpage_mark(vaddr pc);
 /* After linking jump @n of @tb across pages */

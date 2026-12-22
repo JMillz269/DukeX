@@ -112,7 +112,7 @@ void tlb_ios_page_map_init(void)
         munmap(tcg_ios_page_map, TCG_IOS_PAGE_MAP_SIZE);
         tcg_ios_page_map = NULL;
     }
-    if (v && v[0] == '1') {
+    if (v && (v[0] == '1' || v[0] == '2')) {
         /* Zero pages: only the parts that get used take up memory. */
         void *map = mmap(NULL, TCG_IOS_PAGE_MAP_SIZE, PROT_READ | PROT_WRITE,
                          MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -124,8 +124,13 @@ void tlb_ios_page_map_init(void)
             tcg_ios_page_map = map;
         }
     }
+    tcg_ios_page_map_on = tcg_ios_page_map;
     fprintf(stderr, "xemu_ios: tlb: direct page map %s\n",
-            tcg_ios_page_map ? "on" : "off");
+            !tcg_ios_page_map ? "off" :
+            v[0] == '2' ? "test (switching on and off)" : "on");
+    if (tcg_ios_page_map && v[0] == '2') {
+        tlb_ios_page_map_test_init();
+    }
 }
 
 static inline void page_map_set_locked(int mmu_idx, const CPUTLBEntry *te,

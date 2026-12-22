@@ -44,6 +44,7 @@
 #include "tcg/ios-page-map.h"
 
 uintptr_t *tcg_ios_page_map;
+bool tcg_ios_page_map_on;
 #endif
 
 #if UINTPTR_MAX == UINT32_MAX

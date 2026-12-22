@@ -13,6 +13,7 @@
 
 #include "renderer.h"
 #include "qapi/error.h"
+#include "qemu/xemu-ios-exec-stats.h"
 #include "ui/xemu-settings.h"
 #include "ui/xemu-widescreen.h"
 #include <math.h>
@@ -1011,6 +1012,9 @@ static void pgraph_mtl_flip_stall(NV2AState *d)
 
     r->guest_flips++;
     r->stats.flips++;
+#ifdef CONFIG_IOS
+    qatomic_inc(&xemu_ios_guest_flips);
+#endif
     pgraph_mtl_trace_flip(d);
 }
 
