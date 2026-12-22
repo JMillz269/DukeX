@@ -1529,5 +1529,27 @@ void xemu_ios_exec_stats_report(double seconds)
             st.flush_by[TB_IOS_FLUSH_PAGING] / seconds,
             st.flush_by[TB_IOS_FLUSH_A20] / seconds,
             st.flush_by[TB_IOS_FLUSH_OTHER] / seconds);
+
+    /*
+     * The TLB is only resized in a full flush, and those are rare here. Read
+     * without the TLB lock: a number may be off for one line.
+     */
+    if (first_cpu) {
+        CPUTLB *tlb = &first_cpu->neg.tlb;
+
+        n = snprintf(ops, sizeof(ops), "xemu_ios: exec: tlb: fills=%.0f/s "
+                     "victim_hits=%.0f/s |", st.tlb_fill / seconds,
+                     st.tlb_victim_hit / seconds);
+        for (int i = 0; i < NB_MMU_MODES && n < sizeof(ops) - 64; i++) {
+            if (tlb->c.dirty & (1 << i)) {
+                n += snprintf(ops + n, sizeof(ops) - n,
+                              " mmu%d: size=%zu used=%zu", i,
+                              (size_t)(cpu_tlb_fast(first_cpu, i)->mask >>
+                                       CPU_TLB_ENTRY_BITS) + 1,
+                              tlb->d[i].n_used_entries);
+            }
+        }
+        fprintf(stderr, "%s\n", ops);
+    }
 }
 #endif
