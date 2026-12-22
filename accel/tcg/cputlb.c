@@ -276,6 +276,22 @@ static void tb_jmp_cache_clear_pages(CPUState *cpu, vaddr first,
     }
 }
 
+/* The size a TLB starts with, and is not reduced below */
+static size_t tlb_min_entries(int mmu_idx)
+{
+#ifdef CONFIG_IOS
+    /*
+     * All Xbox code uses this MMU index. Morrowind has 3,500 to 5,000 pages
+     * in use, and full flushes, the only time a TLB is resized, can be
+     * minutes apart.
+     */
+    if (mmu_idx == TCG_IOS_PAGE_MAP_MMU_IDX) {
+        return 8192;
+    }
+#endif
+    return 1 << CPU_TLB_DYN_MIN_BITS;
+}
+
 /**
  * tlb_mmu_resize_locked() - perform TLB resize bookkeeping; resize if necessary
  * @desc: The CPUTLBDesc portion of the TLB
@@ -317,7 +333,7 @@ static void tb_jmp_cache_clear_pages(CPUState *cpu, vaddr first,
  * conflict misses.
  */
 static void tlb_mmu_resize_locked(CPUTLBDesc *desc, CPUTLBDescFast *fast,
-                                  int64_t now)
+                                  size_t min_size, int64_t now)
 {
     size_t old_size = tlb_n_entries(fast);
     size_t rate;
@@ -350,7 +366,7 @@ static void tlb_mmu_resize_locked(CPUTLBDesc *desc, CPUTLBDescFast *fast,
         if (expected_rate > 70) {
             ceil *= 2;
         }
-        new_size = MAX(ceil, 1 << CPU_TLB_DYN_MIN_BITS);
+        new_size = MAX(ceil, min_size);
     }
 
     if (new_size == old_size) {
@@ -415,13 +431,14 @@ static void tlb_flush_one_mmuidx_locked(CPUState *cpu, int mmu_idx,
         }
     }
 #endif
-    tlb_mmu_resize_locked(desc, fast, now);
+    tlb_mmu_resize_locked(desc, fast, tlb_min_entries(mmu_idx), now);
     tlb_mmu_flush_locked(desc, fast);
 }
 
-static void tlb_mmu_init(CPUTLBDesc *desc, CPUTLBDescFast *fast, int64_t now)
+static void tlb_mmu_init(CPUTLBDesc *desc, CPUTLBDescFast *fast,
+                         size_t min_size, int64_t now)
 {
-    size_t n_entries = 1 << CPU_TLB_DYN_DEFAULT_BITS;
+    size_t n_entries = MAX(1 << CPU_TLB_DYN_DEFAULT_BITS, min_size);
 
     tlb_window_reset(desc, now, 0);
     desc->n_used_entries = 0;
@@ -452,7 +469,8 @@ void tlb_init(CPUState *cpu)
     cpu->neg.tlb.c.dirty = 0;
 
     for (i = 0; i < NB_MMU_MODES; i++) {
-        tlb_mmu_init(&cpu->neg.tlb.d[i], cpu_tlb_fast(cpu, i), now);
+        tlb_mmu_init(&cpu->neg.tlb.d[i], cpu_tlb_fast(cpu, i),
+                     tlb_min_entries(i), now);
     }
 }
 
