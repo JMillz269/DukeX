@@ -319,6 +319,122 @@ static void add_host(const void *key, const char *name)
 }
 
 /*
+ * Samples in the address check that translated code runs before each guest
+ * load or store. prepare_host_addr() in tcg/aarch64/tcg-target.c.inc emits it
+ * as one fixed run of instructions, so it can be recognised from the code
+ * around the sampled pc. Keep the patterns here in step with that function:
+ * if they no longer match, the reported share drops to zero.
+ *
+ * A sample lands on the instruction the core was waiting to finish, so the
+ * shares are an estimate, and an upper limit on what a cheaper check can save.
+ */
+enum {
+    MEM_LDP,    /* ldp x16, x17, [x19, #tlb]    table mask and address */
+    MEM_INDEX,  /* and x16, x16, xA, lsr #n     entry index */
+    MEM_ENTRY,  /* add x17, x17, x16            entry address */
+    MEM_TAG,    /* ldr w16, [x17, #0 or #8]     page of the entry */
+    MEM_ADDEND, /* ldr x17, [x17, #24]          host offset of the page */
+    MEM_LAST,   /* add w30, wA, #size - 1       only for unaligned accesses */
+    MEM_PAGE,   /* and w30, wA, #page mask      page of the access */
+    MEM_CMP,    /* cmp w16, w30 */
+    MEM_BRANCH, /* b.ne slow path */
+    MEM_ACCESS, /* ldr/str wD, [x17, wA, uxtw]  the access itself */
+    MEM_STEPS,
+};
+
+static const struct {
+    uint32_t mask, value;
+    const char *name;
+} mem_steps[MEM_STEPS] = {
+    [MEM_LDP]    = { 0xffc07fff, 0xa9404670, "ldp" },
+    [MEM_INDEX]  = { 0xffe003ff, 0x8a400210, "index" },
+    [MEM_ENTRY]  = { 0xffffffff, 0x8b100231, "entry" },
+    [MEM_TAG]    = { 0xbffff3ff, 0xb9400230, "tag" },
+    [MEM_ADDEND] = { 0xffffffff, 0xf9400e31, "addend" },
+    [MEM_LAST]   = { 0x7fc0001f, 0x1100001e, "last" },
+    [MEM_PAGE]   = { 0x7f80001f, 0x1200001e, "page" },
+    [MEM_CMP]    = { 0x7fffffff, 0x6b1e021f, "cmp" },
+    [MEM_BRANCH] = { 0xff00001f, 0x54000001, "branch" },
+    [MEM_ACCESS] = { 0x3f200fe0, 0x38200a20, "access" },
+};
+
+static unsigned int mem_hits[2][MEM_STEPS]; /* [is_write][step] */
+
+/*
+ * Which step of a guest memory access the instruction at @pc is, or -1.
+ * Only reads code between @lo and @hi.
+ */
+static int classify_mem(uintptr_t pc, uintptr_t lo, uintptr_t hi,
+                        bool *is_write)
+{
+    for (unsigned int back = 0; back < MEM_STEPS; back++) {
+        const uint32_t *insn = (const uint32_t *)pc - back;
+        int found = -1;
+
+        if ((uintptr_t)insn < lo) {
+            return -1;
+        }
+        if ((*insn & mem_steps[MEM_LDP].mask) != mem_steps[MEM_LDP].value) {
+            continue;
+        }
+        for (int step = MEM_LDP; step < MEM_STEPS; step++) {
+            if ((uintptr_t)(insn + 1) > hi) {
+                return -1;
+            }
+            if ((*insn & mem_steps[step].mask) != mem_steps[step].value) {
+                if (step == MEM_LAST) {
+                    continue;
+                }
+                /* A 16-byte access ends in other instructions. */
+                return step == MEM_ACCESS ? found : -1;
+            }
+            if (step == MEM_TAG) {
+                *is_write = *insn & 0xc00;
+            }
+            if ((uintptr_t)insn == pc) {
+                found = step;
+            }
+            insn++;
+        }
+        return found;
+    }
+    return -1;
+}
+
+static void report_mem(void)
+{
+    char line[768];
+    unsigned int step_total[MEM_STEPS], check[2] = { 0, 0 };
+    size_t n;
+
+    if (!in_jit) {
+        return;
+    }
+    for (int step = 0; step < MEM_STEPS; step++) {
+        step_total[step] = mem_hits[0][step] + mem_hits[1][step];
+        if (step != MEM_ACCESS) {
+            check[0] += mem_hits[0][step];
+            check[1] += mem_hits[1][step];
+        }
+    }
+    n = g_snprintf(line, sizeof(line),
+                   "xemu_ios: tcg-profile: guest memory: check=%.1f%% "
+                   "(read=%.1f%% write=%.1f%%) access=%.1f%% of the thread | "
+                   "check=%.1f%% access=%.1f%% of jit | samples by step:",
+                   100.0 * (check[0] + check[1]) / samples,
+                   100.0 * check[0] / samples, 100.0 * check[1] / samples,
+                   100.0 * step_total[MEM_ACCESS] / samples,
+                   100.0 * (check[0] + check[1]) / in_jit,
+                   100.0 * step_total[MEM_ACCESS] / in_jit);
+    for (int step = 0; step < MEM_STEPS; step++) {
+        n += g_snprintf(line + n, sizeof(line) - n, " %s=%u",
+                        mem_steps[step].name, step_total[step]);
+    }
+    fprintf(stderr, "%s\n", line);
+    memset(mem_hits, 0, sizeof(mem_hits));
+}
+
+/*
  * Samples inside helper_cc_compute_all, by the guest eip the CPU state
  * holds at that moment (synced at block boundaries, so usually the start
  * of the translated block that calls the helper).
@@ -598,6 +714,7 @@ static void report(void)
     }
     fprintf(stderr, "%s\n", line);
 
+    report_mem();
     report_sys_callers(samples);
     report_cc_blocks(samples);
     xemu_ios_exec_stats_report(WINDOW_US / 1e6);
@@ -882,6 +999,12 @@ static void *sampler_thread(void *opaque)
             memset(&info, 0, sizeof(info));
             samples++;
             if (pc >= jit_lo && pc < jit_hi) {
+                bool is_write = false;
+                int step = classify_mem(pc, jit_lo, jit_hi, &is_write);
+
+                if (step >= 0) {
+                    mem_hits[is_write][step]++;
+                }
                 in_jit++;
                 add_host(&jit_lo, "JIT");
             } else if (find_symbol(pc)) {
