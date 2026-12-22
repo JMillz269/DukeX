@@ -619,9 +619,8 @@ static void tlb_flush_vtlb_page_mask_locked(CPUState *cpu, int mmu_idx,
 
     assert_cpu_is_self(cpu);
     for (k = 0; k < CPU_VTLB_SIZE; k++) {
-        if (tlb_flush_entry_mask_locked(mmu_idx, &d->vtable[k], page, mask)) {
-            tlb_n_used_entries_dec(cpu, mmu_idx);
-        }
+        /* Not counted in n_used_entries, which is for the main TLB only */
+        tlb_flush_entry_mask_locked(mmu_idx, &d->vtable[k], page, mask);
     }
 }
 
@@ -1358,6 +1357,9 @@ void tlb_set_page_full(CPUState *cpu, int mmu_idx,
         /* Evict the old entry into the victim tlb.  */
         copy_tlb_helper_locked(tv, te);
         desc->vfulltlb[vidx] = desc->fulltlb[index];
+    }
+    if (!tlb_entry_is_empty(te)) {
+        /* Evicted, or about to be overwritten */
         tlb_n_used_entries_dec(cpu, mmu_idx);
     }
 
@@ -1548,6 +1550,10 @@ static bool victim_tlb_hit(CPUState *cpu, size_t mmu_idx, size_t index,
             copy_tlb_helper_locked(tlb, vtlb);
             copy_tlb_helper_locked(vtlb, &tmptlb);
             page_map_sync_locked(mmu_idx, tlb);
+            if (tlb_entry_is_empty(vtlb)) {
+                /* It went into an empty slot rather than swapping places */
+                tlb_n_used_entries_inc(cpu, mmu_idx);
+            }
             qemu_spin_unlock(&cpu->neg.tlb.c.lock);
 
             CPUTLBEntryFull *f1 = &cpu->neg.tlb.d[mmu_idx].fulltlb[index];
