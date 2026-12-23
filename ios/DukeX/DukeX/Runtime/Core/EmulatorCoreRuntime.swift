@@ -855,6 +855,7 @@ final class EmulatorCoreRuntime: ObservableObject {
             UserDefaults.standard.object(forKey: EmulatorFileStore.directTranslationEnabledKey) as? Bool ?? false
         let directTranslationCompare =
             UserDefaults.standard.object(forKey: EmulatorFileStore.directTranslationCompareEnabledKey) as? Bool ?? false
+        let directTranslationMode: String = directTranslationCompare ? "2" : (directTranslation ? "1" : "0")
         let gpuMipTargets =
             UserDefaults.standard.object(forKey: EmulatorFileStore.gpuMipTargetsEnabledKey) as? Bool ?? true
         let presentOnChange =
@@ -930,7 +931,7 @@ final class EmulatorCoreRuntime: ObservableObject {
             ("XEMU_IOS_INLINE_LOOKUP", inlineLookup ? "1" : "0"),
             ("XEMU_IOS_PAGE_MAP", pageMapCompare ? "2" : directPageMap ? "1" : "0"),
             ("XEMU_IOS_LIGHT_BARRIERS", lightBarriersCompare ? "2" : lightBarriers ? "1" : "0"),
-            ("XEMU_IOS_DIRECT", directTranslationCompare ? "2" : directTranslation ? "1" : "0"),
+            ("XEMU_IOS_DIRECT", directTranslationMode),
             ("XEMU_IOS_HARD_FPU", hardFPU ? "1" : "0"),
             ("XEMU_IOS_HARD_SSE", hardSSE ? "1" : "0"),
             ("XEMU_IOS_FIRSTFIT_MUTEX", firstFitLocks ? "1" : "0"),
