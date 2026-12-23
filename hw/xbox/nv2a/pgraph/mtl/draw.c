@@ -911,10 +911,18 @@ static DrawResult draw_current(NV2AState *d)
     return DRAW_DONE;
 }
 
+/*
+ * Reading the clock twice in every draw took about 1% of a core, just for the
+ * log. Time one draw in this many (a prime, so as not to follow a pattern in
+ * the game's draws) and count it for all of them.
+ */
+#define DRAW_TIME_EVERY 13
+
 void pgraph_mtl_flush_draw(NV2AState *d)
 {
     PGRAPHMtlState *r = d->pgraph.mtl_renderer_state;
-    int64_t start = g_get_monotonic_time();
+    bool timed = ++r->draws_since_timed >= DRAW_TIME_EVERY;
+    int64_t start = timed ? g_get_monotonic_time() : 0;
 
     switch (draw_current(d)) {
     case DRAW_DONE:
@@ -936,5 +944,8 @@ void pgraph_mtl_flush_draw(NV2AState *d)
         break;
     }
 
-    r->stats.draw_us += g_get_monotonic_time() - start;
+    if (timed) {
+        r->stats.draw_us += (g_get_monotonic_time() - start) * DRAW_TIME_EVERY;
+        r->draws_since_timed = 0;
+    }
 }

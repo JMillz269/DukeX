@@ -316,6 +316,7 @@ struct PGRAPHMtlState {
 
     uint64_t guest_flips;
     MtlStats stats;
+    unsigned int draws_since_timed; /* See DRAW_TIME_EVERY */
     MtlStats hud_base; /* stats at the last stats overlay update */
     int64_t hud_start_us;
     /* From the UI thread: present requests, and those already pending */
