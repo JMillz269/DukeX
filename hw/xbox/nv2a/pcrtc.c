@@ -21,6 +21,10 @@
 
 #include "nv2a_int.h"
 
+#ifdef CONFIG_IOS
+void pgraph_mtl_guest_flipped(NV2AState *d); /* pgraph/mtl/renderer.c */
+#endif
+
 uint64_t pcrtc_read(void *opaque, hwaddr addr, unsigned int size)
 {
     NV2AState *d = (NV2AState *)opaque;
@@ -83,6 +87,12 @@ void pcrtc_write(void *opaque, hwaddr addr, uint64_t val, unsigned int size)
     case NV_PCRTC_START:
         val &= 0x07FFFFFF;
         // assert(val < memory_region_size(d->vram));
+#ifdef CONFIG_IOS
+        if (val != d->pcrtc.start) {
+            d->pcrtc.start = val;
+            pgraph_mtl_guest_flipped(d);
+        }
+#endif
         d->pcrtc.start = val;
 
         NV2A_DPRINTF("PCRTC_START - %x %x %x %x\n",

@@ -13,6 +13,18 @@ struct SettingsView: View {
     @State private var lilyDedicationJiggleOffset: CGFloat = 0
     @State private var isCloudSaveOperationRunning = false
 
+    @ViewBuilder
+    private var frameLockSettings: some View {
+        Toggle(isOn: $store.frameLockEnabled) {
+            Label("GPU: Steady Frame Timing", systemImage: "metronome")
+        }
+        .disabled(!store.metalFrameAheadEnabled)
+
+        Text("On (default): each frame goes to the screen as soon as the game shows it, and the game's 60 Hz refresh is kept in step with the screen's, so fewer frames appear one refresh late or early. Needs CPU Runs One Frame Ahead. Turn it off if motion looks less even than before. Changes apply on the next launch.")
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+    }
+
     /// Apart from the section they are in, which is long enough for the compiler
     @ViewBuilder
     private var directTranslationSettings: some View {
@@ -187,6 +199,8 @@ struct SettingsView: View {
                 Text("Off: the CPU waits for the GPU to finish each frame. On: it starts the next frame without waiting. May be faster, or may cause uneven frame pacing, input delay or graphical glitches. Changes apply on the next launch.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
+
+                frameLockSettings
 
                 Toggle(isOn: $store.metalKeepDepthEnabled) {
                     Label("Metal: Keep Depth Between Draws", systemImage: "square.stack.3d.down.right")

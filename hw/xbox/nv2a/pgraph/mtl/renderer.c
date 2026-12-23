@@ -14,6 +14,7 @@
 #include "renderer.h"
 #include "qapi/error.h"
 #include "qemu/xemu-ios-exec-stats.h"
+#include "ui/xemu-ios-frame-lock.h"
 #include "ui/xemu-settings.h"
 #include "ui/xemu-widescreen.h"
 #include <math.h>
@@ -156,6 +157,7 @@ static void pgraph_mtl_log_stats(PGRAPHMtlState *r)
             shown.shown / seconds, shown.dropped / seconds, shown.gaps[0],
             shown.gaps[1], shown.gaps[2], shown.gaps[3], shown.gaps[4],
             shown.gaps[5], shown.max_gap_ms);
+    xemu_ios_frame_lock_log();
     mtl_backend_gpu_profile_report(r->backend, seconds);
     fprintf(stderr,
             "xemu_ios: metal: present_block=%.1f%% (avg %.2fms) "
@@ -554,6 +556,9 @@ static bool sync_skin(PGRAPHMtlState *r)
     return n > 0;
 }
 
+/* Longer than a frame at 60 fps, much shorter than one at 30 */
+#define FLIP_PRESENT_US 20000
+
 static bool present_would_repeat(NV2AState *d, PGRAPHMtlState *r)
 {
     VGADisplayParams params;
@@ -600,6 +605,17 @@ static void pgraph_mtl_present(NV2AState *d)
     PGRAPHState *pg = &d->pgraph;
     PGRAPHMtlState *r = pg->mtl_renderer_state;
     int64_t start = g_get_monotonic_time();
+
+    /*
+     * Flips are presented as they come. What the UI thread asks for in between
+     * (new controls, video) must not take the next frame's place on screen.
+     */
+    bool flipped = qatomic_xchg(&r->flip_request, false);
+    if (!flipped && start - r->flip_present_us < FLIP_PRESENT_US) {
+        r->stats.skipped_presents++;
+        pgraph_mtl_log_stats(r);
+        return;
+    }
 
     VGADisplayParams params;
     d->vga.get_params(&d->vga, &params);
@@ -744,6 +760,9 @@ static void pgraph_mtl_present(NV2AState *d)
                                         &r->last_present.drawable_width,
                                         &r->last_present.drawable_height);
         r->last_present.time_us = g_get_monotonic_time();
+        if (flipped) {
+            r->flip_present_us = start;
+        }
     } else {
         r->stats.failed_presents++;
         r->last_present.valid = false;
@@ -812,6 +831,33 @@ static void pgraph_mtl_process_pending(NV2AState *d)
         qemu_mutex_unlock(&d->pgraph.lock);
         qemu_mutex_lock(&d->pfifo.lock);
     }
+}
+
+/*
+ * The guest shows another buffer (from its CPU thread, in its vblank handler).
+ * Present it right away: the UI thread asks 59.6 times a second, so it noticed
+ * a flip after 0 to 17 ms, slowly going round, and frames were late or early
+ * whenever that came close to a refresh of the screen.
+ */
+void pgraph_mtl_guest_flipped(NV2AState *d);
+void pgraph_mtl_guest_flipped(NV2AState *d)
+{
+    PGRAPHMtlState *r = d->pgraph.mtl_renderer_state;
+
+    if (!r) {
+        return;
+    }
+    xemu_ios_frame_lock_flip();
+    if (!r->frame_ahead || !xemu_ios_frame_lock_enabled()) {
+        return;
+    }
+    qemu_mutex_lock(&d->pfifo.lock);
+    if (!d->exiting) {
+        qatomic_set(&r->flip_request, true);
+        qatomic_set(&d->pgraph.sync_pending, true);
+        pfifo_kick(d);
+    }
+    qemu_mutex_unlock(&d->pfifo.lock);
 }
 
 /*

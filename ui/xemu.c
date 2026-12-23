@@ -74,6 +74,7 @@
 #ifdef CONFIG_IOS
 #include <CoreFoundation/CoreFoundation.h>
 #include "xemu-ios-cpu-stats.h"
+#include "xemu-ios-frame-lock.h"
 #endif
 #endif
 
@@ -1492,6 +1493,9 @@ static void *vblank_timer_thread(void *opaque)
 #endif
         // Schedule next vblank at fixed interval (absolute deadline)
         next_vblank += vblank_interval_ns;
+#ifdef CONFIG_IOS
+        next_vblank += xemu_ios_frame_lock_slew_ns();
+#endif
 
         // Wait until deadline
         int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);

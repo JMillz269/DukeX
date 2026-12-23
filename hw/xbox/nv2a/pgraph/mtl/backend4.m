@@ -44,6 +44,7 @@
 /* This backend's functions are mtl4_*; backend-select.c picks one */
 #include "backend-names-4.h"
 #include "backend.h"
+#include "ui/xemu-ios-frame-lock.h"
 #include "translate.h"
 
 /* Metal 4 is used behind availability checks; mtl4_backend_supported() gates */
@@ -423,6 +424,7 @@ struct MtlBackend {
         float aspect;
         double region[4];
         bool has_region;
+        bool repeat; /* Shown before, only the controls are new */
     } late_latest;
     uint64_t late_shown_seq; /* drawable_queue only */
     /* late_latest is the last frame given to present_late (PFIFO thread) */
@@ -598,6 +600,7 @@ struct MtlBackend {
     struct {
         uint64_t seq;
         double gpu_end, shown;
+        bool repeat; /* The frame was shown before */
     } screen_times[SCREEN_TIMES];
     uint64_t screen_seq;
 };
@@ -1002,7 +1005,7 @@ static id<MTL4CommandBuffer> lane_open(Lane *lane)
 }
 
 /* Start timing a late present; returns its id for note_screen_time */
-static uint64_t begin_screen_time(MtlBackend *backend)
+static uint64_t begin_screen_time(MtlBackend *backend, bool repeat)
 {
     pthread_mutex_lock(&backend->shown_lock);
     uint64_t seq = ++backend->screen_seq;
@@ -1010,6 +1013,7 @@ static uint64_t begin_screen_time(MtlBackend *backend)
     backend->screen_times[i].seq = seq;
     backend->screen_times[i].gpu_end = 0.0;
     backend->screen_times[i].shown = 0.0;
+    backend->screen_times[i].repeat = repeat;
     pthread_mutex_unlock(&backend->shown_lock);
     return seq;
 }
@@ -1023,6 +1027,7 @@ static void note_screen_time(MtlBackend *backend, uint64_t seq, double gpu_end,
 {
     unsigned int i = seq % SCREEN_TIMES;
     double delay = 0.0;
+    bool repeat = false;
 
     pthread_mutex_lock(&backend->shown_lock);
     if (backend->screen_times[i].seq == seq) {
@@ -1036,6 +1041,9 @@ static void note_screen_time(MtlBackend *backend, uint64_t seq, double gpu_end,
             backend->screen_times[i].shown > 0.0) {
             delay = backend->screen_times[i].shown -
                     backend->screen_times[i].gpu_end;
+            gpu_end = backend->screen_times[i].gpu_end;
+            shown = backend->screen_times[i].shown;
+            repeat = backend->screen_times[i].repeat;
             backend->screen_times[i].seq = 0;
         }
     }
@@ -1043,6 +1051,7 @@ static void note_screen_time(MtlBackend *backend, uint64_t seq, double gpu_end,
 
     if (delay > 0.0) {
         uint64_t ns = (uint64_t)(delay * 1e9);
+        xemu_ios_frame_lock_shown(gpu_end, shown, repeat);
         STAT_ADD(backend, to_screen_ns, ns);
         STAT_ADD(backend, to_screen_count, 1);
         stat_max(&backend->stats.to_screen_max, ns);
@@ -3660,9 +3669,9 @@ begin_legacy_present(id<MTLCommandBuffer> commands, id<MTLTexture> target)
 static void commit_legacy_present(MtlBackend *backend,
                                   id<MTLCommandBuffer> commands,
                                   id<CAMetalDrawable> drawable, uint64_t ready,
-                                  void (^done)(void))
+                                  bool repeat, void (^done)(void))
 {
-    uint64_t screen_seq = begin_screen_time(backend);
+    uint64_t screen_seq = begin_screen_time(backend, repeat);
     handler_enter(backend);
     [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
         note_presented(backend, shown.presentedTime);
@@ -3734,7 +3743,7 @@ static void direct_present_legacy(MtlBackend *backend,
     id<MTLSharedEvent> event = backend->legacy_event;
     uint64_t value = ++backend->legacy_value;
     [commands encodeSignalEvent:event value:value];
-    commit_legacy_present(backend, commands, drawable, ready, ^{
+    commit_legacy_present(backend, commands, drawable, ready, false, ^{
         /* A failed command buffer may not signal: never hang the main lane */
         if (event.signaledValue < value) {
             event.signaledValue = value;
@@ -3885,7 +3894,7 @@ static void late_present_legacy(MtlBackend *backend,
                                 id<CAMetalDrawable> drawable,
                                 id<MTLTexture> frame, int slot,
                                 uint64_t ready, float aspect,
-                                const double *region)
+                                const double *region, bool repeat)
 {
     id<MTLCommandBuffer> commands = [backend->legacy_present commandBuffer];
     [commands encodeWaitForEvent:backend->main.event value:ready];
@@ -3905,7 +3914,7 @@ static void late_present_legacy(MtlBackend *backend,
     draw_skin_legacy(backend, encoder, target.width, target.height);
     [encoder endEncoding];
 
-    commit_legacy_present(backend, commands, drawable, ready, ^{
+    commit_legacy_present(backend, commands, drawable, ready, repeat, ^{
         late_release_slot(backend, slot);
         [frame release];
     });
@@ -3957,6 +3966,7 @@ static void late_present_now(MtlBackend *backend)
         double region[4];
         memcpy(region, backend->late_latest.region, sizeof(region));
         bool has_region = backend->late_latest.has_region;
+        bool repeat = backend->late_latest.repeat;
         backend->late_shown_seq = backend->late_latest.seq;
         if (slot >= 0) {
             __atomic_add_fetch(&backend->late_users[slot], 1,
@@ -3966,7 +3976,7 @@ static void late_present_now(MtlBackend *backend)
 
         if (backend->present_legacy) {
             late_present_legacy(backend, drawable, frame, slot, ready, aspect,
-                                has_region ? region : NULL);
+                                has_region ? region : NULL, repeat);
             __atomic_fetch_add(&backend->late_presented, 1,
                                __ATOMIC_RELAXED);
             uint64_t latency = now_ns() - requested;
@@ -4006,7 +4016,7 @@ static void late_present_now(MtlBackend *backend)
         draw_skin(backend, lane, encoder, target.width, target.height, &arena);
         [encoder endEncoding];
 
-        uint64_t screen_seq = begin_screen_time(backend);
+        uint64_t screen_seq = begin_screen_time(backend, repeat);
         handler_enter(backend);
         [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
             note_presented(backend, shown.presentedTime);
@@ -4124,6 +4134,7 @@ bool mtl_backend_present_late(MtlBackend *backend, MtlImage *image,
             __atomic_add_fetch(&backend->late_seq, 1, __ATOMIC_RELAXED);
         backend->late_latest.requested_ns = now_ns();
         backend->late_latest.aspect = aspect;
+        backend->late_latest.repeat = false;
         backend->late_latest.has_region =
             region && region[2] > 0.0 && region[3] > 0.0;
         if (backend->late_latest.has_region) {
@@ -4154,6 +4165,7 @@ bool mtl_backend_present_late_again(MtlBackend *backend)
     backend->late_latest.seq =
         __atomic_add_fetch(&backend->late_seq, 1, __ATOMIC_RELAXED);
     backend->late_latest.requested_ns = now_ns();
+    backend->late_latest.repeat = true;
     pthread_mutex_unlock(&backend->late_lock);
 
     dispatch_async(backend->drawable_queue, ^{

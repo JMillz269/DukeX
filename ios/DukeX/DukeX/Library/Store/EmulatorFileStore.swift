@@ -130,6 +130,11 @@ final class EmulatorFileStore: ObservableObject {
             UserDefaults.standard.set(metalFrameAheadEnabled, forKey: Self.metalFrameAheadEnabledKey)
         }
     }
+    @Published var frameLockEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(frameLockEnabled, forKey: Self.frameLockEnabledKey)
+        }
+    }
     @Published var metalAsyncReportsEnabled: Bool {
         didSet {
             UserDefaults.standard.set(metalAsyncReportsEnabled, forKey: Self.metalAsyncReportsEnabledKey)
@@ -455,6 +460,7 @@ final class EmulatorFileStore: ObservableObject {
     static let depthClampEnabledKey = "DukeXDepthClampEnabled"
     static let metalFrameAheadEnabledKey = "DukeXMetalFrameAheadEnabled"
     static let metalAsyncReportsEnabledKey = "DukeXMetalAsyncReportsEnabled"
+    static let frameLockEnabledKey = "DukeXFrameLockEnabled"
     static let metalReuseReportsEnabledKey = "DukeXMetalReuseReportsEnabled"
     static let metalDirectShadersEnabledKey = "DukeXMetalDirectShadersEnabled"
     static let audioAllCoresEnabledKey = "DukeXAudioAllCoresEnabled"
@@ -664,6 +670,7 @@ final class EmulatorFileStore: ObservableObject {
         depthClampEnabled = UserDefaults.standard.object(forKey: Self.depthClampEnabledKey) as? Bool ?? true
         metalFrameAheadEnabled = UserDefaults.standard.bool(forKey: Self.metalFrameAheadEnabledKey)
         metalAsyncReportsEnabled = UserDefaults.standard.object(forKey: Self.metalAsyncReportsEnabledKey) as? Bool ?? true
+        frameLockEnabled = UserDefaults.standard.object(forKey: Self.frameLockEnabledKey) as? Bool ?? true
         metalReuseReportsEnabled = UserDefaults.standard.object(forKey: Self.metalReuseReportsEnabledKey) as? Bool ?? true
         metalDirectShadersEnabled = UserDefaults.standard.bool(forKey: Self.metalDirectShadersEnabledKey)
         audioAllCoresEnabled = UserDefaults.standard.bool(forKey: Self.audioAllCoresEnabledKey)

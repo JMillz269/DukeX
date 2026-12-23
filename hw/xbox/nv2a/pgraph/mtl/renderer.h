@@ -373,6 +373,8 @@ struct PGRAPHMtlState {
         double drawable_width, drawable_height;
         int64_t time_us;
     } last_present;
+    bool flip_request;       /* The guest shows another buffer (atomic) */
+    int64_t flip_present_us; /* Last present that followed one */
 };
 
 /* surface.c */

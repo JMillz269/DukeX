@@ -23,6 +23,7 @@
 /* This backend's functions are mtl_classic_*; backend-select.c picks one */
 #include "backend-names-classic.h"
 #include "backend.h"
+#include "ui/xemu-ios-frame-lock.h"
 #include "translate.h"
 
 #define CHANNEL_MASKS 16
@@ -3080,7 +3081,7 @@ static void count_gpu_time(MtlBackend *owner, id<MTLCommandBuffer> cb)
 /* On drawable_queue, once the frame's copy has finished on the GPU */
 static void late_present_now(MtlBackend *backend, id<MTLTexture> frame,
                              float aspect, const double *region,
-                             uint64_t seq)
+                             uint64_t seq, bool repeat)
 {
     @autoreleasepool {
         /* A newer frame is on its way: show that one instead */
@@ -3128,6 +3129,8 @@ static void late_present_now(MtlBackend *backend, id<MTLTexture> frame,
 
         [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
             note_presented(backend, shown.presentedTime);
+            xemu_ios_frame_lock_shown(commands.GPUEndTime, shown.presentedTime,
+                                      repeat);
         }];
         [commands presentDrawable:drawable];
         MtlBackend *owner = backend;
@@ -3207,7 +3210,7 @@ bool mtl_backend_present_late(MtlBackend *backend, MtlImage *image,
         [commands addCompletedHandler:^(id<MTLCommandBuffer> cb) {
             dispatch_async(owner->drawable_queue, ^{
                 late_present_now(owner, frame, aspect,
-                                 has_region ? area.v : NULL, seq);
+                                 has_region ? area.v : NULL, seq, false);
                 [frame release];
             });
         }];
@@ -3239,7 +3242,7 @@ bool mtl_backend_present_late_again(MtlBackend *backend)
     [frame retain];
     dispatch_async(backend->drawable_queue, ^{
         late_present_now(backend, frame, aspect, has_region ? area.v : NULL,
-                         seq);
+                         seq, true);
         [frame release];
     });
     return true;
