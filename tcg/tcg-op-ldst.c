@@ -30,6 +30,9 @@
 #include "exec/target_page.h"
 #include "exec/translation-block.h"
 #include "exec/plugin-gen.h"
+#ifdef CONFIG_IOS
+#include "tcg/ios-barriers.h"
+#endif
 #include "tcg-internal.h"
 #include "tcg-has.h"
 #include "tcg-target-mo.h"
@@ -133,6 +136,19 @@ static void tcg_gen_req_mo(TCGBar type)
     if (type) {
         tcg_gen_mb(type | TCG_BAR_SC);
     }
+}
+
+/*
+ * Around a guest's locked instruction, which is a full barrier on x86, when
+ * its load and store do not bring enough barriers (tcg/ios-barriers.h).
+ */
+static void tcg_gen_locked_mb(void)
+{
+#ifdef CONFIG_IOS
+    if (tcg_ios_light_barriers) {
+        tcg_gen_mb(TCG_MO_ALL | TCG_BAR_SC);
+    }
+#endif
 }
 
 static TCGTemp *tci_extend_addr(TCGTemp *addr)
@@ -916,7 +932,9 @@ static void tcg_gen_atomic_cmpxchg_i32_int(TCGv_i32 retv, TCGTemp *addr,
     MemOpIdx oi;
 
     if (!(tcg_ctx->gen_tb->cflags & CF_PARALLEL)) {
+        tcg_gen_locked_mb();
         tcg_gen_nonatomic_cmpxchg_i32_int(retv, addr, cmpv, newv, idx, memop);
+        tcg_gen_locked_mb();
         return;
     }
 
@@ -994,7 +1012,9 @@ static void tcg_gen_atomic_cmpxchg_i64_int(TCGv_i64 retv, TCGTemp *addr,
                                            TCGArg idx, MemOp memop)
 {
     if (!(tcg_ctx->gen_tb->cflags & CF_PARALLEL)) {
+        tcg_gen_locked_mb();
         tcg_gen_nonatomic_cmpxchg_i64_int(retv, addr, cmpv, newv, idx, memop);
+        tcg_gen_locked_mb();
         return;
     }
 
@@ -1163,10 +1183,12 @@ static void do_nonatomic_op_i32(TCGv_i32 ret, TCGTemp *addr, TCGv_i32 val,
 
     memop = tcg_canonicalize_memop(memop, 0, 0);
 
+    tcg_gen_locked_mb();
     tcg_gen_qemu_ld_i32_int(t1, addr, idx, memop);
     tcg_gen_ext_i32(t2, val, memop);
     gen(t2, t1, t2);
     tcg_gen_qemu_st_i32_int(t2, addr, idx, memop);
+    tcg_gen_locked_mb();
 
     tcg_gen_ext_i32(ret, (new_val ? t2 : t1), memop);
     tcg_temp_free_i32(t1);
@@ -1204,10 +1226,12 @@ static void do_nonatomic_op_i64(TCGv_i64 ret, TCGTemp *addr, TCGv_i64 val,
 
     memop = tcg_canonicalize_memop(memop, 1, 0);
 
+    tcg_gen_locked_mb();
     tcg_gen_qemu_ld_i64_int(t1, addr, idx, memop);
     tcg_gen_ext_i64(t2, val, memop);
     gen(t2, t1, t2);
     tcg_gen_qemu_st_i64_int(t2, addr, idx, memop);
+    tcg_gen_locked_mb();
 
     tcg_gen_ext_i64(ret, (new_val ? t2 : t1), memop);
     tcg_temp_free_i64(t1);

@@ -149,6 +149,8 @@ void tb_ios_options_init(void);
 void tlb_ios_page_map_init(void);
 /* Starts switching it on and off to compare (XEMU_IOS_PAGE_MAP=2) */
 void tlb_ios_page_map_test_init(void);
+/* Sets up lighter memory barriers (XEMU_IOS_LIGHT_BARRIERS=1, or 2: test) */
+void tb_ios_light_barriers_init(void);
 /* Before linking a cross-page jump into the block at @pc */
 void tb_ios_xpage_mark(vaddr pc);
 /* After linking jump @n of @tb across pages */

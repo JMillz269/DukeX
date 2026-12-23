@@ -41,6 +41,7 @@
 #include "tcg/perf.h"
 #include "tcg/insn-start-words.h"
 #ifdef CONFIG_IOS
+#include "tcg/ios-barriers.h"
 #include "tcg/ios-jit.h"
 #endif
 
@@ -348,6 +349,11 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
     tcg_ctx->gen_tb = tb;
     tcg_ctx->addr_type = target_long_bits() == 32 ? TCG_TYPE_I32 : TCG_TYPE_I64;
     tcg_ctx->guest_mo = cpu->cc->tcg_ops->guest_default_memory_order;
+#ifdef CONFIG_IOS
+    if (tcg_ios_light_barriers && !(s.cflags & CF_PARALLEL)) {
+        tcg_ctx->guest_mo &= TCG_MO_ST_ST;
+    }
+#endif
 
  restart_translate:
     trace_translate_block(tb, s.pc, tb->tc.ptr);

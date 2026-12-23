@@ -464,6 +464,23 @@ struct SettingsView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 
+                Toggle(isOn: $store.lightBarriersEnabled) {
+                    Label("CPU: Lighter Memory Barriers", systemImage: "arrow.up.arrow.down")
+                }
+
+                Text("On (default): translated code no longer makes the processor wait before each read of the game's memory, and waits less before each write. The Xbox has only one processor, so most of that is not needed. Turn it off if a game crashes, or if the picture or sound glitches now and then. Changes apply on the next launch.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
+                Toggle(isOn: $store.lightBarriersCompareEnabled) {
+                    Label("CPU: Compare Memory Barriers (Test)", systemImage: "arrow.left.arrow.right")
+                }
+                .disabled(store.pageMapCompareEnabled)
+
+                Text("On: switches the lighter barriers on and off every 10 seconds and writes the result to the log, whatever the setting above says. Expect a short hitch at each switch. Stand still in a slow spot for a few minutes, then turn this off again. Changes apply on the next launch.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
                 Toggle(isOn: $store.gpuMipTargetsEnabled) {
                     Label("GPU: Mipmaps From Render Targets", systemImage: "square.stack.3d.down.right")
                 }

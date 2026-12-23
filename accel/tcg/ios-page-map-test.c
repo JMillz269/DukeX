@@ -1,14 +1,15 @@
 /*
- * iOS: compare the direct page map with the TLB lookup in one run
+ * iOS: compare a way to translate code with the usual one, in one run
  *
- * XEMU_IOS_PAGE_MAP=2 switches the page map (tcg/ios-page-map.h) on and off
- * every 10 s. Each switch throws away all translated code. The first 3 s after
+ * XEMU_IOS_PAGE_MAP=2 switches the direct page map (tcg/ios-page-map.h) on and
+ * off every 10 s, and XEMU_IOS_LIGHT_BARRIERS=2 the lighter memory barriers
+ * (tcg/ios-barriers.h). Only one of them at a time. Each switch throws away all translated code. The first 3 s after
  * it are not measured, as the code is being translated again; the next 7 s are
  * one stretch.
  *
  * The number to compare is the emulated CPU thread's CPU time per guest frame.
  * A phone that heats up lowers its clock, and scenes change, by more than the
- * page map can gain. So a stretch is only compared with the average of the two
+ * either can gain. So a stretch is only compared with the average of the two
  * next to it, which cancels a steady drift, and not at all if one of the three
  * was not limited by the CPU (menus, loading, light scenes) or if the draws
  * per frame show that the scene changed.
@@ -24,6 +25,7 @@
 #include "hw/core/cpu.h"
 #include "exec/tb-flush.h"
 #include "tcg/ios-page-map.h"
+#include "tcg/ios-barriers.h"
 #include "internal-common.h"
 
 #define SETTLE_MS 3000
@@ -33,32 +35,51 @@
 /* Most the draws per frame may differ between compared stretches */
 #define MAX_SCENE_CHANGE 1.15
 
-typedef struct PageMapSample {
+typedef struct CompareTest {
+    const char *name;
+    bool *on;
+    void (*select)(bool on);
+} CompareTest;
+
+typedef struct Sample {
     int64_t wall_ns, cpu_ns;
     unsigned int flips, draws;
-} PageMapSample;
+} Sample;
 
-typedef struct PageMapStretch {
+typedef struct Stretch {
     bool on, usable;
     double cpu_ms;  /* per frame */
     double draws;   /* per frame */
-} PageMapStretch;
+} Stretch;
 
+static void light_barriers_select(bool on)
+{
+    tcg_ios_light_barriers = on;
+}
+
+static const CompareTest page_map_test = {
+    "page map", &tcg_ios_page_map_on, tcg_ios_page_map_select
+};
+static const CompareTest light_barriers_test = {
+    "light barriers", &tcg_ios_light_barriers, light_barriers_select
+};
+
+static const CompareTest *test;
 static QEMUTimer *test_timer;
 static bool measuring;
-static PageMapSample start;
-static PageMapStretch last[3]; /* newest at the end */
-/* Natural logs of CPU time with the map on relative to off */
+static Sample start;
+static Stretch last[3]; /* newest at the end */
+/* Natural logs of CPU time with it on relative to off */
 static double sum, sum_squares;
 static unsigned int count;
 
 /* On the vCPU thread, whose CPU time this reads */
-static PageMapSample take_sample(void)
+static Sample take_sample(void)
 {
     struct timespec ts;
 
     clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
-    return (PageMapSample) {
+    return (Sample) {
         .wall_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME),
         .cpu_ns = ts.tv_sec * NANOSECONDS_PER_SECOND + ts.tv_nsec,
         .flips = qatomic_read(&xemu_ios_guest_flips),
@@ -69,7 +90,7 @@ static PageMapSample take_sample(void)
 /*
  * Compare the middle one of the last three stretches with its neighbours.
  * Returns why not, or NULL with the change in CPU time (-0.05: 5% less with
- * the map on).
+ * it on).
  */
 static const char *compare_last(double *change)
 {
@@ -98,7 +119,7 @@ static const char *compare_last(double *change)
 
 static void report(void)
 {
-    PageMapSample end = take_sample();
+    Sample end = take_sample();
     double seconds = (end.wall_ns - start.wall_ns) / 1e9;
     double cpu_ms = (end.cpu_ns - start.cpu_ns) / 1e6;
     unsigned int flips = end.flips - start.flips;
@@ -109,21 +130,21 @@ static void report(void)
 
     last[0] = last[1];
     last[1] = last[2];
-    last[2] = (PageMapStretch) {
-        .on = tcg_ios_page_map_on,
+    last[2] = (Stretch) {
+        .on = *test->on,
         .usable = flips && busy >= MIN_BUSY,
         .cpu_ms = cpu_ms / frames,
         .draws = (end.draws - start.draws) / frames,
     };
-    fprintf(stderr, "xemu_ios: page map test: %s: %.1fs fps=%.1f "
+    fprintf(stderr, "xemu_ios: %s test: %s: %.1fs fps=%.1f "
             "cpu=%.2fms/frame draws=%.0f/frame busy=%.0f%% | ",
-            last[2].on ? "on" : "off", seconds, flips / seconds,
+            test->name, last[2].on ? "on" : "off", seconds, flips / seconds,
             last[2].cpu_ms, last[2].draws, busy * 100);
     why_not = compare_last(&change);
     if (why_not) {
         fprintf(stderr, "not compared (%s)", why_not);
     } else {
-        fprintf(stderr, "map on: %+.1f%% CPU time", change * 100);
+        fprintf(stderr, "on: %+.1f%% CPU time", change * 100);
     }
     if (count) {
         double mean = sum / count;
@@ -148,7 +169,7 @@ static void test_step(CPUState *cpu, run_on_cpu_data data)
 
     if (measuring) {
         report();
-        tcg_ios_page_map_select(!tcg_ios_page_map_on);
+        test->select(!*test->on);
         tb_flush__exclusive_or_serial();
         next = SETTLE_MS;
     } else {
@@ -169,8 +190,14 @@ static void test_timer_cb(void *opaque)
     }
 }
 
-void tlb_ios_page_map_test_init(void)
+static void test_init(const CompareTest *which)
 {
+    if (test && test != which) {
+        fprintf(stderr, "xemu_ios: %s test: left out, the %s test is on\n",
+                which->name, test->name);
+        return;
+    }
+    test = which;
     if (!test_timer) {
         test_timer = timer_new_ms(QEMU_CLOCK_REALTIME, test_timer_cb, NULL);
     }
@@ -179,5 +206,23 @@ void tlb_ios_page_map_test_init(void)
     count = 0;
     measuring = false;
     timer_mod(test_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + SETTLE_MS);
+}
+
+void tlb_ios_page_map_test_init(void)
+{
+    test_init(&page_map_test);
+}
+
+void tb_ios_light_barriers_init(void)
+{
+    const char *v = getenv("XEMU_IOS_LIGHT_BARRIERS");
+
+    tcg_ios_light_barriers = v && (v[0] == '1' || v[0] == '2');
+    fprintf(stderr, "xemu_ios: tcg: light memory barriers %s\n",
+            !tcg_ios_light_barriers ? "off" :
+            v[0] == '2' ? "test (switching on and off)" : "on");
+    if (tcg_ios_light_barriers && v[0] == '2') {
+        test_init(&light_barriers_test);
+    }
 }
 #endif

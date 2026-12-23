@@ -109,6 +109,7 @@ static int tcg_init_machine(AccelState *as, MachineState *ms)
 #ifdef CONFIG_IOS
     tb_ios_options_init();
     tlb_ios_page_map_init();
+    tb_ios_light_barriers_init();
 #endif
 
 #ifndef CONFIG_USER_ONLY

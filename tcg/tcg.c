@@ -42,9 +42,11 @@
 #ifdef CONFIG_IOS
 #include "tcg/ios-jit.h"
 #include "tcg/ios-page-map.h"
+#include "tcg/ios-barriers.h"
 
 uintptr_t *tcg_ios_page_map;
 bool tcg_ios_page_map_on;
+bool tcg_ios_light_barriers;
 #endif
 
 #if UINTPTR_MAX == UINT32_MAX

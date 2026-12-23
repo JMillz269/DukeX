@@ -847,6 +847,10 @@ final class EmulatorCoreRuntime: ObservableObject {
             UserDefaults.standard.object(forKey: EmulatorFileStore.directPageMapEnabledKey) as? Bool ?? true
         let pageMapCompare =
             UserDefaults.standard.object(forKey: EmulatorFileStore.pageMapCompareEnabledKey) as? Bool ?? false
+        let lightBarriers =
+            UserDefaults.standard.object(forKey: EmulatorFileStore.lightBarriersEnabledKey) as? Bool ?? true
+        let lightBarriersCompare =
+            UserDefaults.standard.object(forKey: EmulatorFileStore.lightBarriersCompareEnabledKey) as? Bool ?? false
         let gpuMipTargets =
             UserDefaults.standard.object(forKey: EmulatorFileStore.gpuMipTargetsEnabledKey) as? Bool ?? true
         let presentOnChange =
@@ -921,6 +925,7 @@ final class EmulatorCoreRuntime: ObservableObject {
             ("XEMU_IOS_JC_HASH", jumpCacheHash ? "1" : "0"),
             ("XEMU_IOS_INLINE_LOOKUP", inlineLookup ? "1" : "0"),
             ("XEMU_IOS_PAGE_MAP", pageMapCompare ? "2" : directPageMap ? "1" : "0"),
+            ("XEMU_IOS_LIGHT_BARRIERS", lightBarriersCompare ? "2" : lightBarriers ? "1" : "0"),
             ("XEMU_IOS_HARD_FPU", hardFPU ? "1" : "0"),
             ("XEMU_IOS_HARD_SSE", hardSSE ? "1" : "0"),
             ("XEMU_IOS_FIRSTFIT_MUTEX", firstFitLocks ? "1" : "0"),
