@@ -239,7 +239,7 @@ struct SettingsView: View {
                 }
                 .pickerStyle(.segmented)
 
-                Text("Classic (default): the Metal renderer used so far. Metal 4 (test): the new Metal 4 backend, meant to use less CPU per draw; it still has known drawing problems. Automatic: Metal 4 on devices that support it, otherwise Classic. If Metal 4 cannot start, Classic is used. Changes apply on the next launch.")
+                Text("Automatic (default): Metal 4 on devices that support it, otherwise Classic. Classic: always the older Metal renderer; try it if a game draws something wrong. Metal 4: ask for Metal 4 by hand; if it cannot start, Classic is used. Changes apply on the next launch.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 

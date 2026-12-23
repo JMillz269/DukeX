@@ -856,7 +856,11 @@ enum MetalRendererMode: Int, CaseIterable, Identifiable {
     static let defaultsKey = "DukeXMetalRendererMode"
 
     static var current: MetalRendererMode {
-        MetalRendererMode(rawValue: UserDefaults.standard.integer(forKey: defaultsKey)) ?? .classic
+        // integer(forKey:) gives 0, which is Classic, when nothing was chosen
+        guard let stored = UserDefaults.standard.object(forKey: defaultsKey) as? Int else {
+            return .automatic
+        }
+        return MetalRendererMode(rawValue: stored) ?? .automatic
     }
 
     var title: String {
