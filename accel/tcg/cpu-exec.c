@@ -34,6 +34,8 @@
 #include "exec/translation-block.h"
 #include "tcg/tcg.h"
 #ifdef CONFIG_IOS
+#include "qemu/cacheflush.h"
+#include "tcg/ios-direct.h"
 #include "tcg/ios-jit.h"
 #endif
 #include "qemu/atomic.h"
@@ -418,7 +420,7 @@ static bool inv_tb_lookup_cmp(const void *p, const void *d)
     const struct tb_desc *desc = d;
 
     return tb_lookup_cmp(p, d) &&
-           tb->ihash == tb_code_hash_func(desc->env, desc->s.pc, tb->size);
+           tb->ihash == tb_ihash(desc->env, desc->s.pc, tb);
 }
 
 TranslationBlock *inv_tb_htable_lookup(CPUState *cpu, TCGTBCPUState s)
@@ -635,6 +637,24 @@ bool tb_ios_inline_lookup_allowed(CPUState *cpu)
            !qatomic_read(&one_insn_per_tb) &&
            !qemu_loglevel_mask(CPU_LOG_TB_NOCHAIN | CPU_LOG_TB_CPU |
                                CPU_LOG_EXEC);
+}
+
+TranslationBlock *tb_ios_direct_lookup(CPUState *cpu, vaddr pc,
+                                       uint64_t cs_base, uint32_t flags)
+{
+    TCGTBCPUState s = {
+        .pc = pc, .flags = flags, .cflags = cpu->tcg_cflags,
+        .cs_base = cs_base,
+    };
+
+    /* The main loop takes care of these */
+    if (cpu->singlestep_enabled || qatomic_read(&one_insn_per_tb) ||
+        !QTAILQ_EMPTY(&cpu->breakpoints)) {
+        return NULL;
+    }
+    cpu->neg.can_do_io = true;
+    XEMU_IOS_EXEC_STAT(lookup_helper);
+    return tb_lookup(cpu, s);
 }
 
 const void *tb_ios_lookup_ptr(CPUState *cpu, vaddr pc, uint64_t cs_base,
@@ -895,6 +915,33 @@ void tb_set_jmp_target(TranslationBlock *tb, int n, uintptr_t addr)
 #endif
 }
 
+#ifdef CONFIG_IOS
+void tb_ios_set_fast_jump(TranslationBlock *tb, int n, TranslationBlock *next)
+{
+    uintptr_t jmp_rx = (uintptr_t)tb->tc.ptr + tb->ios_fast_jmp[n];
+    uintptr_t jmp_rw = jmp_rx - tcg_splitwx_diff;
+    intptr_t to_stub = tb->ios_fast_stub[n] - tb->ios_fast_jmp[n];
+    intptr_t diff = to_stub;
+
+    if (!tb->ios_fast_jmp[n]) {
+        return;
+    }
+    if (next && next->ios_fast_off) {
+        diff = (uintptr_t)next->tc.ptr + next->ios_fast_off - jmp_rx;
+        if (diff != sextract64(diff, 0, 28)) {
+            diff = to_stub; /* out of reach of a branch */
+        }
+    }
+    qatomic_set((uint32_t *)jmp_rw, deposit32(0x14000000, 0, 26, diff >> 2));
+    if (xemu_ios_universal_jit_needs_copy() &&
+        !xemu_ios_universal_jit_copy_code((void *)jmp_rx, (void *)jmp_rw, 4)) {
+        error_report("Universal.js failed to copy a direct jump into RX memory");
+        exit(1);
+    }
+    flush_idcache_range(jmp_rx, jmp_rw, 4);
+}
+#endif
+
 static inline void tb_add_jump(TranslationBlock *tb, int n,
                                TranslationBlock *tb_next)
 {
@@ -917,6 +964,9 @@ static inline void tb_add_jump(TranslationBlock *tb, int n,
 
     /* patch the native jump address */
     tb_set_jmp_target(tb, n, (uintptr_t)tb_next->tc.ptr);
+#ifdef CONFIG_IOS
+    tb_ios_set_fast_jump(tb, n, tb_next);
+#endif
 
     /* add in TB jmp list */
     tb->jmp_list_next[n] = tb_next->jmp_list_head;

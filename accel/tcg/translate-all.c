@@ -34,6 +34,7 @@
 #include "exec/icount.h"
 #include "accel/tcg/cpu-ops.h"
 #include "tb-jmp-cache.h"
+#include "tb-code-hash.h"
 #include "tb-hash.h"
 #include "tb-context.h"
 #include "tb-internal.h"
@@ -42,6 +43,7 @@
 #include "tcg/insn-start-words.h"
 #ifdef CONFIG_IOS
 #include "tcg/ios-barriers.h"
+#include "tcg/ios-direct.h"
 #include "tcg/ios-jit.h"
 #endif
 
@@ -317,6 +319,9 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
 
  buffer_overflow:
     assert_no_pages_locked();
+#ifdef CONFIG_IOS
+    ios_direct_prepare(cpu);
+#endif
     tb = tcg_tb_alloc(tcg_ctx);
     if (unlikely(!tb)) {
         /* flush must be done */
@@ -360,8 +365,17 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
 #ifdef CONFIG_IOS
     tb->ios_xpage_jmp = 0;
     tb->ios_xpage_listed = 0;
+    gen_code_size = ios_direct_translate(cpu, tb, s.pc, host_pc, max_insns);
+    if (!gen_code_size) {
+        tb->ios_xpage_jmp = 0;
+        tb->ios_fast_off = 0;
+        tb->ios_fast_jmp[0] = tb->ios_fast_jmp[1] = 0;
+        tb->ios_dep_len[0] = tb->ios_dep_len[1] = 0;
+    } else {
+        tb->ihash = tb_ihash(env, s.pc, tb);
+    }
+    if (!gen_code_size)
 #endif
-
     gen_code_size = setjmp_gen_code(env, tb, s.pc, host_pc, &max_insns, &ti);
     if (unlikely(gen_code_size < 0)) {
         switch (gen_code_size) {
@@ -701,6 +715,9 @@ void tcg_flush_jmp_cache(CPUState *cpu)
     CPUJumpCache *jc = cpu->tb_jmp_cache;
 
     XEMU_IOS_EXEC_STAT(jc_flush);
+#ifdef CONFIG_IOS
+    ios_direct_cache_clear();
+#endif
     /* During early initialization, the cache may not yet be allocated. */
     if (unlikely(jc == NULL)) {
         return;

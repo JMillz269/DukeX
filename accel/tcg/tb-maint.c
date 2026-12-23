@@ -40,6 +40,9 @@
 #include "tb-context.h"
 #include "tb-internal.h"
 #include "internal-common.h"
+#ifdef CONFIG_IOS
+#include "tcg/ios-direct.h"
+#endif
 #ifdef CONFIG_USER_ONLY
 #include "user/page-protection.h"
 #define runstate_is_running()  true
@@ -799,6 +802,7 @@ void tb_flush__exclusive_or_serial(void)
     }
 #ifdef CONFIG_IOS
     xpage_reset();
+    ios_direct_flushed();
 #endif
 
     qht_reset_size(&tb_ctx.htable, CODE_GEN_HTABLE_SIZE);
@@ -892,6 +896,9 @@ void tb_reset_jump(TranslationBlock *tb, int n)
 {
     uintptr_t addr = (uintptr_t)(tb->tc.ptr + tb->jmp_reset_offset[n]);
     tb_set_jmp_target(tb, n, addr);
+#ifdef CONFIG_IOS
+    tb_ios_set_fast_jump(tb, n, NULL);
+#endif
 }
 
 #ifdef CONFIG_IOS
@@ -1206,6 +1213,10 @@ static inline void tb_jmp_unlink(TranslationBlock *dest)
 static void tb_jmp_cache_inval_tb(TranslationBlock *tb)
 {
     CPUState *cpu;
+
+#ifdef CONFIG_IOS
+    ios_direct_cache_remove(tb);
+#endif
 
     if (tb_cflags(tb) & CF_PCREL) {
 #ifdef CONFIG_IOS

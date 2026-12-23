@@ -154,6 +154,20 @@ struct TranslationBlock {
     uint8_t ios_xpage_jmp;
     /* ... of those, the ones already in the cross-page link list */
     uint8_t ios_xpage_listed;
+    /*
+     * Blocks from ios-direct.c (tcg/ios-direct.h), as offsets into the code:
+     * the entry for jumps from other such blocks (0: not one of them), the
+     * outgoing jumps to such entries (0: none), and where those go otherwise.
+     */
+    uint16_t ios_fast_off;
+    uint16_t ios_fast_jmp[2];
+    uint16_t ios_fast_stub[2];
+    /*
+     * Code outside the block that its translation also depends on, as offsets
+     * into its page: part of ihash.
+     */
+    uint16_t ios_dep_off[2];
+    uint8_t ios_dep_len[2];
 #endif
 };
 

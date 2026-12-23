@@ -3082,6 +3082,12 @@ static void gen_jmp_rel(DisasContext *s, MemOp ot, int diff, int tb_num)
         }
     } else if (!CODE64(s)) {
         new_pc = (uint32_t)(new_eip + s->cs_base);
+#ifdef CONFIG_IOS
+        /* As above */
+        ios_xpage = use_goto_tb && tb_ios_xpage_enabled &&
+                    !(tb_cflags(s->base.tb) & CF_NO_GOTO_TB) &&
+                    !translator_is_same_page(&s->base, new_pc);
+#endif
     }
 
 #ifdef CONFIG_IOS

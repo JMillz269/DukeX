@@ -54,6 +54,7 @@
 #include "tcg/tcg-ldst.h"
 #ifdef CONFIG_IOS
 #include <sys/mman.h>
+#include "tcg/ios-direct.h"
 #include "tcg/ios-page-map.h"
 #endif
 #include "backend-ldst.h"
@@ -267,6 +268,7 @@ static void tb_jmp_cache_clear_pages(CPUState *cpu, vaddr first,
             return;
         }
         XEMU_IOS_EXEC_STAT(jc_page_scan);
+        ios_direct_cache_clear_pages(first, npages);
         for (int i = 0; i < TB_JMP_CACHE_SIZE; i++) {
             if (qatomic_read(&jc->array[i].tb) &&
                 ((jc->array[i].pc - first) >> TARGET_PAGE_BITS) < npages) {
@@ -275,6 +277,7 @@ static void tb_jmp_cache_clear_pages(CPUState *cpu, vaddr first,
         }
         return;
     }
+    ios_direct_cache_clear_pages(first, npages);
 #endif
     for (vaddr i = 0; i < npages; i++) {
         tb_jmp_cache_clear_page(cpu, first + i * TARGET_PAGE_SIZE);

@@ -3555,6 +3555,13 @@ QEMU_BUILD_BUG_ON(FRAME_SIZE >= (1 << 14));
 /* We're expecting to use a single ADDI insn.  */
 QEMU_BUILD_BUG_ON(FRAME_SIZE - PUSH_SIZE > 0xfff);
 
+#ifdef CONFIG_IOS
+const void *tcg_ios_tb_ret_addr(void)
+{
+    return tb_ret_addr;
+}
+#endif
+
 static void tcg_target_qemu_prologue(TCGContext *s)
 {
     TCGReg r;

@@ -2067,6 +2067,9 @@ typedef struct CPUArchState {
 
     /* Fields after this point are preserved across CPU reset. */
 
+    /* For code from ios-direct.c: page map for writes, block lookup cache */
+    uint64_t ios_direct_wmap, ios_direct_lookup;
+
     /* processor features (e.g. for CPUID insn) */
     /* Minimum cpuid leaf 7 value */
     uint32_t cpuid_level_func7;

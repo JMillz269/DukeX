@@ -47,6 +47,9 @@
 #endif
 #include "system/qtest.h"
 #include "tcg/tcg-cpu.h"
+#ifdef CONFIG_IOS
+#include "tcg/ios-direct.h"
+#endif
 
 #include "disas/capstone.h"
 #include "cpu-internal.h"
@@ -9322,6 +9325,9 @@ static void x86_cpu_realizefn(DeviceState *dev, Error **errp)
 
 #if defined(CONFIG_TCG) && !defined(CONFIG_USER_ONLY)
     /* Use pc-relative instructions in system-mode */
+#ifdef CONFIG_IOS
+    if (!tcg_ios_direct)
+#endif
     tcg_cflags_set(cs, CF_PCREL);
 #endif
 

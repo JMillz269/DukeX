@@ -3,9 +3,10 @@
  *
  * XEMU_IOS_PAGE_MAP=2 switches the direct page map (tcg/ios-page-map.h) on and
  * off every 10 s, and XEMU_IOS_LIGHT_BARRIERS=2 the lighter memory barriers
- * (tcg/ios-barriers.h). Only one of them at a time. Each switch throws away all translated code. The first 3 s after
- * it are not measured, as the code is being translated again; the next 7 s are
- * one stretch.
+ * (tcg/ios-barriers.h), and XEMU_IOS_DIRECT=2 direct translation
+ * (tcg/ios-direct.h). Only one of them at a time. Each switch throws away all
+ * translated code. The first 3 s after it are not measured, as the code is
+ * being translated again; the next 7 s are one stretch.
  *
  * The number to compare is the emulated CPU thread's CPU time per guest frame.
  * A phone that heats up lowers its clock, and scenes change, by more than the
@@ -26,6 +27,7 @@
 #include "exec/tb-flush.h"
 #include "tcg/ios-page-map.h"
 #include "tcg/ios-barriers.h"
+#include "tcg/ios-direct.h"
 #include "internal-common.h"
 
 #define SETTLE_MS 3000
@@ -57,11 +59,20 @@ static void light_barriers_select(bool on)
     tcg_ios_light_barriers = on;
 }
 
+static void direct_select(bool on)
+{
+    tcg_ios_direct_on = on;
+}
+
 static const CompareTest page_map_test = {
     "page map", &tcg_ios_page_map_on, tcg_ios_page_map_select
 };
 static const CompareTest light_barriers_test = {
     "light barriers", &tcg_ios_light_barriers, light_barriers_select
+};
+
+static const CompareTest direct_test = {
+    "direct", &tcg_ios_direct_on, direct_select
 };
 
 static const CompareTest *test;
@@ -223,6 +234,21 @@ void tb_ios_light_barriers_init(void)
             v[0] == '2' ? "test (switching on and off)" : "on");
     if (tcg_ios_light_barriers && v[0] == '2') {
         test_init(&light_barriers_test);
+    }
+}
+
+void tb_ios_direct_init(void)
+{
+    const char *v = getenv("XEMU_IOS_DIRECT");
+
+    /* Its code has no path for accesses without the page map */
+    tcg_ios_direct = v && (v[0] == '1' || v[0] == '2') && tcg_ios_page_map;
+    tcg_ios_direct_on = tcg_ios_direct;
+    fprintf(stderr, "xemu_ios: tcg: direct translation %s\n",
+            !tcg_ios_direct ? "off" :
+            v[0] == '2' ? "test (switching on and off)" : "on");
+    if (tcg_ios_direct && v[0] == '2') {
+        test_init(&direct_test);
     }
 }
 #endif

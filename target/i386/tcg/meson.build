@@ -6,6 +6,7 @@ i386_ss.add(when: 'CONFIG_TCG', if_true: files(
   'fpu_helper.c',
   'fpu_helper_hard.c',
   'int_helper.c',
+  'ios-direct.c',
   'mem_helper.c',
   'misc_helper.c',
   'mpx_helper.c',

@@ -151,6 +151,13 @@ void tlb_ios_page_map_init(void);
 void tlb_ios_page_map_test_init(void);
 /* Sets up lighter memory barriers (XEMU_IOS_LIGHT_BARRIERS=1, or 2: test) */
 void tb_ios_light_barriers_init(void);
+/* Sets up direct translation (XEMU_IOS_DIRECT=1, or 2: test) */
+void tb_ios_direct_init(void);
+/*
+ * Let the fast jump @n of a direct block (tcg/ios-direct.h) go to @next, or
+ * back to its stub if that is NULL or not such a block.
+ */
+void tb_ios_set_fast_jump(TranslationBlock *tb, int n, TranslationBlock *next);
 /* Before linking a cross-page jump into the block at @pc */
 void tb_ios_xpage_mark(vaddr pc);
 /* After linking jump @n of @tb across pages */
