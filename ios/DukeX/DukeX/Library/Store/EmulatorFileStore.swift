@@ -647,7 +647,7 @@ final class EmulatorFileStore: ObservableObject {
         crossPageChainEnabled = UserDefaults.standard.object(forKey: Self.crossPageChainEnabledKey) as? Bool ?? true
         jumpCacheHashEnabled = UserDefaults.standard.object(forKey: Self.jumpCacheHashEnabledKey) as? Bool ?? true
         inlineLookupEnabled = UserDefaults.standard.object(forKey: Self.inlineLookupEnabledKey) as? Bool ?? true
-        directPageMapEnabled = UserDefaults.standard.object(forKey: Self.directPageMapEnabledKey) as? Bool ?? false
+        directPageMapEnabled = UserDefaults.standard.object(forKey: Self.directPageMapEnabledKey) as? Bool ?? true
         pageMapCompareEnabled = UserDefaults.standard.object(forKey: Self.pageMapCompareEnabledKey) as? Bool ?? false
         hardFPUEnabled = UserDefaults.standard.object(forKey: Self.hardFPUEnabledKey) as? Bool ?? true
         hardSSEEnabled = UserDefaults.standard.object(forKey: Self.hardSSEEnabledKey) as? Bool ?? true

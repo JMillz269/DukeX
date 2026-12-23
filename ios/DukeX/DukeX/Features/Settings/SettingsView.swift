@@ -431,10 +431,10 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
 
                 Toggle(isOn: $store.directPageMapEnabled) {
-                    Label("CPU: Direct Page Map (Test)", systemImage: "map")
+                    Label("CPU: Direct Page Map", systemImage: "map")
                 }
 
-                Text("On: translated code finds the game's memory through a simple table of pages, which is meant to make each read and write cheaper. New: turn it off if a game crashes, freezes or shows glitches. Off: the usual lookup. Changes apply on the next launch.")
+                Text("On: translated code finds the game's memory through a simple table of pages, which makes each read and write cheaper. Turn it off if a game crashes, freezes or shows glitches. Off: the usual lookup. Changes apply on the next launch.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 

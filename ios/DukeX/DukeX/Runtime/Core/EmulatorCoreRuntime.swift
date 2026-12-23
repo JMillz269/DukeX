@@ -840,7 +840,7 @@ final class EmulatorCoreRuntime: ObservableObject {
         let inlineLookup =
             UserDefaults.standard.object(forKey: EmulatorFileStore.inlineLookupEnabledKey) as? Bool ?? true
         let directPageMap =
-            UserDefaults.standard.object(forKey: EmulatorFileStore.directPageMapEnabledKey) as? Bool ?? false
+            UserDefaults.standard.object(forKey: EmulatorFileStore.directPageMapEnabledKey) as? Bool ?? true
         let pageMapCompare =
             UserDefaults.standard.object(forKey: EmulatorFileStore.pageMapCompareEnabledKey) as? Bool ?? false
         let gpuMipTargets =
