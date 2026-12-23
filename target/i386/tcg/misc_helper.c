@@ -100,6 +100,7 @@ static int ios_spin_waiting;
 void xemu_ios_spin_wake(void);
 void xemu_ios_spin_wake_gpu_idle(void); /* hw/xbox/nv2a/pfifo.c */
 extern int xemu_ios_guest_wait_state; /* hw/xbox/nv2a/pfifo.c */
+extern unsigned int xemu_ios_guest_wait_answers;
 void xemu_ios_guest_is_waiting(void);
 
 #ifdef CONFIG_IOS
@@ -211,6 +212,11 @@ typedef struct IosSpinLoop {
     int waits;    /* Sleeps so far, counted up to SPIN_PROVEN */
     bool irq_end; /* An interrupt ended its last sleep */
     bool by_irq;  /* and that changed what the loop waits for */
+    /* The renderer was told of this wait; what it had answered before */
+    bool told;
+    unsigned int answers;
+    int64_t answered_us; /* When it was seen to have since, or 0 */
+    bool other_wait;     /* The loop went on: not for a visibility report */
     uint64_t last_check;
     target_ulong regs[CPU_NB_REGS];
     target_ulong cc_dst, cc_src, cc_src2;
@@ -465,6 +471,21 @@ void helper_ios_spin_check(CPUX86State *env, target_ulong loop_pc)
     l->last_check = checks;
     l->checks++;
 
+    /*
+     * Halo sits in its timer loop every frame, and got old results it did not
+     * wait for, of whatever its reports were about a frame ago. So see whether
+     * the loop goes on after an answer. Only a few trips later: it may be back
+     * for the next report with the same registers.
+     */
+    if (l->answered_us) {
+        l->other_wait |= is_early && l->same > 0 &&
+                         g_get_monotonic_time() - l->answered_us < 500;
+        l->told = false;
+        l->answered_us = 0;
+    } else if (!l->same) {
+        l->told = false;
+    }
+
     int need = ios_spin_need(l);
     if (l->idle) {
         /* Like HLT: wait for the interrupt (the timer ticks every 1 ms) */
@@ -491,8 +512,12 @@ void helper_ios_spin_check(CPUX86State *env, target_ulong loop_pc)
         struct timespec ts = { wait_us / 1000000, (wait_us % 1000000) * 1000 };
 
         /* A sleep did not help, and the renderer asked to be told */
-        if (!l->idle && l->same > need &&
+        if (!l->idle && !l->other_wait && l->same > need &&
             qatomic_read(&xemu_ios_guest_wait_state) == 1) {
+            if (!l->told) {
+                l->told = true;
+                l->answers = qatomic_read(&xemu_ios_guest_wait_answers);
+            }
             xemu_ios_guest_is_waiting();
         }
 
@@ -517,6 +542,11 @@ void helper_ios_spin_check(CPUX86State *env, target_ulong loop_pc)
         l->irq_end = qatomic_read(&cs->interrupt_request) ||
                      qatomic_read(&cs->exit_request);
         woken += l->irq_end;
+    }
+    /* The loop's next trips see the report, and leave if they wait for it */
+    if (l->told &&
+        qatomic_load_acquire(&xemu_ios_guest_wait_answers) != l->answers) {
+        l->answered_us = g_get_monotonic_time();
     }
 
     if (sleeps) {

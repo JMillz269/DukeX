@@ -878,6 +878,7 @@ static bool queries_idle(PGRAPHMtlState *r)
 
 #ifdef CONFIG_IOS
 extern int xemu_ios_guest_wait_state; /* hw/xbox/nv2a/pfifo.c */
+extern unsigned int xemu_ios_guest_wait_answers;
 void xemu_ios_spin_wake(void);        /* target/i386/tcg/misc_helper.c */
 #endif
 
@@ -1224,6 +1225,9 @@ static void pgraph_mtl_process_pending_reports(NV2AState *d)
         if (reuse && can_reuse_reports(r)) {
             reuse_reports(d);
 #ifdef CONFIG_IOS
+            /* After the reports: a loop that still waits did not need them */
+            qatomic_store_release(&xemu_ios_guest_wait_answers,
+                                  xemu_ios_guest_wait_answers + 1);
             qatomic_set(&xemu_ios_guest_wait_state, 0);
             xemu_ios_spin_wake();
 #endif

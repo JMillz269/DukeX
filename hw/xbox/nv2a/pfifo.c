@@ -502,6 +502,7 @@ void xemu_ios_spin_wake_gpu_idle(void); /* target/i386/tcg/misc_helper.c */
  * 1 to be told; the CPU thread then sets 2 and wakes the PFIFO thread.
  */
 int xemu_ios_guest_wait_state;
+unsigned int xemu_ios_guest_wait_answers; /* Times it got an old result */
 void xemu_ios_guest_is_waiting(void); /* for target/i386/tcg/misc_helper.c */
 
 void xemu_ios_guest_is_waiting(void)
