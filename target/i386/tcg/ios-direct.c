@@ -1674,7 +1674,7 @@ static const void *thunk_math(DC *c, double (*fn)(double))
     return start;
 }
 
-/* w16 = next pc, w17 = new control word; ends the block */
+/* w0 = next pc, w17 = new control word; ends the block */
 static const void *thunk_fldcw(DC *c)
 {
     const void *start = rx(c->p);
@@ -1683,7 +1683,7 @@ static const void *thunk_fldcw(DC *c)
     bti_j(c);
     spill(c);
     ldst_fpd(c, true);
-    stenv(c, 16, ENV(eip));
+    stenv(c, 0, ENV(eip));
     mov(c, 1, 17);
     rrr(c, ORR | X, 0, WZR, W_ENV, 0);
     call(c, direct_fldcw);
@@ -3677,7 +3677,7 @@ static void emit_insn(DC *c, const Insn *i)
     case K_FLDCW:
         load(c, T_V, &i->m, 1, false);
         mov(c, 17, T_V);
-        movi(c, 16, i->pc + i->len);
+        movi(c, 0, i->pc + i->len); /* far_branch() may need w16 */
         far_branch(c, thunk.fldcw, false);
         break;
     }
