@@ -205,6 +205,7 @@ typedef struct MtlStats {
     unsigned int drawn, no_target, no_shader, bad_vertices;
     unsigned int counted_draws, reports, report_clears, report_waits;
     unsigned int reports_immediate; /* written without a GPU wait */
+    unsigned int reports_reused; /* answered with an earlier result */
     unsigned int video_presents;    /* presents with the PVIDEO overlay */
     unsigned int video_refused;     /* overlay on but not drawable */
     unsigned int offset_draws;
@@ -219,7 +220,18 @@ typedef struct MtlReport {
     bool clear;
     uint32_t parameter;
     uint32_t segment_end; /* Covers query segments before this one */
+    uint64_t flip; /* guest_flips when the guest asked */
+    bool answered; /* The guest got an earlier result (reuse_reports) */
 } MtlReport;
+
+/* The last result written for a report the guest asks for every frame */
+typedef struct MtlPastReport {
+    uint32_t parameter;
+    uint32_t value;
+    uint64_t flip; /* guest_flips when the guest asked for it */
+    bool valid;
+} MtlPastReport;
+#define MTL_PAST_REPORTS 2 /* Games that ask for more are left alone */
 
 typedef struct MtlQueryResult {
     uint32_t segment;
@@ -254,6 +266,7 @@ struct PGRAPHMtlState {
     bool retired_wanted;
     bool frame_ahead; /* CPU may run one frame ahead of the GPU */
     bool async_reports; /* Reports are written when the GPU gets to them */
+    bool reuse_reports; /* Answer a waiting guest with the last result */
     bool late_present; /* take the drawable after the frame's GPU work */
     /* On-screen controls copied to the backend (sync_skin) */
     uint64_t skin_image_gen;
@@ -339,6 +352,9 @@ struct PGRAPHMtlState {
     unsigned int half_scale; /* The resolution scale, in half steps */
     bool new_query_needed;
     GArray *reports;       /* MtlReport, in order */
+    MtlPastReport past_reports[MTL_PAST_REPORTS];
+    unsigned int next_past_report;
+    unsigned int frame_reports, last_frame_reports; /* GET_REPORTs */
     GArray *query_results; /* MtlQueryResult, read back, in segment order */
     uint64_t zpass_count;  /* Of the results already added up */
     uint32_t *query_segments_buf;

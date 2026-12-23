@@ -496,6 +496,22 @@ static void pfifo_run_pusher(NV2AState *d)
 
 #ifdef CONFIG_IOS
 void xemu_ios_spin_wake_gpu_idle(void); /* target/i386/tcg/misc_helper.c */
+
+/*
+ * Whether the guest's CPU does nothing but wait in a loop. The renderer sets
+ * 1 to be told; the CPU thread then sets 2 and wakes the PFIFO thread.
+ */
+int xemu_ios_guest_wait_state;
+void xemu_ios_guest_is_waiting(void); /* for target/i386/tcg/misc_helper.c */
+
+void xemu_ios_guest_is_waiting(void)
+{
+    if (qatomic_cmpxchg(&xemu_ios_guest_wait_state, 1, 2) == 1) {
+        qemu_mutex_lock(&g_nv2a->pfifo.lock);
+        pfifo_kick(g_nv2a);
+        qemu_mutex_unlock(&g_nv2a->pfifo.lock);
+    }
+}
 #endif
 
 void *pfifo_thread(void *arg)

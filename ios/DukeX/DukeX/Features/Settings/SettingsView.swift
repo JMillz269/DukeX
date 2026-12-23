@@ -214,6 +214,15 @@ struct SettingsView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 
+                Toggle(isOn: $store.metalReuseReportsEnabled) {
+                    Label("Metal: Reuse Visibility Result When Stuck", systemImage: "eye.trianglebadge.exclamationmark")
+                }
+                .disabled(!store.metalAsyncReportsEnabled)
+
+                Text("On (default): when a game stops to wait for one or two visibility results a frame (Morrowind, probably for sun glare), it gets the last frame's result instead of waiting for the GPU. Needs Don't Wait for Visibility Results. Turn it off if sun glare looks wrong. Changes apply on the next launch.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
                 Toggle(isOn: $store.metalDirectShadersEnabled) {
                     Label("Metal: Direct Shaders (experimental)", systemImage: "bolt")
                 }

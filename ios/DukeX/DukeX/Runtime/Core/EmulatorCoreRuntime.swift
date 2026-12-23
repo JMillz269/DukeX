@@ -783,6 +783,8 @@ final class EmulatorCoreRuntime: ObservableObject {
             UserDefaults.standard.object(forKey: EmulatorFileStore.metalQueriesEnabledKey) as? Bool ?? true
         let metalAsyncReports =
             UserDefaults.standard.object(forKey: EmulatorFileStore.metalAsyncReportsEnabledKey) as? Bool ?? true
+        let metalReuseReports =
+            UserDefaults.standard.object(forKey: EmulatorFileStore.metalReuseReportsEnabledKey) as? Bool ?? true
         let metalDirectShaders =
             UserDefaults.standard.bool(forKey: EmulatorFileStore.metalDirectShadersEnabledKey)
         let metalKeepDepth =
@@ -888,6 +890,7 @@ final class EmulatorCoreRuntime: ObservableObject {
             ("XEMU_IOS_METAL_FRAME_AHEAD", metalFrameAhead ? "1" : "0"),
             ("XEMU_IOS_METAL_QUERIES", metalQueries ? "1" : "0"),
             ("XEMU_IOS_METAL_ASYNC_REPORTS", metalAsyncReports ? "1" : "0"),
+            ("XEMU_IOS_METAL_REUSE_REPORTS", metalReuseReports ? "1" : "0"),
             ("XEMU_IOS_METAL_DIRECT_MSL", metalDirectShaders ? "1" : "0"),
             ("XEMU_IOS_METAL_KEEP_DEPTH", metalKeepDepth ? "1" : "0"),
             ("XEMU_IOS_METAL_DEFER_SUBMIT", metalDeferSubmit ? "1" : "0"),

@@ -173,14 +173,16 @@ static void pgraph_mtl_log_stats(PGRAPHMtlState *r)
     fprintf(stderr,
             "xemu_ios: metal: draw: drawn=%u no_target=%u no_shader=%u "
             "bad_vertices=%u cpu=%.1f%% vertex_data=%.1fMiB "
-            "counted=%u reports=%u (immediate=%u) report_clears=%u report_waits=%u "
+            "counted=%u reports=%u (immediate=%u reused=%u) report_clears=%u "
+            "report_waits=%u "
             "polygon_offset=%u cylindrical_wrap=%u kept_depth=%u "
             "kept_color=%u "
             "submits=%u\n",
             s->drawn, s->no_target, s->no_shader, s->bad_vertices,
             100.0 * s->draw_us / elapsed,
             s->vertex_bytes / (1024.0 * 1024.0), s->counted_draws,
-            s->reports, s->reports_immediate, s->report_clears,
+            s->reports, s->reports_immediate, s->reports_reused,
+            s->report_clears,
             s->report_waits, s->offset_draws,
             s->wrap_draws, s->kept_depth_draws, s->kept_color_draws,
             mtl_backend_take_submits(r->backend));
@@ -874,6 +876,80 @@ static bool queries_idle(PGRAPHMtlState *r)
     return mtl_query_free(r->backend) == MTL_MAX_QUERIES;
 }
 
+#ifdef CONFIG_IOS
+extern int xemu_ios_guest_wait_state; /* hw/xbox/nv2a/pfifo.c */
+void xemu_ios_spin_wake(void);        /* target/i386/tcg/misc_helper.c */
+#endif
+
+static MtlPastReport *find_past_report(PGRAPHMtlState *r, uint32_t parameter)
+{
+    for (int i = 0; i < MTL_PAST_REPORTS; i++) {
+        if (r->past_reports[i].valid &&
+            r->past_reports[i].parameter == parameter) {
+            return &r->past_reports[i];
+        }
+    }
+    return NULL;
+}
+
+static void note_past_report(PGRAPHMtlState *r, const MtlReport *report,
+                             uint32_t value)
+{
+    MtlPastReport *past = find_past_report(r, report->parameter);
+
+    if (!past) {
+        past = &r->past_reports[r->next_past_report++ % MTL_PAST_REPORTS];
+    }
+    *past = (MtlPastReport){ report->parameter, value, report->flip, true };
+}
+
+/*
+ * Whether every report the guest has not got yet can be answered with its
+ * result from a frame or so ago. Only for games that ask for one or two a
+ * frame: those that ask for hundreds decide with them what to draw.
+ */
+static bool can_reuse_reports(PGRAPHMtlState *r)
+{
+    unsigned int open = 0;
+
+    if (!r->reuse_reports || r->frame_reports > MTL_PAST_REPORTS ||
+        r->last_frame_reports > MTL_PAST_REPORTS) {
+        return false;
+    }
+    for (guint i = 0; i < r->reports->len; i++) {
+        const MtlReport *report = &g_array_index(r->reports, MtlReport, i);
+        if (report->clear || report->answered) {
+            continue;
+        }
+        const MtlPastReport *past = find_past_report(r, report->parameter);
+        if (!past || r->guest_flips - past->flip > 4) {
+            return false;
+        }
+        open++;
+    }
+    return open > 0;
+}
+
+/*
+ * Answer them. The real results are still counted when the GPU has them, for
+ * the next time, but no longer written: the guest may have asked again.
+ */
+static void reuse_reports(NV2AState *d)
+{
+    PGRAPHMtlState *r = d->pgraph.mtl_renderer_state;
+
+    for (guint i = 0; i < r->reports->len; i++) {
+        MtlReport *report = &g_array_index(r->reports, MtlReport, i);
+        if (!report->clear && !report->answered) {
+            pgraph_write_zpass_pixel_cnt_report(
+                d, report->parameter,
+                find_past_report(r, report->parameter)->value);
+            report->answered = true;
+            r->stats.reports_reused++;
+        }
+    }
+}
+
 /*
  * Write the queued reports whose draws the GPU has finished, in order, as the
  * hardware would: the samples counted since the last clear by the draws before
@@ -893,6 +969,7 @@ static void deliver_reports(NV2AState *d)
     const MtlQueryResult *results =
         &g_array_index(r->query_results, MtlQueryResult, 0);
     guint pos = 0, i;
+    bool wrote = false;
     for (i = 0; i < r->reports->len; i++) {
         const MtlReport *report = &g_array_index(r->reports, MtlReport, i);
         if (report->segment_end > unread) {
@@ -908,11 +985,23 @@ static void deliver_reports(NV2AState *d)
             /* The guest counts its own pixels, not the scaled ones */
             unsigned int num = d->pgraph.surface_scale_factor;
             unsigned int den = d->pgraph.surface_scale_halved ? 2 : 1;
-            pgraph_write_zpass_pixel_cnt_report(
-                d, report->parameter,
-                MIN(r->zpass_count * (den * den) / (num * num), UINT32_MAX));
+            uint32_t value =
+                MIN(r->zpass_count * (den * den) / (num * num), UINT32_MAX);
+            if (!report->answered) {
+                pgraph_write_zpass_pixel_cnt_report(d, report->parameter,
+                                                    value);
+                wrote = true;
+            }
+            note_past_report(r, report, value);
         }
     }
+#ifdef CONFIG_IOS
+    if (wrote) {
+        /* A guest waiting for it in a loop may be asleep */
+        qatomic_set(&xemu_ios_guest_wait_state, 0);
+        xemu_ios_spin_wake();
+    }
+#endif
     if (i) {
         g_array_remove_range(r->reports, 0, i);
     }
@@ -958,7 +1047,8 @@ static void reports_ready(void *opaque)
 
 static void queue_report(PGRAPHMtlState *r, bool clear, uint32_t parameter)
 {
-    MtlReport report = { clear, parameter, r->next_query_segment };
+    MtlReport report = { clear, parameter, r->next_query_segment,
+                         r->guest_flips, false };
 
     g_array_append_val(r->reports, report);
     /* Later draws count toward later reports */
@@ -1013,6 +1103,8 @@ static void pgraph_mtl_flip_stall(NV2AState *d)
     pgraph_mtl_expire_surfaces(d);
     pgraph_mtl_expire_textures(d);
 
+    r->last_frame_reports = r->frame_reports;
+    r->frame_reports = 0;
     r->guest_flips++;
     r->stats.flips++;
 #ifdef CONFIG_IOS
@@ -1030,6 +1122,11 @@ static void pgraph_mtl_get_report(NV2AState *d, uint32_t parameter)
         pgraph_write_zpass_pixel_cnt_report(d, parameter, 0);
         return;
     }
+    r->frame_reports++;
+#ifdef CONFIG_IOS
+    /* What was seen of the guest so far says nothing about this report */
+    qatomic_set(&xemu_ios_guest_wait_state, 0);
+#endif
     queue_report(r, false, parameter);
     /*
      * With no counting draw in flight the value is already known, so write
@@ -1078,6 +1175,12 @@ static void pgraph_mtl_pre_shutdown_wait(NV2AState *d)
  * everything, write the reports it may be waiting for. With async reports,
  * only hand their draws to the GPU then, and write each when it has finished
  * (reports_ready brings the thread back here).
+ *
+ * Morrowind asks once a frame whether something is visible (probably the sun,
+ * for its glare) and waits for the answer in a loop. When there is something
+ * to count, the CPU and the GPU then took turns: 31-40 fps with both about
+ * half idle (log 14c83b15). So when the guest has sent everything and still
+ * only waits, it gets the last result (reuse_reports).
  */
 static void pgraph_mtl_process_pending_reports(NV2AState *d)
 {
@@ -1090,15 +1193,21 @@ static void pgraph_mtl_process_pending_reports(NV2AState *d)
         return;
     }
     bool drained = *dma_get == *dma_put;
-    bool submit = false;
+    bool submit = false, reuse = false;
     if (r->async_reports) {
+#ifdef CONFIG_IOS
+        if (drained && can_reuse_reports(r)) {
+            /* Have the CPU thread come back here once the guest waits */
+            reuse = qatomic_cmpxchg(&xemu_ios_guest_wait_state, 0, 1) == 2;
+        }
+#endif
         const MtlReport *first = &g_array_index(r->reports, MtlReport, 0);
         const MtlReport *last =
             &g_array_index(r->reports, MtlReport, r->reports->len - 1);
         submit = drained && mtl_query_unsubmitted_segment(r->backend) <
                                 last->segment_end;
-        if (!submit && mtl_query_unfinished_segment(r->backend) <
-                           first->segment_end) {
+        if (!submit && !reuse &&
+            mtl_query_unfinished_segment(r->backend) < first->segment_end) {
             return;
         }
     } else if (!drained) {
@@ -1112,6 +1221,13 @@ static void pgraph_mtl_process_pending_reports(NV2AState *d)
             mtl_backend_flush(r->backend);
         }
         deliver_reports(d);
+        if (reuse && can_reuse_reports(r)) {
+            reuse_reports(d);
+#ifdef CONFIG_IOS
+            qatomic_set(&xemu_ios_guest_wait_state, 0);
+            xemu_ios_spin_wake();
+#endif
+        }
     } else {
         resolve_reports(d);
     }
@@ -1178,6 +1294,10 @@ static void pgraph_mtl_init(NV2AState *d, Error **errp)
     }
     fprintf(stderr, "xemu_ios: metal: occlusion reports: %s\n",
             r->async_reports ? "async" : "wait");
+    const char *reuse = getenv("XEMU_IOS_METAL_REUSE_REPORTS");
+    r->reuse_reports = r->async_reports && (!reuse || strcmp(reuse, "0"));
+    fprintf(stderr, "xemu_ios: metal: waiting for occlusion reports: %s\n",
+            r->reuse_reports ? "answered with the last result" : "wait");
     const char *depth_writeback = getenv("XEMU_IOS_DEPTH_WRITEBACK");
     r->depth_writeback = !depth_writeback || strcmp(depth_writeback, "0");
     const char *rescale = getenv("XEMU_IOS_METAL_RESCALE_LAYOUTS");

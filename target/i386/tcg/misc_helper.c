@@ -99,6 +99,8 @@ static int ios_spin_waiting;
 
 void xemu_ios_spin_wake(void);
 void xemu_ios_spin_wake_gpu_idle(void); /* hw/xbox/nv2a/pfifo.c */
+extern int xemu_ios_guest_wait_state; /* hw/xbox/nv2a/pfifo.c */
+void xemu_ios_guest_is_waiting(void);
 
 #ifdef CONFIG_IOS
 /*
@@ -459,6 +461,12 @@ void helper_ios_spin_check(CPUX86State *env, target_ulong loop_pc)
         !qatomic_read(&cs->interrupt_request)) {
         int64_t t0 = g_get_monotonic_time();
         struct timespec ts = { wait_us / 1000000, (wait_us % 1000000) * 1000 };
+
+        /* A sleep did not help, and the renderer asked to be told */
+        if (!l->idle && l->same > need &&
+            qatomic_read(&xemu_ios_guest_wait_state) == 1) {
+            xemu_ios_guest_is_waiting();
+        }
 
         pthread_mutex_lock(&ios_spin_mu);
         qatomic_set(&ios_spin_waiting, 1);
