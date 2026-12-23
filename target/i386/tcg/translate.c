@@ -41,6 +41,9 @@
 static int g_use_hard_fpu;
 /* iOS: SSE float math as host ops in the JIT (gen_hard_sse in emit.c.inc) */
 static int g_ios_hard_sse;
+#ifdef CONFIG_IOS
+bool ios_hard_fpu;
+#endif
 
 #if defined(XBOX) && defined(__x86_64__)
 #include "ui/xemu-settings.h"
@@ -256,6 +259,9 @@ typedef struct DisasContext {
     TCGOp *prev_insn_end;
 
     /* Floating point */
+#ifdef CONFIG_IOS
+    uint32_t ios_fp_key; /* x87 state, IOS_FP_*; the top is of the start */
+#endif
     bool flcr_set;     /* FPCR rounding follows the x87 control word */
     bool sse_rc_set;   /* FPCR rounding follows MXCSR (hard SSE) */
     int fpstt_delta;
@@ -2959,9 +2965,19 @@ static void gen_ios_inline_lookup(DisasContext *s, TCGLabel *slow)
     tcg_gen_ld_ptr(tb, e, offsetof(CPUJumpCache, array[0].tb));
     tcg_gen_brcondi_ptr(TCG_COND_EQ, tb, 0, slow);
 
-    /* tb->cs_base == 0, tb->cflags == curr_cflags(), tb->flags == state */
+    /* tb->cs_base == state, tb->cflags == curr_cflags(), tb->flags == state */
     tcg_gen_ld_i64(t64, tb, offsetof(TranslationBlock, cs_base));
-    tcg_gen_brcondi_i64(TCG_COND_NE, t64, 0, slow);
+    if (tcg_ios_direct) {
+        /* The rest of the key is what this block started with, or leaves */
+        TCGv_i64 key = tcg_temp_new_i64();
+
+        tcg_gen_ori_i32(t32, fpstt, s->ios_fp_key & ~IOS_FP_TOP);
+        tcg_gen_extu_i32_i64(key, t32);
+        tcg_gen_shli_i64(key, key, 32);
+        tcg_gen_brcond_i64(TCG_COND_NE, t64, key, slow);
+    } else {
+        tcg_gen_brcondi_i64(TCG_COND_NE, t64, 0, slow);
+    }
     tcg_gen_ld_i32(t32, tb, offsetof(TranslationBlock, cflags));
     tcg_gen_brcondi_i32(TCG_COND_NE, t32, s->ios_cflags, slow);
     tcg_gen_ld_i32(cur, tcg_env, offsetof(CPUX86State, hflags));
@@ -3215,7 +3231,37 @@ static void gen_sty_env_A0(DisasContext *s, int offset, bool align)
     tcg_gen_qemu_st_i128(t, a0_hi, mem_index, mop);
 }
 
+static void gen_ios_fp_key_changed(DisasContext *s);
+
 #include "emit.c.inc"
+
+#ifdef CONFIG_IOS
+/*
+ * This instruction uses fpregs[], or MMX registers, which are the same. A
+ * block's key says if they are up to date (see ios_fp_regs).
+ */
+static void gen_ios_fp_to_mem(DisasContext *s)
+{
+    if (s->ios_fp_key & IOS_FP_REGS) {
+        gen_helper_ios_fp_to_mem(tcg_env);
+        s->ios_fp_key &= ~IOS_FP_REGS;
+    }
+}
+#endif
+
+/*
+ * This instruction may change the x87 state that is part of the block's key
+ * (x86_tb_state) in a way that depends on its data: leave the block, with the
+ * next one looked up instead of linked.
+ */
+static void gen_ios_fp_key_changed(DisasContext *s)
+{
+#ifdef CONFIG_IOS
+    if (tcg_ios_direct && s->base.is_jmp == DISAS_NEXT) {
+        s->base.is_jmp = DISAS_EOB_NEXT;
+    }
+#endif
+}
 
 static void gen_x87(DisasContext *s, X86DecodedInsn *decode)
 {
@@ -3402,6 +3448,7 @@ static void gen_x87(DisasContext *s, X86DecodedInsn *decode)
         case 0x2c: /* frstor mem */
             gen_helper_frstor(tcg_env, s->A0,
                               tcg_constant_i32(s->dflag - 1));
+            gen_ios_fp_key_changed(s);
             update_fip = update_fdp = false;
             break;
         case 0x2e: /* fnsave mem */
@@ -3542,6 +3589,7 @@ static void gen_x87(DisasContext *s, X86DecodedInsn *decode)
                 break;
             case 2: /* fptan */
                 gen_helper_fptan(tcg_env);
+                gen_ios_fp_key_changed(s);
                 break;
             case 3: /* fpatan */
                 gen_helper_fpatan(tcg_env);
@@ -3574,6 +3622,7 @@ static void gen_x87(DisasContext *s, X86DecodedInsn *decode)
                 break;
             case 3: /* fsincos */
                 gen_helper_fsincos(tcg_env);
+                gen_ios_fp_key_changed(s);
                 break;
             case 5: /* fscale */
                 gen_helper_fscale(tcg_env);
@@ -4527,6 +4576,7 @@ void tcg_x86_init(void)
         const char *v = getenv("XEMU_IOS_HARD_FPU");
 
         g_use_hard_fpu = !(v && v[0] == '0');
+        ios_hard_fpu = g_use_hard_fpu;
         fprintf(stderr, "xemu_ios: x87: hard FPU (JIT) %s\n",
                 g_use_hard_fpu ? "on" : "off");
 
@@ -4563,7 +4613,8 @@ static void i386_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cpu)
     dc->ios_cflags = cpu->tcg_cflags;
     dc->ios_inline_lookup = tb_ios_inline_lookup_allowed(cpu) &&
                             !(flags & HF_CS64_MASK) &&
-                            dc->base.tb->cs_base == 0;
+                            (uint32_t)dc->base.tb->cs_base == 0;
+    dc->ios_fp_key = dc->base.tb->cs_base >> 32;
 #endif
 #ifndef CONFIG_USER_ONLY
     dc->cpl = cpl;

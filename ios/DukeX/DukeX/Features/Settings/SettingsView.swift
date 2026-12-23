@@ -21,7 +21,7 @@ struct SettingsView: View {
         }
         .disabled(!store.directPageMapEnabled)
 
-        Text("On: most of the game's integer code is translated straight into ARM code, which is about 60% shorter than the usual translation. Floating point code still goes the usual way. Needs Direct Page Map. New and off by default: turn it off if a game crashes, freezes or behaves oddly. Changes apply on the next launch.")
+        Text("On: most of the game's code, including floating point, is translated straight into ARM code, which is less than half as long as the usual translation. SSE code still goes the usual way. Needs Direct Page Map. New and off by default: turn it off if a game crashes, freezes or behaves oddly. Changes apply on the next launch.")
             .font(.footnote)
             .foregroundStyle(.secondary)
 

@@ -2135,6 +2135,7 @@ static void gen_FXRSTOR(DisasContext *s, X86DecodedInsn *decode)
         gen_helper_fxrstor(tcg_env, s->A0);
         s->sse_rc_set = false;
         s->flcr_set = false;
+        gen_ios_fp_key_changed(s);
     }
 }
 
@@ -2481,6 +2482,7 @@ static void gen_LDMXCSR(DisasContext *s, X86DecodedInsn *decode)
     tcg_gen_trunc_tl_i32(tmp, s->T0);
     gen_helper_ldmxcsr(tcg_env, tmp);
     s->sse_rc_set = false;
+    gen_ios_fp_key_changed(s);
 }
 
 static void gen_lxx_seg(DisasContext *s, X86DecodedInsn *decode, int seg)
@@ -4913,6 +4915,7 @@ static void gen_XRSTOR(DisasContext *s, X86DecodedInsn *decode)
     gen_helper_xrstor(tcg_env, s->A0, features);
     s->sse_rc_set = false;
     s->flcr_set = false;
+    gen_ios_fp_key_changed(s);
     if (s->cpuid_7_0_ebx_features & CPUID_7_0_EBX_MPX) {
         /*
          * XRSTOR is how MPX is enabled, which changes how

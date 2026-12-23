@@ -44,6 +44,9 @@ static void x86_cpu_exec_enter(CPUState *cs)
     env->df = 1 - (2 * ((env->eflags >> 10) & 1));
     CC_OP = CC_OP_EFLAGS;
     env->eflags &= ~(DF_MASK | CC_O | CC_S | CC_Z | CC_A | CC_P | CC_C);
+#ifdef CONFIG_IOS
+    ios_fp_rounding(env);
+#endif
 }
 
 static void x86_cpu_exec_exit(CPUState *cs)

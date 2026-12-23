@@ -2845,6 +2845,17 @@ static void disas_insn(DisasContext *s, CPUState *cpu)
         }
     }
 
+#ifdef CONFIG_IOS
+    if ((b >= 0xd8 && b <= 0xdf) || decode.e.special == X86_SPECIAL_MMX ||
+        decode.op[0].unit == X86_OP_MMX || decode.op[1].unit == X86_OP_MMX ||
+        decode.op[2].unit == X86_OP_MMX || decode.e.gen == gen_EMMS ||
+        decode.e.gen == gen_FXSAVE || decode.e.gen == gen_FXRSTOR ||
+        decode.e.gen == gen_XSAVE || decode.e.gen == gen_XSAVEOPT ||
+        decode.e.gen == gen_XRSTOR) {
+        gen_ios_fp_to_mem(s);
+    }
+#endif
+
     if (decode.e.special == X86_SPECIAL_MMX &&
         !(s->prefix & (PREFIX_REPZ | PREFIX_REPNZ | PREFIX_DATA))) {
         gen_enter_mmx(s);

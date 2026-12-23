@@ -11,6 +11,9 @@
 #include "system/kvm.h"
 #include "system/kvm_xen.h"
 #include "system/tcg.h"
+#ifdef CONFIG_IOS
+#include "tcg/helper-tcg.h"
+#endif
 
 #include "qemu/error-report.h"
 
@@ -230,6 +233,9 @@ static int cpu_pre_save(void *opaque)
     }
 
     env->fpregs_format_vmstate = 0;
+#ifdef CONFIG_IOS
+    ios_fp_to_mem(env);
+#endif
 
     /*
      * Real mode guest segments register DPL should be zero.
@@ -381,6 +387,9 @@ static int cpu_post_load(void *opaque, int version_id)
         env->exception_injected = 1;
     }
 
+#ifdef CONFIG_IOS
+    env->ios_fp_regs = 0; /* fpregs[] was loaded */
+#endif
     env->fpstt = (env->fpus_vmstate >> 11) & 7;
     env->fpus = env->fpus_vmstate & ~0x3800;
     env->fptag_vmstate ^= 0xff;

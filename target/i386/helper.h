@@ -57,6 +57,7 @@ DEF_HELPER_2(sysret, void, env, int)
 DEF_HELPER_FLAGS_1(pause, TCG_CALL_NO_WG, noreturn, env)
 DEF_HELPER_2(ios_spin_check, void, env, tl)
 #ifdef CONFIG_IOS
+DEF_HELPER_1(ios_fp_to_mem, void, env)
 DEF_HELPER_FLAGS_2(ios_lookup_tb_ptr, TCG_CALL_NO_WG_SE, cptr, env, i32)
 #endif
 DEF_HELPER_FLAGS_3(raise_interrupt, TCG_CALL_NO_WG, noreturn, env, int, int)

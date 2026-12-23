@@ -1308,6 +1308,64 @@ static void set_x86_rounding_mode(unsigned mode, float_status *status)
     set_float_rounding_mode(x86_round_mode[mode], status);
 }
 
+#ifdef CONFIG_IOS
+void ios_fp_to_mem(CPUX86State *env)
+{
+    bool is_double = env->hflags & HF_FPU_PC_MASK;
+    float_status st = env->fp_status;
+
+    if (!env->ios_fp_regs) {
+        return;
+    }
+    for (int i = 0; i < 8; i++) {
+        if (!env->fptags[i]) {
+            env->fpregs[i].d = is_double ?
+                float64_to_floatx80(env->ios_fpd[i], &st) :
+                float32_to_floatx80((uint32_t)env->ios_fpd[i], &st);
+        }
+    }
+    env->ios_fp_regs = 0;
+}
+
+void helper_ios_fp_to_mem(CPUX86State *env)
+{
+    ios_fp_to_mem(env);
+}
+
+void ios_fp_to_regs(CPUX86State *env)
+{
+    bool is_double = env->hflags & HF_FPU_PC_MASK;
+    float_status st = env->fp_status;
+
+    if (env->ios_fp_regs) {
+        return;
+    }
+    for (int i = 0; i < 8; i++) {
+        if (!env->fptags[i]) {
+            /* TCG's code gets a float through double as well */
+            float64 d = floatx80_to_float64(env->fpregs[i].d, &st);
+
+            env->ios_fpd[i] = is_double ? d : float64_to_float32(d, &st);
+        }
+    }
+    env->ios_fp_regs = 1;
+}
+
+void ios_fp_rounding(CPUX86State *env)
+{
+#ifdef __aarch64__
+    if (tcg_ios_direct && !(ios_fp_key(env) & (IOS_FP_RC | IOS_FP_SSE_RC))) {
+        uint64_t fpcr;
+
+        asm volatile("mrs %0, fpcr" : "=r"(fpcr));
+        if (fpcr & (3 << 22)) {
+            asm volatile("msr fpcr, %0" : : "r"(fpcr & ~(uint64_t)(3 << 22)));
+        }
+    }
+#endif
+}
+#endif
+
 void update_fp_status(CPUX86State *env)
 {
     int rnd_mode;
@@ -1330,6 +1388,9 @@ void update_fp_status(CPUX86State *env)
         break;
     }
     set_floatx80_rounding_precision(rnd_prec, &env->fp_status);
+#ifdef CONFIG_IOS
+    ios_fp_rounding(env);
+#endif
 }
 #endif
 
@@ -3808,6 +3869,9 @@ void update_mxcsr_status(CPUX86State *env)
 
     /* set flush to zero */
     set_flush_to_zero((mxcsr & SSE_FZ) ? 1 : 0, &env->sse_status);
+#ifdef CONFIG_IOS
+    ios_fp_rounding(env);
+#endif
 }
 
 void update_mxcsr_from_sse_status(CPUX86State *env)

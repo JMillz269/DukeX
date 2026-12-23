@@ -17,8 +17,18 @@
  *   w20-w27  EAX ECX EDX EBX ESP EBP ESI EDI
  *   w9-w11   cc_dst, cc_src, cc_op
  *   x12      page map for writes, x15 lookup cache
+ *   d8-d15   fpregs[0] to [7], see below
  *   x13 x14  host addresses of the shared checks
  *   others   temporary; x16 x17 x30 also in the shared code
+ *
+ * x87: registers are double, or float if the control word asks for single
+ * precision, as in TCG's code (ops_fpu.h). The difference is that they stay so
+ * in between (ios_fp_regs in cpu.h), where TCG converts them from and to the 80
+ * bits in env in each block. Blocks are told apart by the x87 state they start
+ * with (x86_tb_state), so which one is ST(0) is known here. A block with x87
+ * code always has two copies. In the first one, changes to fpstt and fptags[]
+ * are only stored at the end, or on the way to the second one. The address of
+ * the last x87 instruction and its operand (FIP, FDP) are not kept.
  *
  * Whatever can fault or look at the guest goes through shared code that stores
  * the registers to env first. An instruction changes guest state only after
@@ -27,6 +37,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "qemu/osdep.h"
+#include <math.h>
 
 #if defined(CONFIG_IOS) && defined(__aarch64__)
 #include "qemu/cacheflush.h"
@@ -79,6 +90,13 @@ enum {
     K_LEAVE,
     K_SETCC,
     K_CMOV,
+    K_DIV,
+    K_CLD,
+    K_SFENCE,
+    K_EMMS,
+    K_FWAIT,
+    K_FNSTSW,
+    K_FP,
     /* The rest end the block */
     K_JCC,
     K_JMP,
@@ -86,11 +104,36 @@ enum {
     K_RET,
     K_JMPI,
     K_CALLI,
+    K_FLDCW,
 };
 
 enum { ALU_ADD, ALU_OR, ALU_ADC, ALU_SBB, ALU_AND, ALU_SUB, ALU_XOR, ALU_CMP };
 enum { SH_SHL = 4, SH_SHR = 5, SH_SAR = 7 };
 enum { O_NONE, O_REG, O_MEM, O_IMM };
+/* K_FP */
+enum {
+    F_LD, /* push memory */
+    F_ST, /* store ST0 */
+    F_LDST, /* push ST(st) */
+    F_STST, /* ST(st) = ST0 */
+    F_XCH,
+    F_OP, /* ST0 = ST0 fop ST(st) or memory */
+    F_OPR, /* ST(st) = ST(st) fop ST0 */
+    F_COM, /* ST0 with ST(st) or memory */
+    F_TST,
+    F_CHS,
+    F_ABS,
+    F_SQRT,
+    F_RNDINT,
+    F_CONST,
+    F_FREE,
+    F_STCW,
+    F_CLEX,
+    F_COMI, /* the same as F_COM, but sets flags */
+    F_CMOV, /* ST0 = ST(st) if cond */
+    F_SIN,
+    F_COS,
+};
 
 /* Flags as the liveness pass sees them: carry, and all others */
 #define FC 1
@@ -106,12 +149,15 @@ typedef struct Mem {
 
 typedef struct Insn {
     uint32_t pc;
-    uint8_t len, kind, op, sz; /* sz: 0 = 8, 1 = 16, 2 = 32 bits */
+    uint8_t len, kind, op, sz; /* sz: 0 = 8, 1 = 16, 2 = 32, 3 = 64 bits */
     uint8_t d, s; /* what the operands are (O_*) */
     uint8_t dr, sr; /* their registers */
     uint8_t cond;
     bool by_cl, sign;
     uint8_t ssz; /* source size of MOVX */
+    /* K_FP: arithmetic as in opcode bits 3-5, register, pops after it */
+    uint8_t fop, st, pops;
+    bool isint; /* the memory operand is an integer */
     uint32_t imm, target;
     Mem m;
     /* From the liveness pass */
@@ -119,6 +165,10 @@ typedef struct Insn {
     bool fused; /* takes its condition from NZCV */
     bool nzcv; /* has to leave NZCV for a fused one */
     bool need_c; /* ... which looks at the carry */
+    bool need_s; /* ... or at the sign */
+    bool parity; /* Z has to be the parity instead */
+    bool quiet; /* leaves the NZCV of the fcmp before it */
+    uint8_t after_fcmp; /* fused with that one: ARM condition + 1 */
 } Insn;
 
 typedef struct Reader {
@@ -191,11 +241,183 @@ static int modrm(Reader *r, Insn *i, uint8_t *t, uint8_t *reg)
     return b >> 3 & 7;
 }
 
+/* x87, @b is 0xd8 to 0xdf */
+static bool decode_fp(Reader *r, Insn *i, int b)
+{
+    uint8_t type, rm;
+    int op = (b & 7) << 3, x;
+
+    op |= modrm(r, i, &type, &rm);
+    x = op & 7;
+    i->kind = K_FP;
+    if (type == O_MEM) {
+        static const uint8_t size[4] = { 2, 2, 3, 1 };
+
+        i->sz = size[op >> 4];
+        i->isint = op >> 4 & 1;
+        i->s = O_MEM;
+        if (!(op & 8)) {
+            i->op = x == 2 || x == 3 ? F_COM : F_OP;
+            i->pops = x == 3;
+            i->fop = x;
+            return true;
+        }
+        switch (op) {
+        case 0x08:
+        case 0x18:
+        case 0x28:
+        case 0x38:
+            i->op = F_LD;
+            return true;
+        case 0x3d:
+            i->op = F_LD;
+            i->sz = 3;
+            return true;
+        case 0x0a:
+        case 0x0b:
+        case 0x1a:
+        case 0x1b:
+        case 0x2a:
+        case 0x2b:
+        case 0x3a:
+        case 0x3b:
+            i->pops = op & 1;
+            break;
+        case 0x3f:
+            i->sz = 3;
+            i->pops = 1;
+            break;
+        case 0x0d:
+            i->kind = K_FLDCW;
+            i->sz = 1;
+            return true;
+        case 0x0f:
+            i->op = F_STCW;
+            i->s = O_NONE;
+            i->d = O_MEM;
+            i->sz = 1;
+            return true;
+        case 0x2f:
+            i->kind = K_FNSTSW;
+            i->s = O_NONE;
+            i->d = O_MEM;
+            i->sz = 1;
+            return true;
+        default:
+            return false;
+        }
+        i->op = F_ST;
+        i->s = O_NONE;
+        i->d = O_MEM;
+        return true;
+    }
+
+    i->st = rm;
+    i->fop = x;
+    switch (op) {
+    case 0x00:
+    case 0x01:
+    case 0x04 ... 0x07:
+        i->op = F_OP;
+        return true;
+    case 0x30:
+    case 0x31:
+    case 0x34 ... 0x37:
+        i->pops = 1;
+        /* fall through */
+    case 0x20:
+    case 0x21:
+    case 0x24 ... 0x27:
+        i->op = F_OPR;
+        return true;
+    case 0x03:
+    case 0x23:
+    case 0x32:
+    case 0x2d: /* fucomp */
+        i->pops = 1;
+        /* fall through */
+    case 0x02:
+    case 0x22:
+    case 0x2c: /* fucom */
+        i->op = F_COM;
+        return true;
+    case 0x15: /* fucompp */
+    case 0x33: /* fcompp */
+        i->op = F_COM;
+        i->pops = 2;
+        return rm == 1;
+    case 0x08:
+        i->op = F_LDST;
+        return true;
+    case 0x09:
+    case 0x29:
+    case 0x39:
+        i->op = F_XCH;
+        return true;
+    case 0x2b:
+    case 0x0b:
+    case 0x3a:
+    case 0x3b:
+        i->pops = 1;
+        /* fall through */
+    case 0x2a:
+        i->op = F_STST;
+        return true;
+    case 0x0c:
+        i->op = rm == 0 ? F_CHS : rm == 1 ? F_ABS : F_TST;
+        return rm == 0 || rm == 1 || rm == 4;
+    case 0x0d:
+        i->op = F_CONST;
+        return rm < 7;
+    case 0x0f:
+        i->op = rm == 2 ? F_SQRT : rm == 4 ? F_RNDINT : rm == 6 ? F_SIN : F_COS;
+        return rm == 2 || rm == 4 || rm >= 6;
+    case 0x3d: /* fucomip */
+    case 0x3e: /* fcomip */
+        i->pops = 1;
+        /* fall through */
+    case 0x1d:
+    case 0x1e:
+        i->op = F_COMI;
+        return true;
+    case 0x10 ... 0x13:
+    case 0x18 ... 0x1b: {
+        static const uint8_t cond[4] = { 2, 4, 6, 10 };
+
+        i->op = F_CMOV;
+        i->cond = cond[op & 3] + (op >> 3 & 1);
+        return true;
+    }
+    case 0x1c:
+        i->op = F_CLEX;
+        return rm == 2;
+    case 0x38:
+        i->pops = 1;
+        /* fall through */
+    case 0x28:
+        i->op = F_FREE;
+        return true;
+    case 0x3c:
+        i->kind = K_FNSTSW;
+        i->d = O_REG;
+        i->dr = R_EAX;
+        i->sz = 1;
+        return rm == 0;
+    }
+    return false;
+}
+
 static bool decode_0f(Reader *r, Insn *i, int osz)
 {
     int op = rd8(r);
 
     switch (op) {
+    case 0x77:
+        i->kind = K_EMMS;
+        return osz == 2;
+    case 0xae:
+        i->kind = K_SFENCE;
+        return osz == 2 && rd8(r) == 0xf8;
     case 0x40 ... 0x4f:
         i->kind = K_CMOV;
         i->cond = op & 15;
@@ -446,6 +668,14 @@ static bool decode_one(Reader *r, Insn *i)
         i->kind = K_JMP;
         i->imm = rd8s(r);
         return osz == 2;
+    case 0xd8 ... 0xdf:
+        return osz == 2 && decode_fp(r, i, op);
+    case 0x9b:
+        i->kind = K_FWAIT;
+        return true;
+    case 0xfc:
+        i->kind = K_CLD;
+        return true;
     case 0xf6:
     case 0xf7:
         x = modrm(r, i, &i->d, &i->dr);
@@ -464,6 +694,14 @@ static bool decode_one(Reader *r, Insn *i)
             /* EDX:EAX = EAX * operand */
             i->kind = K_MULHI;
             i->sign = x == 5;
+            i->s = i->d;
+            i->sr = i->dr;
+            i->d = O_NONE;
+            return i->sz == 2;
+        case 6:
+        case 7:
+            i->kind = K_DIV;
+            i->sign = x == 7;
             i->s = i->d;
             i->sr = i->dr;
             i->d = O_NONE;
@@ -523,6 +761,8 @@ static uint8_t flags_read(const Insn *i, uint8_t live)
     case K_SETCC:
     case K_CMOV:
         return i->fused ? 0 : cond_reads(i->cond);
+    case K_FP:
+        return i->op != F_CMOV || i->fused ? 0 : cond_reads(i->cond);
     case K_ALU:
         return i->op == ALU_ADC || i->op == ALU_SBB ? FC : 0;
     case K_INC:
@@ -548,15 +788,96 @@ static uint8_t flags_written(const Insn *i)
         return FO;
     case K_SHIFT:
         return i->by_cl ? 0 : FALL;
+    case K_FP:
+        return i->op == F_COMI ? FALL : 0;
     }
     return 0;
+}
+
+/* What two numbers can be to each other, as a mask */
+#define REL_LT 1
+#define REL_EQ 2
+#define REL_GT 4
+#define REL_UO 8
+
+/* The ARM condition after fcmp that is true for just these, + 1; or 0 */
+static int fcmp_cond(int rel)
+{
+    /* EQ, NE, HS, LO, MI, PL, VS, VC, HI, LS, GE, LT, GT, LE */
+    static const uint8_t arm[14] = {
+        2, 13, 14, 1, 1, 14, 8, 7, 12, 3, 6, 9, 4, 11,
+    };
+
+    for (int i = 0; i < 14; i++) {
+        if (arm[i] == rel) {
+            return i + 1;
+        }
+    }
+    return 0;
+}
+
+/* C0, C2 and C3 for each of them, as in AH after fnstsw or in the flags */
+static int fcom_codes(int rel)
+{
+    return rel == REL_LT ? 1 : rel == REL_EQ ? 0x40 : rel == REL_GT ? 0 : 0x45;
+}
+
+/* The same for x86 condition @c on flags from fcomi */
+static int fcomi_cond(int c)
+{
+    int taken = 0;
+
+    for (int rel = REL_LT; rel <= REL_UO; rel <<= 1) {
+        int f = fcom_codes(rel);
+        bool is = (c & 14) == 2 ? f & 1 :
+                  (c & 14) == 4 ? f & 0x40 :
+                  (c & 14) == 6 ? f & 0x41 :
+                                  f & 4;
+
+        taken |= is != (c & 1) ? rel : 0;
+    }
+    return (c >= 2 && c < 8) || (c & 14) == 10 ? fcmp_cond(taken) : 0;
+}
+
+/*
+ * The same for jcc @j after fcom, fnstsw ax and test ah,imm (@j[-3] on), the
+ * usual way to compare without fcomi. So it need not go through the codes.
+ */
+static int fcom_test_cond(const Insn *j)
+{
+    const Insn *t = j - 1, *sw = j - 2, *com = j - 3;
+    int taken = 0;
+
+    if (j->kind != K_JCC || t->kind != K_TEST || t->sz || t->d != O_REG ||
+        t->dr != 4 || t->s != O_IMM || (t->imm & 0xff & ~0x45) ||
+        sw->kind != K_FNSTSW || sw->d != O_REG || com->kind != K_FP ||
+        (com->op != F_COM && com->op != F_TST) ||
+        ((j->cond & 14) != 4 && (j->cond & 14) != 10)) {
+        return 0;
+    }
+    for (int rel = REL_LT; rel <= REL_UO; rel <<= 1) {
+        int v = fcom_codes(rel) & t->imm;
+        bool is = (j->cond & 14) == 4 ? !v : !(ctpop32(v) & 1);
+
+        taken |= is != (j->cond & 1) ? rel : 0;
+    }
+    return fcmp_cond(taken);
 }
 
 /* Whether @c can use the NZCV that @p leaves */
 static bool can_fuse(const Insn *p, int c)
 {
+    if (p->kind == K_FP) {
+        return p->op == F_COMI && fcomi_cond(c);
+    }
     if ((c & 14) == 10) {
-        return false; /* parity */
+        return !p->nzcv &&
+               (p->kind == K_TEST ||
+                (p->kind == K_ALU &&
+                 (p->op == ALU_AND || p->op == ALU_OR || p->op == ALU_XOR)));
+    }
+    if (p->parity) {
+        return false;
     }
     switch (p->kind) {
     case K_TEST:
@@ -600,6 +921,7 @@ static uint8_t regs_written(const Insn *i)
     case K_XCHG:
         return d | 1 << i->sr;
     case K_MULHI:
+    case K_DIV:
         return 1 << R_EAX | 1 << R_EDX;
     case K_CDQ:
         return 1 << R_EDX;
@@ -626,7 +948,7 @@ typedef struct Region {
     int uses;
 } Region;
 
-enum { SLOW_LD, SLOW_ST, SLOW_RMW };
+enum { SLOW_LD, SLOW_ST, SLOW_RMW, SLOW_DIV, SLOW_FWAIT };
 
 typedef struct Slow {
     uint8_t what, sz, rt, ra;
@@ -635,6 +957,12 @@ typedef struct Slow {
     uint8_t insn;
     uint32_t *from, *access, *back;
 } Slow;
+
+/* fpstt, and what of the x87 state is not in env yet */
+typedef struct FpState {
+    uint8_t top, env_top;
+    uint8_t tags, tag_values; /* fptags[] to store, and what */
+} FpState;
 
 #define MAX_SLOW (MAX_INSNS * 6)
 #define CC_UNKNOWN -1
@@ -663,6 +991,14 @@ typedef struct DC {
     uint32_t *exitreq, *lookup;
     uint32_t *spin_at, *spin_back;
     bool light;
+
+    /* x87 */
+    uint32_t fp_key; /* state at the start (IOS_FP_*) */
+    bool dbl; /* registers are double, not float */
+    bool has_fp; /* any x87 instruction */
+    bool fp_regs; /* registers are in d8-d15 behind the start */
+    FpState fp; /* at this point */
+    FpState fp_at[MAX_INSNS]; /* in the first copy, before each instruction */
 } DC;
 
 static DC dc_state;
@@ -673,7 +1009,7 @@ static DC dc_state;
  */
 #define LOOKUP_BITS 12
 typedef struct LookupEntry {
-    uint64_t key; /* pc | flags << 32 */
+    uint64_t key; /* lookup_key() */
     const void *entry;
 } LookupEntry;
 static LookupEntry lookup_cache[2][1 << LOOKUP_BITS] QEMU_ALIGNED(16);
@@ -681,7 +1017,8 @@ static bool lookup_cache_used;
 
 /* Shared code, as addresses to run */
 static struct {
-    const void *ld[3], *st[3], *cc, *spin, *miss;
+    const void *ld[4], *st[4], *cc, *spin, *miss, *div, *fp_regs, *fldcw,
+        *fwait, *sin, *cos;
 } thunk;
 static bool have_thunks;
 
@@ -904,16 +1241,28 @@ static void csel(DC *c, int rd, int rn, int rm, int cond)
     w(c, 0x1a800000 | rm << 16 | cond << 12 | rn << 5 | rd);
 }
 
-/* Load or store [xn + off]; sz as in Insn, 3 for 64 bits */
+/* For @rt of the loads and stores below: a floating point register */
+#define FP(n) (32 + (n))
+
+static uint32_t ldst_op(bool store, int sz, bool sign, int rt)
+{
+    return (uint32_t)sz << 30 |
+           (store ? 0 :
+            sign  ? 3 << 22 :
+                    1 << 22) |
+           (rt >= FP(0) ? 1 << 26 : 0) | (rt & 31);
+}
+
+/* Load or store [xn + off]; sz as in Insn */
 static void ldst(DC *c, bool store, int sz, bool sign, int rt, int xn, int off)
 {
-    uint32_t op = (uint32_t)sz << 30 | (store ? 0 : sign ? 3 << 22 : 1 << 22);
+    uint32_t op = ldst_op(store, sz, sign, rt);
 
     if (off >= 0 && !(off & ((1 << sz) - 1)) && off >> sz < 0x1000) {
-        w(c, 0x39000000 | op | off >> sz << 10 | xn << 5 | rt);
+        w(c, 0x39000000 | op | off >> sz << 10 | xn << 5);
     } else {
         g_assert(off >= -256 && off < 256);
-        w(c, 0x38000000 | op | (off & 0x1ff) << 12 | xn << 5 | rt);
+        w(c, 0x38000000 | op | (off & 0x1ff) << 12 | xn << 5);
     }
 }
 
@@ -921,9 +1270,9 @@ static void ldst(DC *c, bool store, int sz, bool sign, int rt, int xn, int off)
 static void ldst_reg(DC *c, bool store, int sz, bool sign, int rt, int xn,
                      int wm)
 {
-    uint32_t op = (uint32_t)sz << 30 | (store ? 0 : sign ? 3 << 22 : 1 << 22);
+    uint32_t op = ldst_op(store, sz, sign, rt);
 
-    w(c, 0x38204800 | op | wm << 16 | xn << 5 | rt);
+    w(c, 0x38204800 | op | wm << 16 | xn << 5);
 }
 
 static void ldp(DC *c, bool x, int a, int b, int xn, int off)
@@ -946,6 +1295,49 @@ static void ldenv(DC *c, int rt, int off)
 static void stenv(DC *c, int rt, int off)
 {
     ldst(c, true, 2, false, rt, W_ENV, off);
+}
+
+/* fd = fn op fm, on double or float */
+enum {
+    FADD = 0x1e202800,
+    FSUB = 0x1e203800,
+    FMUL = 0x1e200800,
+    FDIV = 0x1e201800,
+    FCMP = 0x1e202000,
+    FCMP0 = 0x1e202008,
+    FMOV = 0x1e204000,
+    FABS = 0x1e20c000,
+    FNEG = 0x1e214000,
+    FSQRT = 0x1e21c000,
+};
+
+static void fp3(DC *c, uint32_t op, bool dbl, int fd, int fn, int fm)
+{
+    w(c, op | dbl << 22 | fm << 16 | fn << 5 | fd);
+}
+
+static void fmov(DC *c, bool dbl, int fd, int fn)
+{
+    if (fd != fn) {
+        fp3(c, FMOV, dbl, fd, fn, 0);
+    }
+}
+
+/* Float to double, or the opposite */
+static void fp_convert(DC *c, bool to_dbl, int fd, int fn)
+{
+    w(c, (to_dbl ? 0x1e22c000 : 0x1e624000) | fn << 5 | fd);
+}
+
+/* Between general and floating point registers, 32 or 64 bits */
+static void fmov_from_gen(DC *c, bool dbl, int fd, int rn)
+{
+    w(c, (dbl ? 0x9e670000 : 0x1e270000) | rn << 5 | fd);
+}
+
+static void fmov_to_gen(DC *c, bool dbl, int rd, int fn)
+{
+    w(c, (dbl ? 0x9e660000 : 0x1e260000) | fn << 5 | rd);
 }
 
 enum { B = 0x14000000, BCOND = 0x54000000, CBZX = 0xb4000000 };
@@ -1009,6 +1401,8 @@ static void bti_j(DC *c)
 /* ---- Shared code ---- */
 
 static const void *direct_lookup(CPUX86State *env);
+static uint64_t direct_fldcw(CPUX86State *env, uint32_t value);
+static G_NORETURN void direct_div_error(CPUX86State *env, uintptr_t ra);
 
 #define ENV(f) offsetof(CPUX86State, f)
 #define CPUOFF(f) ((int)offsetof(CPUState, f) - (int)sizeof(CPUState))
@@ -1018,6 +1412,8 @@ static const void *direct_lookup(CPUX86State *env);
 QEMU_BUILD_BUG_ON(ENV(regs) != 0);
 QEMU_BUILD_BUG_ON(ENV(cc_src) != ENV(cc_dst) + 4);
 QEMU_BUILD_BUG_ON(ENV(cc_op) > 252);
+QEMU_BUILD_BUG_ON(ENV(ios_fpd) + 48 > 504);
+QEMU_BUILD_BUG_ON(ENV(fptags) % 4);
 QEMU_BUILD_BUG_ON(offsetof(CPUX86State, ios_direct_lookup) !=
                   offsetof(CPUX86State, ios_direct_wmap) + 8);
 
@@ -1028,6 +1424,16 @@ static void spill(DC *c)
     }
     stp(c, false, W_DST, W_SRC, W_ENV, ENV(cc_dst));
     stenv(c, W_OP, ENV(cc_op));
+}
+
+/* The x87 registers, from or to env->ios_fpd */
+static void ldst_fpd(DC *c, bool store)
+{
+    for (int i = 0; i < 8; i += 2) {
+        w(c, (store ? 0x6d000000 : 0x6d400000) |
+                 (ENV(ios_fpd) + i * 8) / 8 << 15 | (9 + i) << 10 | W_ENV << 5 |
+                 (8 + i));
+    }
 }
 
 static void reload_cc(DC *c)
@@ -1080,12 +1486,13 @@ static const void *thunk_mem(DC *c, bool store, int sz, const void *fn)
 
     save_temps(c);
     spill(c);
+    ldst_fpd(c, true); /* the call may not return */
     /* As after a helper that may do I/O in TCG's code */
     movi(c, 1, 1);
     ldst(c, true, 0, false, 1, W_ENV, CPUOFF(neg.can_do_io));
     if (store) {
         rrr(c, ORR | X, 4, WZR, 0, 0);
-        mov(c, 2, 17);
+        rrr(c, ORR | X, 2, WZR, 17, 0);
         movi(c, 3, oi);
     } else {
         rrr(c, ORR | X, 3, WZR, 0, 0);
@@ -1161,6 +1568,7 @@ static const void *thunk_miss(DC *c)
 
     bti_j(c);
     spill(c);
+    ldst_fpd(c, true);
     stenv(c, 0, ENV(eip));
     /* add x1, x1, #sizeof(lookup_cache[0]), lsl #12 */
     w(c, 0x91400000 | sizeof(lookup_cache[0]) >> 12 << 10 | 1 << 5 | 1);
@@ -1173,6 +1581,111 @@ static const void *thunk_miss(DC *c)
     call(c, direct_lookup);
     rrr(c, ORR | X, 16, WZR, 0, 0);
     w(c, 0xd61f0000 | 16 << 5);
+    return start;
+}
+
+/* x0 = pc and flags to go on with: to the block in the first lookup table */
+static uint32_t *lookup_jump(DC *c)
+{
+    uint32_t *miss;
+
+    w(c, EOR | 1 << 22 | 10 << 10 | 0 << 16 | 0 << 5 | 1);
+    /* ubfiz x1, x1, #4, #LOOKUP_BITS */
+    w(c, 0xd3400000 | 60 << 16 | (LOOKUP_BITS - 1) << 10 | 1 << 5 | 1);
+    rrr(c, ADD | X, 1, W_LOOK, 1, 0);
+    ldp(c, true, 2, 3, 1, 0);
+    rrr(c, SUBS | X, WZR, 2, 0, 0);
+    miss = br_later(c, BCOND | NE);
+    w(c, 0xd61f0000 | 3 << 5);
+    return miss;
+}
+
+/* x0 = host pc for the exception */
+static const void *thunk_div(DC *c)
+{
+    const void *start = rx(c->p);
+
+    spill(c);
+    ldst_fpd(c, true);
+    rrr(c, ORR | X, 1, WZR, 0, 0);
+    rrr(c, ORR | X, 0, WZR, W_ENV, 0);
+    call(c, direct_div_error);
+    return start;
+}
+
+/* From fpregs[] to d8-d15, at the start of a block */
+static const void *thunk_fp_regs(DC *c)
+{
+    const void *start = rx(c->p);
+
+    stp(c, true, W_DST, W_SRC, SP, FRAME);
+    stp(c, true, W_OP, 30, SP, FRAME + 16);
+    rrr(c, ORR | X, 0, WZR, W_ENV, 0);
+    call(c, ios_fp_to_regs);
+    ldst_fpd(c, false);
+    ldp(c, true, W_DST, W_SRC, SP, FRAME);
+    ldp(c, true, W_OP, 30, SP, FRAME + 16);
+    reload_constants(c);
+    ret(c);
+    return start;
+}
+
+/* w16 = pc. If this raises an exception, env is right already. */
+static const void *thunk_fwait(DC *c)
+{
+    const void *start = rx(c->p);
+
+    save_temps(c);
+    spill(c);
+    ldst_fpd(c, true);
+    stenv(c, 16, ENV(eip));
+    rrr(c, ORR | X, 0, WZR, W_ENV, 0);
+    call(c, helper_fwait);
+    reload_cc(c);
+    reload_constants(c);
+    restore_temps(c);
+    ret(c);
+    return start;
+}
+
+/* d0 = fn(d0) */
+static const void *thunk_math(DC *c, double (*fn)(double))
+{
+    const void *start = rx(c->p);
+
+    save_temps(c);
+    stp(c, true, W_DST, W_SRC, SP, FRAME + 96);
+    ldst(c, true, 3, false, W_OP, SP, FRAME + 112);
+    call(c, fn);
+    ldp(c, true, W_DST, W_SRC, SP, FRAME + 96);
+    ldst(c, false, 3, false, W_OP, SP, FRAME + 112);
+    reload_constants(c);
+    restore_temps(c);
+    ret(c);
+    return start;
+}
+
+/* w16 = next pc, w17 = new control word; ends the block */
+static const void *thunk_fldcw(DC *c)
+{
+    const void *start = rx(c->p);
+    uint32_t *miss;
+
+    bti_j(c);
+    spill(c);
+    ldst_fpd(c, true);
+    stenv(c, 16, ENV(eip));
+    mov(c, 1, 17);
+    rrr(c, ORR | X, 0, WZR, W_ENV, 0);
+    call(c, direct_fldcw);
+    reload_cc(c);
+    reload_constants(c);
+    /* Its result has the flags */
+    ldenv(c, 1, ENV(eip));
+    rrr(c, ORR | X, 0, 0, 1, 0);
+    miss = lookup_jump(c);
+    patch(miss, c->p);
+    far_branch(c, thunk.miss, false);
     return start;
 }
 
@@ -1194,12 +1707,20 @@ void ios_direct_prepare(CPUState *cs)
     thunk.ld[0] = thunk_mem(c, false, 0, helper_ldub_mmu);
     thunk.ld[1] = thunk_mem(c, false, 1, helper_lduw_mmu);
     thunk.ld[2] = thunk_mem(c, false, 2, helper_ldul_mmu);
+    thunk.ld[3] = thunk_mem(c, false, 3, helper_ldq_mmu);
     thunk.st[0] = thunk_mem(c, true, 0, helper_stb_mmu);
     thunk.st[1] = thunk_mem(c, true, 1, helper_stw_mmu);
     thunk.st[2] = thunk_mem(c, true, 2, helper_stl_mmu);
+    thunk.st[3] = thunk_mem(c, true, 3, helper_stq_mmu);
     thunk.cc = thunk_cc(c);
     thunk.spin = thunk_spin(c);
     thunk.miss = thunk_miss(c);
+    thunk.div = thunk_div(c);
+    thunk.fp_regs = thunk_fp_regs(c);
+    thunk.fldcw = thunk_fldcw(c);
+    thunk.fwait = thunk_fwait(c);
+    thunk.sin = thunk_math(c, sin);
+    thunk.cos = thunk_math(c, cos);
     if (xemu_ios_universal_jit_needs_copy() &&
         !xemu_ios_universal_jit_copy_code((void *)rx(start), start,
                                           (char *)c->p - (char *)start)) {
@@ -1248,6 +1769,39 @@ void ios_direct_flushed(void)
     ios_direct_cache_clear();
 }
 
+/*
+ * All that tells blocks apart. The x87 state goes to bits of the flags that are
+ * 0 where direct blocks run (see ios_direct_translate).
+ */
+static uint64_t lookup_key(uint32_t pc, uint32_t flags, uint32_t fp_key)
+{
+    QEMU_BUILD_BUG_ON(HF_CPL_MASK != 3 || HF_INHIBIT_IRQ_MASK != 8 ||
+                      HF_ADDSEG_MASK != 0x40 || HF_TF_MASK != 0x100 ||
+                      HF_RF_MASK != 0x10000 || HF_VM_MASK != 0x20000);
+    flags |= (fp_key & 3) | (fp_key & 4) << 1 | (fp_key & 8) << 3 |
+             (fp_key & 0x10) << 4 | (fp_key & 0x60) << 11;
+    return pc | (uint64_t)flags << 32;
+}
+
+static uint64_t direct_fldcw(CPUX86State *env, uint32_t value)
+{
+    uint32_t flags;
+    uint64_t cs_base;
+    vaddr pc;
+
+    if ((env->fpuc ^ value) & 0x200) {
+        ios_fp_to_mem(env); /* it changes how they are kept */
+    }
+    cpu_set_fpuc(env, value);
+    x86_tb_state(env, &pc, &cs_base, &flags);
+    return lookup_key(0, flags, cs_base >> 32);
+}
+
+static void direct_div_error(CPUX86State *env, uintptr_t ra)
+{
+    raise_exception_ra(env, EXCP00_DIVZ, ra);
+}
+
 static const void *direct_lookup(CPUX86State *env)
 {
     uint32_t flags;
@@ -1261,7 +1815,7 @@ static const void *direct_lookup(CPUX86State *env)
         return tcg_code_gen_epilogue;
     }
     lookup_cache[!tb->ios_fast_off][lookup_index(pc)] =
-        (LookupEntry){ pc | (uint64_t)flags << 32,
+        (LookupEntry){ lookup_key(pc, flags, cs_base >> 32),
                        tb->tc.ptr + tb->ios_fast_off };
     lookup_cache_used = true;
     return tb->tc.ptr;
@@ -1343,13 +1897,21 @@ static Slow *check(DC *c, const Mem *m, int what, int sz, bool sign, int rt,
 {
     Slow *s = &c->slow[c->nslow++];
     bool store = what != SLOW_LD;
-    bool aligned =
-        m->base < 0 && m->index < 0 && !m->fs && !(m->disp & ((1 << sz) - 1));
+    /* Known not to run into the next page */
+    bool fits = m->base < 0 && m->index < 0 && !m->fs &&
+                (m->disp & 0xfff) <= 0x1000 - (1 << sz);
 
     lsri(c, 16, ra, TARGET_PAGE_BITS);
     /* ldr x17, [map, x16, lsl #3] */
     w(c, 0xf8607800 | 16 << 16 | (store ? W_WMAP : W_RMAP) << 5 | 17);
-    if (sz && !aligned) {
+    if (sz == 3 && !fits) {
+        /* Often not aligned: the last 8 bytes of a page need another look */
+        logici(c, AND, 16, ra, 0xff8);
+        w(c, 0x71000000 | 0xff8 << 10 | 16 << 5 | WZR);
+        /* ccmp x17, #0, #Z, ne */
+        w(c, 0xfa400800 | NE << 12 | 17 << 5 | 4);
+        s->from = br_later(c, BCOND | EQ);
+    } else if (sz && !fits) {
         logici(c, ANDS, WZR, ra, (1 << sz) - 1);
         /* ccmp x17, #0, #Z, eq */
         w(c, 0xfa400800 | EQ << 12 | 17 << 5 | 4);
@@ -1358,7 +1920,7 @@ static Slow *check(DC *c, const Mem *m, int what, int sz, bool sign, int rt,
         s->from = br_later(c, CBZX | 17);
     }
     s->what = what;
-    s->checked = aligned;
+    s->checked = fits;
     s->sz = sz;
     s->sign = sign;
     s->rt = rt;
@@ -1474,6 +2036,31 @@ static void store_rmw(DC *c, int rt, const Mem *m, int sz, int ra)
     s->insn = c->cur;
 }
 
+static bool fp_pending(const FpState *fp)
+{
+    return fp->top != fp->env_top || fp->tags;
+}
+
+/* Bring fpstt and fptags[] in env up to date. Leaves NZCV alone. */
+static void fp_commit(DC *c, FpState *fp)
+{
+    if (fp->top != fp->env_top) {
+        movi(c, T_K, fp->top);
+        stenv(c, T_K, ENV(fpstt));
+        fp->env_top = fp->top;
+    }
+    if (fp->tags & fp->tag_values) {
+        movi(c, T_K, 1);
+    }
+    for (int i = 0; i < 8; i++) {
+        if (fp->tags & 1 << i) {
+            ldst(c, true, 0, false, fp->tag_values & 1 << i ? T_K : WZR, W_ENV,
+                 ENV(fptags) + i);
+        }
+    }
+    fp->tags = 0;
+}
+
 static void slow_paths(DC *c, int first)
 {
     for (int i = first; i < c->nslow; i++) {
@@ -1483,7 +2070,7 @@ static void slow_paths(DC *c, int first)
 
         patch(s->from, c->p);
         if (sz && !s->checked) {
-            /* Not aligned, but in one page: the check was good otherwise */
+            /* Not aligned, or at the end of the page: maybe it still fits */
             uint32_t *real = br_later(c, CBZX | 17), *cross;
 
             ubfx(c, 16, s->ra, 0, 12);
@@ -1493,17 +2080,35 @@ static void slow_paths(DC *c, int first)
             patch(real, c->p);
             patch(cross, c->p);
         }
+        if (s->what == SLOW_FWAIT) {
+            movi(c, 16, c->in[s->insn].pc);
+            far_branch(c, thunk.fwait, true);
+            br_to(c, B, s->back);
+            continue;
+        }
         mov(c, 16, s->ra);
         if (s->what == SLOW_ST) {
-            mov(c, 17, s->rt);
+            if (s->rt >= FP(0)) {
+                fmov_to_gen(c, sz == 3, 17, s->rt - FP(0));
+            } else {
+                rrr(c, ORR | X, 17, WZR, s->rt, 0);
+            }
         }
         /* adr x0, just after the start of the instruction's code */
         d = c->start[s->insn] + 1 - c->p;
         w(c, 0x10000000 | (d & 0x7ffff) << 5 | 0);
+        if (s->what == SLOW_DIV) {
+            far_branch(c, thunk.div, false);
+            continue;
+        }
         far_branch(c, s->what == SLOW_ST ? thunk.st[sz] : thunk.ld[sz], true);
         if (s->what != SLOW_ST) {
-            if (s->sign) {
+            if (s->rt >= FP(0)) {
+                fmov_from_gen(c, sz == 3, s->rt - FP(0), 0);
+            } else if (s->sign) {
                 sbfx(c, s->rt, 0, 0, 8 << sz);
+            } else if (sz == 3) {
+                rrr(c, ORR | X, s->rt, WZR, 0, 0);
             } else {
                 mov(c, s->rt, 0);
             }
@@ -1518,8 +2123,24 @@ static void slow_paths(DC *c, int first)
 /* The first copy is written: its slow paths are in the second one */
 static void slow_paths_again(DC *c, int n)
 {
+    uint32_t *stub = NULL;
+
     for (int i = 0; i < n; i++) {
-        patch(c->slow[i].from, c->again[c->slow[i].insn]);
+        int k = c->slow[i].insn;
+
+        if (!fp_pending(&c->fp_at[k])) {
+            patch(c->slow[i].from, c->again[k]);
+            continue;
+        }
+        /* Those of one instruction are next to each other */
+        if (!i || c->slow[i - 1].insn != k) {
+            FpState fp = c->fp_at[k];
+
+            stub = c->p;
+            fp_commit(c, &fp);
+            br_to(c, B, c->again[k]);
+        }
+        patch(c->slow[i].from, stub);
     }
 }
 
@@ -1579,6 +2200,42 @@ static void nzcv_logic(DC *c, int r, int sz)
         r = T_X;
     }
     subsi(c, WZR, r, 0);
+}
+
+/*
+ * Z = whether an even number of the bits @mask of @r are set. Those are in the
+ * byte at bit @shift.
+ */
+static void nzcv_parity(DC *c, int r, uint32_t mask, int shift)
+{
+    int low;
+
+    mask &= 0xff << shift;
+    low = ctz32(mask | 1u << 31);
+    if (ctpop32(mask) <= 1) {
+        if (mask) {
+            logici(c, ANDS, WZR, r, mask);
+        } else {
+            subsi(c, WZR, WZR, 0);
+        }
+        return;
+    }
+    if (ctpop32(mask) == 2) {
+        int high = 31 - clz32(mask);
+
+        w(c, EOR | 1 << 22 | r << 16 | (high - low) << 10 | r << 5 | T_X);
+        logici(c, ANDS, WZR, T_X, 1 << low);
+        return;
+    }
+    if (mask != 0xff << shift) {
+        logici(c, AND, T_X, r, mask);
+        r = T_X;
+    }
+    for (int n = 4; n; n >>= 1) {
+        w(c, EOR | 1 << 22 | r << 16 | n << 10 | r << 5 | T_X);
+        r = T_X;
+    }
+    logici(c, ANDS, WZR, T_X, 1 << shift);
 }
 
 static int cc_size(int op)
@@ -1643,17 +2300,35 @@ static int condition(DC *c, const Insn *i)
     int cond = i->cond, op = c->cc;
     int sh = op < 0 ? 0 : 32 - (8 << cc_size(op));
 
+    if (i->after_fcmp) {
+        return i->after_fcmp - 1;
+    }
     if (i->fused) {
         const Insn *p = i;
 
         do {
             p--;
         } while (!p->nzcv);
+        if (p->parity) {
+            return cond & 1 ? NE : EQ;
+        }
         /* An addition leaves the x86 carry, not the opposite */
         if (p->kind == K_ALU && p->op == ALU_ADD && (cond & 14) == 2) {
             return arm[cond] ^ 1;
         }
         return arm[cond];
+    }
+    if (op == CC_OP_EFLAGS && (cond & 14) < 12) {
+        static const uint32_t bit[6] = {
+            CC_O, CC_C, CC_Z, CC_C | CC_Z, CC_S, CC_P,
+        };
+
+        logici(c, ANDS, WZR, W_SRC, bit[cond >> 1]);
+        return cond & 1 ? EQ : NE;
+    }
+    if ((cond & 14) == 10 && op >= CC_OP_LOGICB && op <= CC_OP_LOGICL) {
+        nzcv_parity(c, W_DST, 0xff, 0);
+        return cond & 1 ? NE : EQ;
     }
     if ((cond & 14) != 10) {
         if (op >= CC_OP_SUBB && op <= CC_OP_SUBL) {
@@ -1723,6 +2398,28 @@ static void emit_alu(DC *c, const Insn *i)
     int sh = 32 - (8 << sz), a, b = WZR, res, ra = -1;
     uint32_t v = i->imm;
 
+    if (i->quiet) {
+        if (i->live) {
+            logici(c, AND, W_DST, get_reg(c, i->dr, sz, T_V), v);
+            set_cc(c, CC_OP_LOGICB, sz);
+        }
+        return;
+    }
+    if (test && imm && i->d == O_REG && !i->live && !i->need_c && !i->need_s) {
+        /* Only zero or parity counts: no need to take a part out first */
+        int shift = sz == 0 && i->dr & 4 ? 8 : 0;
+
+        a = G(sz ? i->dr : i->dr & 3);
+        v = (sz == 2 ? v : v & ((1 << (8 << sz)) - 1)) << shift;
+        if (i->parity) {
+            nzcv_parity(c, a, v, shift);
+        } else if (i->nzcv && v) {
+            logici(c, ANDS, WZR, a, v);
+        } else if (i->nzcv) {
+            subsi(c, WZR, WZR, 0);
+        }
+        return;
+    }
     if (!imm) {
         b = get_src(c, i, T_B);
     }
@@ -1778,7 +2475,7 @@ static void emit_alu(DC *c, const Insn *i)
             }
             if (!imm && a == b) {
                 rd = a;
-            } else if (op == ALU_AND && i->nzcv && !i->need_c) {
+            } else if (op == ALU_AND && i->nzcv && !i->need_c && !i->parity) {
                 /* Has the right N, Z and V, but C as for a borrow */
                 if (imm) {
                     logici(c, ANDS, rd, a, v);
@@ -1790,7 +2487,9 @@ static void emit_alu(DC *c, const Insn *i)
                 rd = rd == WZR ? T_R : rd;
                 alu(c, op, rd, a, b, imm, v);
             }
-            if (i->nzcv) {
+            if (i->parity) {
+                nzcv_parity(c, rd, 0xff, 0);
+            } else if (i->nzcv) {
                 nzcv_logic(c, rd, sz);
             }
         logic_done:;
@@ -1846,7 +2545,9 @@ static void emit_alu(DC *c, const Insn *i)
                sz);
     }
     if (i->nzcv) {
-        if (logic) {
+        if (i->parity) {
+            nzcv_parity(c, res, 0xff, 0);
+        } else if (logic) {
             nzcv_logic(c, res, sz);
         } else {
             /* Again, at the top of the register, for the carry and overflow */
@@ -2145,6 +2846,357 @@ static void emit_push(DC *c, int from)
     addi(c, G(R_ESP), G(R_ESP), -4, false);
 }
 
+/* ---- x87 ---- */
+
+/* The register with ST(@n) */
+static int st(DC *c, int n)
+{
+    return 8 + ((c->fp.top + n) & 7);
+}
+
+static void fp_push(DC *c)
+{
+    c->fp.top = (c->fp.top - 1) & 7;
+    c->fp.tags |= 1 << c->fp.top;
+    c->fp.tag_values &= ~(1 << c->fp.top);
+}
+
+static void fp_free(DC *c, int n)
+{
+    int reg = (c->fp.top + n) & 7;
+
+    c->fp.tags |= 1 << reg;
+    c->fp.tag_values |= 1 << reg;
+}
+
+static void fp_pop(DC *c)
+{
+    fp_free(c, 0);
+    c->fp.top = (c->fp.top + 1) & 7;
+}
+
+/* Load the memory operand of @i into @fd, in the current precision */
+static void fp_load(DC *c, const Insn *i, int fd)
+{
+    if (i->isint) {
+        load(c, T_V, &i->m, i->sz, i->sz == 1);
+        /* scvtf from w or x */
+        w(c, (i->sz == 3 ? 0x9e220000 : 0x1e220000) | c->dbl << 22 | T_V << 5 |
+                 fd);
+    } else if ((i->sz == 3) == c->dbl) {
+        load(c, FP(fd), &i->m, i->sz, false);
+    } else {
+        load(c, FP(0), &i->m, i->sz, false);
+        fp_convert(c, c->dbl, fd, 0);
+    }
+}
+
+static void fp_store(DC *c, const Insn *i)
+{
+    int from = st(c, 0);
+
+    if (i->isint) {
+        /* fcvtns, fcvtms, fcvtps, fcvtzs: x = ST0, by rounding control */
+        static const uint32_t op[4] = {
+            0x9e200000,
+            0x9e300000,
+            0x9e280000,
+            0x9e380000,
+        };
+        int rc = (c->fp_key & IOS_FP_RC) >> IOS_FP_RC_SHIFT;
+
+        w(c, op[rc] | c->dbl << 22 | from << 5 | T_V);
+        if (i->sz == 3) {
+            /* INT64_MAX is only the result of an overflow */
+            w(c, 0xb1000400 | T_V << 5 | WZR);
+        } else {
+            /* cmp x, w, sxth or sxtw */
+            w(c, 0xeb200000 | (i->sz == 2 ? 0xc000 : 0xa000) | T_V << 16 |
+                     T_V << 5 | WZR);
+        }
+        /* fccmp: not a number? */
+        w(c, 0x1e200400 | c->dbl << 22 | from << 16 |
+                 (i->sz == 3 ? VC : EQ) << 12 | from << 5 |
+                 (i->sz == 3 ? 1 : 0));
+        /* Then or if it does not fit, the lowest number */
+        if (i->sz == 3) {
+            w(c, 0xd2f00000 | T_B); /* mov x, #1 << 63 */
+            csel(c, T_V, T_V, T_B, VC);
+            c->p[-1] |= X;
+        } else {
+            movi(c, T_B, i->sz == 2 ? 0x80000000 : 0x8000);
+            csel(c, T_V, T_V, T_B, EQ);
+        }
+        store(c, T_V, &i->m, i->sz);
+    } else if ((i->sz == 3) == c->dbl) {
+        store(c, FP(from), &i->m, i->sz);
+    } else {
+        fp_convert(c, !c->dbl, 0, from);
+        store(c, FP(0), &i->m, i->sz);
+    }
+}
+
+/* fd = ST0 fop ST(st), as in TCG's code also where only the kind of NaN counts
+ */
+static void fp_arith(DC *c, int fop, int fd, int a, int b)
+{
+    static const uint32_t op[8] = {
+        [0] = FADD, [1] = FMUL, [4] = FSUB, [5] = FSUB, [6] = FDIV, [7] = FDIV,
+    };
+
+    if (fop == 5 || fop == 7) {
+        fp3(c, op[fop], c->dbl, fd, b, a);
+    } else {
+        fp3(c, op[fop], c->dbl, fd, a, b);
+    }
+}
+
+/*
+ * T_V = C0, C2 and C3 from NZCV after fcmp, which stays: in the places they
+ * have in the upper byte of the status word, and in the flags for CF, PF, ZF.
+ */
+static void fp_codes(DC *c)
+{
+    cset(c, T_V, LT); /* less or unordered: C0 */
+    cset(c, T_B, VS); /* unordered: C2 */
+    /* equal or unordered: C3 */
+    w(c, 0x1a800400 | WZR << 16 | NE << 12 | T_B << 5 | T_R);
+    rrr(c, ORR, T_V, T_V, T_B, 2);
+    rrr(c, ORR, T_V, T_V, T_R, 6);
+}
+
+static void fp_const(DC *c, int fd, int n)
+{
+    /* 1, log2 10, log2 e, pi, log10 2, ln 2, 0, rounded to double */
+    static const uint64_t value[7] = {
+        0x3ff0000000000000,
+        0x400a934f0979a371,
+        0x3ff71547652b82fe,
+        0x400921fb54442d18,
+        0x3fd34413509f79ff,
+        0x3fe62e42fefa39ef,
+        0,
+    };
+    union {
+        uint64_t i;
+        double d;
+    } dbl = { value[n] };
+    union {
+        float f;
+        uint32_t i;
+    } single = { dbl.d };
+
+    if (n == 6) {
+        fmov_from_gen(c, c->dbl, fd, WZR);
+    } else if (n == 0) {
+        w(c, 0x1e2e1000 | c->dbl << 22 | fd); /* fmov fd, #1.0 */
+    } else if (c->dbl) {
+        movi64(c, T_K, dbl.i);
+        fmov_from_gen(c, true, fd, T_K);
+    } else {
+        movi(c, T_K, single.i);
+        fmov_from_gen(c, false, fd, T_K);
+    }
+}
+
+static void emit_fp(DC *c, const Insn *i)
+{
+    /* frintn, frintm, frintp, frintz */
+    static const uint32_t round[4] = {
+        0x1e244000,
+        0x1e254000,
+        0x1e24c000,
+        0x1e25c000,
+    };
+    int a, b;
+
+    switch (i->op) {
+    case F_LD:
+        fp_load(c, i, st(c, -1));
+        fp_push(c);
+        break;
+    case F_ST:
+        fp_store(c, i);
+        break;
+    case F_LDST:
+        fmov(c, c->dbl, st(c, -1), st(c, i->st));
+        fp_push(c);
+        break;
+    case F_STST:
+        fmov(c, c->dbl, st(c, i->st), st(c, 0));
+        break;
+    case F_XCH:
+        a = st(c, 0);
+        b = st(c, i->st);
+        if (a != b) {
+            fmov(c, c->dbl, 0, a);
+            fmov(c, c->dbl, a, b);
+            fmov(c, c->dbl, b, 0);
+        }
+        break;
+    case F_OP:
+        b = st(c, i->st);
+        if (i->s == O_MEM) {
+            b = 0;
+            fp_load(c, i, b);
+        }
+        fp_arith(c, i->fop, st(c, 0), st(c, 0), b);
+        break;
+    case F_OPR:
+        /* The opcodes for the reverse operations are swapped here */
+        a = st(c, i->st);
+        fp_arith(c, i->fop >= 4 ? i->fop ^ 1 : i->fop, a, a, st(c, 0));
+        break;
+    case F_COM:
+    case F_TST:
+        b = st(c, i->st);
+        if (i->s == O_MEM) {
+            b = 0;
+            fp_load(c, i, b);
+        }
+        fp3(c, i->op == F_TST ? FCMP0 : FCMP, c->dbl, 0, st(c, 0),
+            i->op == F_TST ? 0 : b);
+        fp_codes(c);
+        /* C1 is 0 after a compare, TOP is not kept here */
+        ldst(c, true, 0, false, T_V, W_ENV, ENV(fpus) + 1);
+        break;
+    case F_COMI:
+        fp3(c, FCMP, c->dbl, 0, st(c, 0), st(c, i->st));
+        if (i->live) {
+            fp_codes(c);
+            mov(c, W_SRC, T_V);
+            movi(c, W_DST, 0);
+            movi(c, W_OP, CC_OP_EFLAGS);
+            c->cc = CC_OP_EFLAGS;
+        }
+        break;
+    case F_CMOV:
+        a = condition(c, i);
+        /* fcsel */
+        w(c, 0x1e200c00 | c->dbl << 22 | st(c, 0) << 16 | a << 12 |
+                 st(c, i->st) << 5 | st(c, 0));
+        break;
+    case F_SIN:
+    case F_COS:
+        if (c->dbl) {
+            fmov(c, true, 0, st(c, 0));
+        } else {
+            fp_convert(c, true, 0, st(c, 0));
+        }
+        far_branch(c, i->op == F_SIN ? thunk.sin : thunk.cos, true);
+        if (c->dbl) {
+            fmov(c, true, st(c, 0), 0);
+        } else {
+            fp_convert(c, false, st(c, 0), 0);
+        }
+        /* C2 = 0: the operand was in range, as TCG says of all */
+        ldst(c, false, 0, false, T_V, W_ENV, ENV(fpus) + 1);
+        logici(c, AND, T_V, T_V, ~4);
+        ldst(c, true, 0, false, T_V, W_ENV, ENV(fpus) + 1);
+        break;
+    case F_CHS:
+        fp3(c, FNEG, c->dbl, st(c, 0), st(c, 0), 0);
+        break;
+    case F_ABS:
+        fp3(c, FABS, c->dbl, st(c, 0), st(c, 0), 0);
+        break;
+    case F_SQRT:
+        fp3(c, FSQRT, c->dbl, st(c, 0), st(c, 0), 0);
+        break;
+    case F_RNDINT:
+        fp3(c, round[(c->fp_key & IOS_FP_RC) >> IOS_FP_RC_SHIFT], c->dbl,
+            st(c, 0), st(c, 0), 0);
+        break;
+    case F_CONST:
+        fp_const(c, st(c, -1), i->st);
+        fp_push(c);
+        break;
+    case F_FREE:
+        fp_free(c, i->st);
+        break;
+    case F_STCW:
+        ldst(c, false, 1, false, T_V, W_ENV, ENV(fpuc));
+        store(c, T_V, &i->m, 1);
+        break;
+    case F_CLEX:
+        ldst(c, false, 1, false, T_V, W_ENV, ENV(fpus));
+        logici(c, AND, T_V, T_V, 0x7f00);
+        ldst(c, true, 1, false, T_V, W_ENV, ENV(fpus));
+        break;
+    }
+    for (int k = 0; k < i->pops; k++) {
+        fp_pop(c);
+    }
+}
+
+static void emit_fnstsw(DC *c, const Insn *i)
+{
+    int top = WZR;
+
+    if (i->d == O_REG && c->cur && i[-1].kind == K_FP &&
+        (i[-1].op == F_COM || i[-1].op == F_TST)) {
+        /* The upper byte was just made in T_V, except for TOP */
+        ldst(c, false, 0, false, T_X, W_ENV, ENV(fpus));
+        if (c->fp.top) {
+            logici(c, ORR, T_V, T_V, c->fp.top << 3);
+        }
+        bfi(c, G(R_EAX), T_X, 0, 8);
+        bfi(c, G(R_EAX), T_V, 8, 8);
+        return;
+    }
+    ldst(c, false, 1, false, T_V, W_ENV, ENV(fpus));
+    if (c->fp.top) {
+        top = T_B;
+        movi(c, top, c->fp.top);
+    }
+    bfi(c, T_V, top, 11, 3);
+    if (i->d == O_MEM) {
+        store(c, T_V, &i->m, 1);
+    } else {
+        set_reg(c, R_EAX, 1, T_V);
+    }
+}
+
+/* Exceptions are only reported here, and hardly ever: TCG sets none */
+static void emit_fwait(DC *c, const Insn *i)
+{
+    Slow *s = &c->slow[c->nslow++];
+
+    ldst(c, false, 0, false, T_V, W_ENV, ENV(fpus));
+    memset(s, 0, sizeof(*s));
+    s->from = br_later(c, 0x37000000 | 7 << 19 | T_V); /* tbnz: ES */
+    s->back = c->p;
+    s->what = SLOW_FWAIT;
+    s->insn = c->cur;
+}
+
+/* EDX:EAX by a 32-bit number */
+static void emit_div(DC *c, const Insn *i)
+{
+    int b = get_src(c, i, T_B);
+    Slow *s;
+
+    rrr(c, ORR | X, T_V, G(R_EAX), G(R_EDX), 32);
+    if (i->sign) {
+        w(c, 0x93407c00 | b << 5 | T_B); /* sxtw */
+        w(c, 0x9ac00c00 | T_B << 16 | T_V << 5 | T_R); /* sdiv */
+    } else {
+        mov(c, T_B, b);
+        w(c, 0x9ac00800 | T_B << 16 | T_V << 5 | T_R); /* udiv */
+    }
+    /* Exception if the result does not fit (cmp x, w, sxtw/uxtw) or b is 0 */
+    w(c, 0xeb204000 | (i->sign ? 0x8000 : 0) | T_R << 16 | T_R << 5 | WZR);
+    w(c, 0xfa400800 | EQ << 12 | T_B << 5 | 4);
+    s = &c->slow[c->nslow++];
+    memset(s, 0, sizeof(*s));
+    s->from = br_later(c, BCOND | EQ);
+    s->what = SLOW_DIV;
+    s->insn = c->cur;
+    /* msub: the rest */
+    w(c, 0x1b008000 | T_B << 16 | T_V << 10 | T_R << 5 | G(R_EDX));
+    mov(c, G(R_EAX), T_R);
+}
+
 /* ---- Leaving the block ---- */
 
 static bool chain_ok(DC *c, uint32_t target)
@@ -2152,26 +3204,27 @@ static bool chain_ok(DC *c, uint32_t target)
     return !((target ^ c->pc0) & TARGET_PAGE_MASK) || tb_ios_xpage_enabled;
 }
 
+/* The x87 state in the key of the next block */
+static uint32_t fp_key_now(DC *c)
+{
+    return (c->fp_key & (IOS_FP_RC | IOS_FP_SSE_RC)) | c->fp.top |
+           (c->fp_regs ? IOS_FP_REGS : 0);
+}
+
 /* Continue at the pc in w0 */
 static void go_lookup(DC *c)
 {
-    uint32_t *miss;
+    uint32_t *miss, key;
 
     if (c->lookup) {
         br_to(c, B, c->lookup);
         return;
     }
     c->lookup = c->p;
-    w(c, 0xf2c00000 | (c->tb->flags & 0xffff) << 5 | 0);
-    w(c, 0xf2e00000 | c->tb->flags >> 16 << 5 | 0);
-    w(c, EOR | 1 << 22 | 10 << 10 | 0 << 16 | 0 << 5 | 1);
-    /* ubfiz x1, x1, #4, #LOOKUP_BITS */
-    w(c, 0xd3400000 | 60 << 16 | (LOOKUP_BITS - 1) << 10 | 1 << 5 | 1);
-    rrr(c, ADD | X, 1, W_LOOK, 1, 0);
-    ldp(c, true, 2, 3, 1, 0);
-    rrr(c, SUBS | X, WZR, 2, 0, 0);
-    miss = br_later(c, BCOND | NE);
-    w(c, 0xd61f0000 | 3 << 5);
+    key = lookup_key(0, c->tb->flags, fp_key_now(c)) >> 32;
+    w(c, 0xf2c00000 | (key & 0xffff) << 5 | 0);
+    w(c, 0xf2e00000 | key >> 16 << 5 | 0);
+    miss = lookup_jump(c);
     patch(miss, c->p);
     far_branch(c, thunk.miss, false);
 }
@@ -2257,6 +3310,9 @@ static void exits(DC *c)
         tb->ios_fast_stub[n] = (char *)c->p - base;
         patch(c->exit_at[n], c->p);
         spill(c);
+        if (c->fp_regs) {
+            ldst_fpd(c, true);
+        }
         /* From here on the same as tcg_out_goto_tb() and tcg_out_exit_tb() */
         tb->jmp_insn_offset[n] = (char *)c->p - base;
         w(c, B);
@@ -2270,6 +3326,9 @@ static void exits(DC *c)
     }
     patch(c->exitreq, c->p);
     spill(c);
+    if (c->fp_key & IOS_FP_REGS) {
+        ldst_fpd(c, true);
+    }
     movi64(c, 0, rx_tb | TB_EXIT_REQUESTED);
     far_branch(c, tcg_ios_tb_ret_addr(), false);
 }
@@ -2497,6 +3556,30 @@ static void emit_insn(DC *c, const Insn *i)
     case K_MULHI:
         emit_mul(c, i);
         break;
+    case K_DIV:
+        emit_div(c, i);
+        break;
+    case K_CLD:
+        movi(c, T_V, 1);
+        stenv(c, T_V, ENV(df));
+        break;
+    case K_SFENCE:
+        w(c, 0xd5033abf); /* dmb ishst */
+        break;
+    case K_EMMS:
+        movi(c, T_V, 0x01010101);
+        stp(c, false, T_V, T_V, W_ENV, ENV(fptags));
+        c->fp.tags = 0;
+        break;
+    case K_FWAIT:
+        emit_fwait(c, i);
+        break;
+    case K_FNSTSW:
+        emit_fnstsw(c, i);
+        break;
+    case K_FP:
+        emit_fp(c, i);
+        break;
     case K_MOVX:
         if (i->s == O_MEM) {
             load(c, G(i->dr), &i->m, i->ssz, i->sign);
@@ -2580,16 +3663,38 @@ static void emit_insn(DC *c, const Insn *i)
         mov(c, 0, T_R);
         go_lookup(c);
         break;
+    case K_FLDCW:
+        load(c, T_V, &i->m, 1, false);
+        mov(c, 17, T_V);
+        movi(c, 16, i->pc + i->len);
+        far_branch(c, thunk.fldcw, false);
+        break;
     }
+}
+
+/* Whether @i can fault, so that env has to be right */
+static bool may_leave(const Insn *i)
+{
+    return i->s == O_MEM || i->d == O_MEM || i->kind == K_PUSH ||
+           i->kind == K_POP || i->kind == K_LEAVE || i->kind == K_DIV ||
+           i->kind == K_FWAIT;
 }
 
 static void body(DC *c, bool first)
 {
     sym_reset(c);
     c->cc = CC_UNKNOWN;
+    c->fp = (FpState){ .top = c->fp_key & IOS_FP_TOP,
+                       .env_top = c->fp_key & IOS_FP_TOP };
     for (c->cur = 0; c->cur < c->n; c->cur++) {
         const Insn *i = &c->in[c->cur];
 
+        if (i->kind >= K_JCC || (!c->hot && may_leave(i))) {
+            fp_commit(c, &c->fp);
+        }
+        if (first) {
+            c->fp_at[c->cur] = c->fp;
+        }
         c->again[c->cur] = c->p;
         if (first && c->cur) {
             c->start[c->cur] = c->p;
@@ -2602,6 +3707,7 @@ static void body(DC *c, bool first)
         }
     }
     if (c->in[c->n - 1].kind < K_JCC) {
+        fp_commit(c, &c->fp);
         go_direct(c, 0, c->next_pc);
     }
 }
@@ -2646,24 +3752,39 @@ static void find_flags(DC *c)
     for (int k = 1; k < c->n; k++) {
         Insn *i = &c->in[k], *p = i - 1;
 
-        if (i->kind != K_JCC && i->kind != K_SETCC && i->kind != K_CMOV) {
+        if (i->kind != K_JCC && i->kind != K_SETCC && i->kind != K_CMOV &&
+            !(i->kind == K_FP && i->op == F_CMOV)) {
             continue;
         }
         if (i->kind == K_CMOV && i->s == O_MEM) {
             continue; /* its load comes first and changes NZCV */
+        }
+        if (k >= 3) {
+            i->after_fcmp = fcom_test_cond(i);
+            if (i->after_fcmp) {
+                i->fused = p->quiet = true;
+                continue;
+            }
         }
         /* Look past those that change neither flags nor NZCV */
         while (p > c->in &&
                ((p->kind == K_MOV && p->d == O_REG && p->s != O_MEM) ||
                 p->kind == K_LEA || p->kind == K_NOP ||
                 (p->fused && p->d == O_REG && p->kind == K_SETCC) ||
-                (p->fused && p->kind == K_CMOV))) {
+                (p->fused && p->kind == K_CMOV) ||
+                (p->fused && p->kind == K_FP))) {
             p--;
         }
         if (can_fuse(p, i->cond)) {
             i->fused = true;
             p->nzcv = true;
             p->need_c |= cond_reads(i->cond) & FC;
+            p->need_s |= (i->cond & 14) != 4 && (i->cond & 14) != 10;
+            if (p->kind == K_FP) {
+                i->after_fcmp = fcomi_cond(i->cond);
+            } else {
+                p->parity = (i->cond & 14) == 10;
+            }
         }
     }
 
@@ -2709,6 +3830,57 @@ static void find_flags(DC *c)
     }
 }
 
+/* Whether @i works on the registers themselves */
+static bool needs_fp_regs(const Insn *i)
+{
+    return i->kind == K_FP && i->op != F_STCW && i->op != F_CLEX &&
+           i->op != F_FREE;
+}
+
+/*
+ * Whether to take @i, given the x87 state. The host only rounds to nearest in
+ * direct blocks (ios_fp_rounding). With any other rounding control, leave what
+ * may round to TCG, except where the instruction itself says how.
+ */
+static bool fp_allowed(DC *c, const Insn *i)
+{
+    bool nearest = !(c->fp_key & (IOS_FP_RC | IOS_FP_SSE_RC));
+
+    if (i->kind == K_FWAIT) {
+        return ~c->tb->flags & (HF_MP_MASK | HF_TS_MASK);
+    }
+    if (i->kind != K_FP && i->kind != K_FNSTSW && i->kind != K_EMMS &&
+        i->kind != K_FLDCW) {
+        return true;
+    }
+    if (!ios_hard_fpu || (c->tb->flags & (HF_EM_MASK | HF_TS_MASK))) {
+        return false;
+    }
+    if (nearest || !needs_fp_regs(i)) {
+        return true;
+    }
+    if (!c->fp_regs) {
+        return false; /* converting them can round */
+    }
+    switch (i->op) {
+    case F_LD:
+    case F_COM:
+        return i->s != O_MEM ||
+               (c->dbl ? !i->isint || i->sz < 3 : !i->isint && i->sz == 2);
+    case F_ST:
+        return i->isint || c->dbl == (i->sz == 3) || !c->dbl;
+    case F_CONST:
+        return i->st == 0 || i->st == 6;
+    case F_OP:
+    case F_OPR:
+    case F_SQRT:
+    case F_SIN:
+    case F_COS:
+        return false;
+    }
+    return true;
+}
+
 /* Log how many blocks this takes, and which opcodes kept it from others */
 static void count_block(const uint8_t *unknown)
 {
@@ -2751,9 +3923,9 @@ int ios_direct_translate(CPUState *cs, TranslationBlock *tb, vaddr pc,
     int left = TARGET_PAGE_SIZE - (pc & ~TARGET_PAGE_MASK), off = 0;
     int slow_from = 0;
 
-    if (!have_thunks || !tcg_ios_direct_on || !host_pc || tb->cs_base ||
-        (tb->flags & want) != want || (tb->flags & never) ||
-        (tb->cflags & ~CF_CLUSTER_MASK) ||
+    if (!have_thunks || !tcg_ios_direct_on || !host_pc ||
+        (uint32_t)tb->cs_base || (tb->flags & want) != want ||
+        (tb->flags & never) || (tb->cflags & ~CF_CLUSTER_MASK) ||
         (char *)tcg_ctx->code_gen_ptr + 2 * MAX_CODE >
             (char *)tcg_ctx->code_gen_highwater) {
         return 0;
@@ -2763,10 +3935,15 @@ int ios_direct_translate(CPUState *cs, TranslationBlock *tb, vaddr pc,
     c->pc0 = pc;
     c->code = host_pc;
     c->n = 0;
+    c->fp_key = tb->cs_base >> 32;
+    c->fp_regs = c->fp_key & IOS_FP_REGS;
+    c->dbl = tb->flags & HF_FPU_PC_MASK;
+    c->has_fp = false;
     while (c->n < MIN(MAX_INSNS, max_insns)) {
         Insn *i = &c->in[c->n];
 
-        if (!decode(c->code + off, left - off, pc + off, i)) {
+        if (!decode(c->code + off, left - off, pc + off, i) ||
+            !fp_allowed(c, i)) {
             if (c->n < MIN_INSNS) {
                 if (off < left) {
                     count_block(c->code + off);
@@ -2777,6 +3954,10 @@ int ios_direct_translate(CPUState *cs, TranslationBlock *tb, vaddr pc,
         }
         off += i->len;
         c->n++;
+        if (i->kind == K_FP || i->kind == K_FNSTSW || i->kind == K_EMMS) {
+            c->has_fp = true;
+            c->fp_regs |= needs_fp_regs(i);
+        }
         if (i->kind >= K_JCC) {
             break;
         }
@@ -2805,6 +3986,9 @@ int ios_direct_translate(CPUState *cs, TranslationBlock *tb, vaddr pc,
     }
     reload_cc(c);
     reload_constants(c);
+    if (c->fp_key & IOS_FP_REGS) {
+        ldst_fpd(c, false);
+    }
 
     /* From direct blocks */
     tb->ios_fast_off = (char *)c->p - (char *)p0;
@@ -2812,12 +3996,15 @@ int ios_direct_translate(CPUState *cs, TranslationBlock *tb, vaddr pc,
     ldst(c, false, 2, false, 0, W_ENV, CPUOFF(neg.icount_decr.u32));
     c->exitreq = br_later(c, 0x37000000 | 31 << 19 | 0); /* tbnz w0, #31 */
 
+    if (c->fp_regs && !(c->fp_key & IOS_FP_REGS)) {
+        far_branch(c, thunk.fp_regs, true);
+    }
     for (int n = 0; n < 2; n++) {
         if (c->rg[n].uses) {
             fail[n] = region_check(c, n);
         }
     }
-    c->hot = fail[0];
+    c->hot = fail[0] || c->has_fp;
     body(c, true);
     if (c->hot) {
         int nslow = c->nslow;

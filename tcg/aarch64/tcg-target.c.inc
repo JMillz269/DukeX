@@ -3556,6 +3556,10 @@ QEMU_BUILD_BUG_ON(FRAME_SIZE >= (1 << 14));
 QEMU_BUILD_BUG_ON(FRAME_SIZE - PUSH_SIZE > 0xfff);
 
 #ifdef CONFIG_IOS
+/* Where the prologue saves d8-d15, from SP */
+#define IOS_FP_SAVE_OFS \
+    (TCG_STATIC_CALL_ARGS_SIZE + CPU_TEMP_BUF_NLONGS * sizeof(long) - 8 * 8)
+
 const void *tcg_ios_tb_ret_addr(void)
 {
     return tb_ret_addr;
@@ -3588,6 +3592,20 @@ static void tcg_target_qemu_prologue(TCGContext *s)
     /* Inform TCG about how to find TCG locals with register, offset, size.  */
     tcg_set_frame(s, TCG_REG_SP, TCG_STATIC_CALL_ARGS_SIZE,
                   CPU_TEMP_BUF_NLONGS * sizeof(long));
+#ifdef CONFIG_IOS
+    if (tcg_ios_direct) {
+        /*
+         * Direct blocks keep x87 registers in d8-d15. Those belong to our
+         * caller; TCG itself never uses them. They go to the end of the locals.
+         */
+        tcg_set_frame(s, TCG_REG_SP, TCG_STATIC_CALL_ARGS_SIZE,
+                      CPU_TEMP_BUF_NLONGS * sizeof(long) - 8 * 8);
+        for (int i = 0; i < 8; i++) {
+            tcg_out32(s, 0xfd000000 | (IOS_FP_SAVE_OFS / 8 + i) << 10 |
+                         TCG_REG_SP << 5 | (8 + i)); /* str d */
+        }
+    }
+#endif
 
     if (!tcg_use_softmmu) {
         /*
@@ -3621,6 +3639,15 @@ static void tcg_target_qemu_prologue(TCGContext *s)
     /* TB epilogue */
     tb_ret_addr = tcg_splitwx_to_rx(s->code_ptr);
     tcg_out_bti(s, BTI_J);
+
+#ifdef CONFIG_IOS
+    if (tcg_ios_direct) {
+        for (int i = 0; i < 8; i++) {
+            tcg_out32(s, 0xfd400000 | (IOS_FP_SAVE_OFS / 8 + i) << 10 |
+                         TCG_REG_SP << 5 | (8 + i)); /* ldr d */
+        }
+    }
+#endif
 
     /* Remove TCG locals stack space.  */
     tcg_out_insn(s, 3401, ADDI, TCG_TYPE_I64, TCG_REG_SP, TCG_REG_SP,

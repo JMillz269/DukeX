@@ -4,7 +4,7 @@
  * TCG turns an x86 instruction into ~15 ARM ones: it keeps the guest's
  * registers in memory, checks every access and every jump on its own, and
  * goes through a target-neutral form. target/i386/tcg/ios-direct.c translates
- * blocks made of common integer instructions without TCG, and leaves all other
+ * blocks made of common integer and x87 instructions without TCG, and leaves all other
  * blocks to it. Both kinds are ordinary TranslationBlocks: found, linked,
  * interrupted and invalidated the same way.
  *

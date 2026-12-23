@@ -21,6 +21,9 @@
 #define I386_HELPER_TCG_H
 
 #include "qemu/host-utils.h"
+#ifdef CONFIG_IOS
+#include "tcg/ios-direct.h"
+#endif
 
 /* Maximum instruction code size */
 #define TARGET_MAX_INSN_SIZE 16
@@ -134,6 +137,37 @@ static inline void do_end_instruction(CPUX86State *env)
     env->eflags &= ~HF_RF_MASK;
 }
 /* The block lookup state (TCGTBCPUState) of the current instruction */
+#ifdef CONFIG_IOS
+/*
+ * With direct translation (tcg/ios-direct.h), blocks are also told apart by
+ * the x87 state they start with, in the upper half of cs_base:
+ */
+#define IOS_FP_TOP    0x07  /* fpstt */
+#define IOS_FP_REGS   0x08  /* ios_fp_regs */
+#define IOS_FP_RC     0x30  /* rounding control of the x87 control word */
+#define IOS_FP_RC_SHIFT 4
+#define IOS_FP_SSE_RC 0x40  /* MXCSR asks for other than round to nearest */
+
+static inline uint32_t ios_fp_key(CPUX86State *env)
+{
+    return (env->fpstt & 7) | (env->ios_fp_regs ? IOS_FP_REGS : 0) |
+           (env->fpuc >> 10 & 3) << IOS_FP_RC_SHIFT |
+           (env->mxcsr & 0x6000 ? IOS_FP_SSE_RC : 0);
+}
+
+/* Bring fpregs[] up to date; what uses it needs that first. */
+void ios_fp_to_mem(CPUX86State *env);
+/* The opposite */
+void ios_fp_to_regs(CPUX86State *env);
+/*
+ * Direct blocks expect the host to round to nearest if neither x87 nor SSE
+ * asks for something else. Code from TCG sets its rounding itself.
+ */
+void ios_fp_rounding(CPUX86State *env);
+/* TCG does x87 math on the host's FPU too (XEMU_IOS_HARD_FPU) */
+extern bool ios_hard_fpu;
+#endif
+
 static inline void x86_tb_state(CPUX86State *env, vaddr *pc,
                                 uint64_t *cs_base, uint32_t *flags)
 {
@@ -145,6 +179,11 @@ static inline void x86_tb_state(CPUX86State *env, vaddr *pc,
     } else {
         *cs_base = (uint32_t)env->segs[R_CS].base;
         *pc = (uint32_t)(*cs_base + env->eip);
+#ifdef CONFIG_IOS
+        if (tcg_ios_direct) {
+            *cs_base |= (uint64_t)ios_fp_key(env) << 32;
+        }
+#endif
     }
 }
 

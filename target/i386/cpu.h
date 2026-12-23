@@ -1865,6 +1865,15 @@ typedef struct CPUArchState {
     uint32_t hflags2; /* various other flags, see HF2_xxx constants. */
     uint32_t ios_spin_ctr; /* back-edge counter for idle spin detection */
 
+    /*
+     * x87 registers as code from ios-direct.c keeps them. With ios_fp_regs
+     * set, these have the values of fpregs[] that fptags[] calls valid, and
+     * fpregs[] is out of date: as double, or as float in the low half,
+     * whichever HF_FPU_PC_MASK says. See ios_fp_to_mem().
+     */
+    uint32_t ios_fp_regs;
+    uint64_t ios_fpd[8];
+
     /* segments */
     SegmentCache segs[6]; /* selector values */
     SegmentCache ldt;
