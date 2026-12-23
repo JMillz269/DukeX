@@ -85,10 +85,17 @@ typedef struct MtlDepthSurface {
 } MtlDepthSurface;
 
 /* A built shader and where its uniforms go */
+#define MTL_MAX_UNIFORM_GAPS 8
+
 typedef struct MtlGuestShader {
     MtlShader *shader; /* NULL if it could not be built */
     MtlShaderLayout layout;
     int locs[MTL_MAX_UNIFORMS];
+    /* Parts of the uniform block that copying the uniforms leaves unset */
+    struct {
+        uint32_t offset, size;
+    } gaps[MTL_MAX_UNIFORM_GAPS];
+    unsigned int num_gaps;
     bool fresh; /* Translated in this run rather than loaded from disk */
     /*
      * Set (with release order) once the fields above are final. Shaders that

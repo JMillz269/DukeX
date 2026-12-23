@@ -260,6 +260,111 @@ static int find_uniform(const MtlShaderLayout *layout, const char *name)
     return -1;
 }
 
+/*
+ * Fixed function lighting. pgraph_glsl_set_vsh_uniform_values() leaves these
+ * unset for vertex programs, which do not read them.
+ */
+static bool fixed_function_only(int uniform)
+{
+    switch (uniform) {
+    case VshUniform_lightInfiniteDirection:
+    case VshUniform_lightInfiniteHalfVector:
+    case VshUniform_lightLocalAttenuation:
+    case VshUniform_lightLocalPosition:
+    case VshUniform_ltc1:
+    case VshUniform_ltctxa:
+    case VshUniform_ltctxb:
+    case VshUniform_specularParams:
+    case VshUniform_specularParamsBack:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static void copy_uniform(uint8_t *dst, const MtlGuestShader *shader, int i,
+                         const UniformInfo *info, const uint8_t *src)
+{
+    if (shader->locs[i] < 0) {
+        return;
+    }
+
+    const MtlUniform *u = &shader->layout.uniforms[shader->locs[i]];
+    size_t vector_size = u->components * 4;
+    size_t vectors = MIN(u->vectors,
+                         info->size * info->count / vector_size);
+
+    /* Packed arrays (the vertex constants) in one copy, not per vector */
+    if (u->stride == vector_size && vectors > 1) {
+        size_t bytes = vectors * vector_size;
+        if (u->offset + bytes > shader->layout.uniform_size) {
+            bytes = u->offset < shader->layout.uniform_size ?
+                (shader->layout.uniform_size - u->offset) /
+                    vector_size * vector_size : 0;
+        }
+        memcpy(dst + u->offset, src, bytes);
+        return;
+    }
+
+    for (size_t k = 0; k < vectors; k++) {
+        size_t at = u->offset + k * u->stride;
+        if (at + vector_size > shader->layout.uniform_size) {
+            break;
+        }
+        memcpy(dst + at, src + k * vector_size, vector_size);
+    }
+}
+
+/*
+ * Note which parts of the uniform block no uniform is copied to, by copying
+ * ones into zeros. Only those have to be cleared for each draw. Gaps close to
+ * each other count as one: what lies between them is copied afterwards.
+ */
+static void find_gaps(MtlGuestShader *entry, bool fragment)
+{
+    const UniformInfo *info = fragment ? PshUniformInfo : VshUniformInfo;
+    int count = fragment ? PshUniform__COUNT : VshUniform__COUNT;
+    size_t size = entry->layout.uniform_size;
+    size_t values_size = fragment ? sizeof(PshUniformValues) :
+                                    sizeof(VshUniformValues);
+    g_autofree uint8_t *block = g_malloc0(size);
+    g_autofree uint8_t *ones = g_malloc(values_size);
+
+    memset(ones, 0xff, values_size);
+    for (int i = 0; i < count; i++) {
+        copy_uniform(block, entry, i, &info[i], ones + info[i].val_offs);
+    }
+
+    entry->num_gaps = 0;
+    for (size_t at = 0; at < size; at++) {
+        if (block[at]) {
+            continue;
+        }
+        size_t end = at + 1;
+        while (end < size && !block[end]) {
+            end++;
+        }
+        unsigned int last = entry->num_gaps - 1;
+        if (entry->num_gaps &&
+            (at - (entry->gaps[last].offset + entry->gaps[last].size) < 64 ||
+             entry->num_gaps == MTL_MAX_UNIFORM_GAPS)) {
+            entry->gaps[last].size = end - entry->gaps[last].offset;
+        } else {
+            entry->gaps[entry->num_gaps].offset = at;
+            entry->gaps[entry->num_gaps].size = end - at;
+            entry->num_gaps++;
+        }
+        at = end;
+    }
+}
+
+static void clear_gaps(uint8_t *dst, const MtlGuestShader *shader)
+{
+    for (unsigned int i = 0; i < shader->num_gaps; i++) {
+        memset(dst + shader->gaps[i].offset, 0, shader->gaps[i].size);
+    }
+}
+
 static void set_locs(MtlGuestShader *entry, bool fragment)
 {
     if (fragment) {
@@ -273,6 +378,7 @@ static void set_locs(MtlGuestShader *entry, bool fragment)
                 find_uniform(&entry->layout, VshUniformInfo[i].name);
         }
     }
+    find_gaps(entry, fragment);
 }
 
 /* Translate, compile and store on disk. Runs on either thread. */
@@ -697,55 +803,33 @@ MtlProgram *pgraph_mtl_get_program(PGRAPHState *pg)
     return program;
 }
 
-static void copy_uniforms(uint8_t *dst, const MtlGuestShader *shader,
-                          const UniformInfo *info, const void *values,
-                          int count)
-{
-    for (int i = 0; i < count; i++) {
-        if (shader->locs[i] < 0) {
-            continue;
-        }
-
-        const MtlUniform *u = &shader->layout.uniforms[shader->locs[i]];
-        const uint8_t *src = (const uint8_t *)values + info[i].val_offs;
-        size_t vector_size = u->components * 4;
-        size_t vectors = MIN(u->vectors,
-                             info[i].size * info[i].count / vector_size);
-
-        /* Packed arrays (the vertex constants) in one copy, not per vector */
-        if (u->stride == vector_size && vectors > 1) {
-            size_t bytes = vectors * vector_size;
-            if (u->offset + bytes > shader->layout.uniform_size) {
-                bytes = u->offset < shader->layout.uniform_size ?
-                    (shader->layout.uniform_size - u->offset) /
-                        vector_size * vector_size : 0;
-            }
-            memcpy(dst + u->offset, src, bytes);
-            continue;
-        }
-
-        for (size_t k = 0; k < vectors; k++) {
-            size_t at = u->offset + k * u->stride;
-            if (at + vector_size > shader->layout.uniform_size) {
-                break;
-            }
-            memcpy(dst + at, src + k * vector_size, vector_size);
-        }
-    }
-}
-
 /* Each buffer must hold its shader's uniform_size bytes. */
 void pgraph_mtl_write_uniforms(PGRAPHState *pg, const MtlProgram *program,
                                unsigned int target_half_scale,
                                uint8_t *vertex, uint8_t *fragment)
 {
     if (program->vsh->layout.uniform_size) {
+        const VshState *state = &program->state.vsh;
+        const uint8_t *constants = (const uint8_t *)pg->vsh_constants;
         VshUniformValues values;
-        pgraph_glsl_set_vsh_uniform_values(pg, &program->state.vsh,
-                                           program->vsh->locs, &values);
-        memset(vertex, 0, program->vsh->layout.uniform_size);
-        copy_uniforms(vertex, program->vsh, VshUniformInfo, &values,
-                      VshUniform__COUNT);
+        VshUniformLocs locs;
+
+        /* The constants are most of the block: copy them only once, below */
+        memcpy(locs, program->vsh->locs, sizeof(locs));
+        locs[VshUniform_c] = -1;
+        pgraph_glsl_set_vsh_uniform_values(pg, state, locs, &values);
+
+        clear_gaps(vertex, program->vsh);
+        for (int i = 0; i < VshUniform__COUNT; i++) {
+            const UniformInfo *info = &VshUniformInfo[i];
+
+            if (!state->is_fixed_function && fixed_function_only(i)) {
+                continue;
+            }
+            copy_uniform(vertex, program->vsh, i, info,
+                         i == VshUniform_c ? constants :
+                             (const uint8_t *)&values + info->val_offs);
+        }
     }
 
     if (program->psh->layout.uniform_size) {
@@ -767,8 +851,11 @@ void pgraph_mtl_write_uniforms(PGRAPHState *pg, const MtlProgram *program,
             values.surfaceScale[0][0] *= ratio;
             values.surfaceScale[0][1] *= ratio;
         }
-        memset(fragment, 0, program->psh->layout.uniform_size);
-        copy_uniforms(fragment, program->psh, PshUniformInfo, &values,
-                      PshUniform__COUNT);
+        clear_gaps(fragment, program->psh);
+        for (int i = 0; i < PshUniform__COUNT; i++) {
+            copy_uniform(fragment, program->psh, i, &PshUniformInfo[i],
+                         (const uint8_t *)&values +
+                             PshUniformInfo[i].val_offs);
+        }
     }
 }
