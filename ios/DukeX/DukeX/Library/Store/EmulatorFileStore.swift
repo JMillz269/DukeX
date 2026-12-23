@@ -689,7 +689,7 @@ final class EmulatorFileStore: ObservableObject {
         lightBarriersEnabled = UserDefaults.standard.object(forKey: Self.lightBarriersEnabledKey) as? Bool ?? true
         pageMapCompareEnabled = UserDefaults.standard.object(forKey: Self.pageMapCompareEnabledKey) as? Bool ?? false
         lightBarriersCompareEnabled = UserDefaults.standard.object(forKey: Self.lightBarriersCompareEnabledKey) as? Bool ?? false
-        directTranslationEnabled = UserDefaults.standard.object(forKey: Self.directTranslationEnabledKey) as? Bool ?? false
+        directTranslationEnabled = UserDefaults.standard.object(forKey: Self.directTranslationEnabledKey) as? Bool ?? true
         directTranslationCompareEnabled = UserDefaults.standard.object(forKey: Self.directTranslationCompareEnabledKey) as? Bool ?? false
         hardFPUEnabled = UserDefaults.standard.object(forKey: Self.hardFPUEnabledKey) as? Bool ?? true
         hardSSEEnabled = UserDefaults.standard.object(forKey: Self.hardSSEEnabledKey) as? Bool ?? true

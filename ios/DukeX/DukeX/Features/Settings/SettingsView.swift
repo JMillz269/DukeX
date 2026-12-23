@@ -17,11 +17,11 @@ struct SettingsView: View {
     @ViewBuilder
     private var directTranslationSettings: some View {
         Toggle(isOn: $store.directTranslationEnabled) {
-            Label("CPU: Direct Translation (Experimental)", systemImage: "bolt")
+            Label("CPU: Direct Translation", systemImage: "bolt")
         }
         .disabled(!store.directPageMapEnabled)
 
-        Text("On: most of the game's code, including floating point, is translated straight into ARM code, which is less than half as long as the usual translation. SSE code still goes the usual way. Needs Direct Page Map. New and off by default: turn it off if a game crashes, freezes or behaves oddly. Changes apply on the next launch.")
+        Text("On (default): most of the game's code, including floating point, is translated straight into ARM code, which is less than half as long as the usual translation. SSE code still goes the usual way. Needs Direct Page Map. Turn it off if a game crashes, freezes or behaves oddly. Changes apply on the next launch.")
             .font(.footnote)
             .foregroundStyle(.secondary)
 

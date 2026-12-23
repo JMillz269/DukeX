@@ -852,7 +852,7 @@ final class EmulatorCoreRuntime: ObservableObject {
         let lightBarriersCompare =
             UserDefaults.standard.object(forKey: EmulatorFileStore.lightBarriersCompareEnabledKey) as? Bool ?? false
         let directTranslation =
-            UserDefaults.standard.object(forKey: EmulatorFileStore.directTranslationEnabledKey) as? Bool ?? false
+            UserDefaults.standard.object(forKey: EmulatorFileStore.directTranslationEnabledKey) as? Bool ?? true
         let directTranslationCompare =
             UserDefaults.standard.object(forKey: EmulatorFileStore.directTranslationCompareEnabledKey) as? Bool ?? false
         let directTranslationMode: String = directTranslationCompare ? "2" : (directTranslation ? "1" : "0")
