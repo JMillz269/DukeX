@@ -481,6 +481,24 @@ struct SettingsView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 
+                Toggle(isOn: $store.directTranslationEnabled) {
+                    Label("CPU: Direct Translation (Experimental)", systemImage: "bolt")
+                }
+                .disabled(!store.directPageMapEnabled)
+
+                Text("On: most of the game's integer code is translated straight into ARM code, which is about 60% shorter than the usual translation. Floating point code still goes the usual way. Needs Direct Page Map. New and off by default: turn it off if a game crashes, freezes or behaves oddly. Changes apply on the next launch.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
+                Toggle(isOn: $store.directTranslationCompareEnabled) {
+                    Label("CPU: Compare Direct Translation (Test)", systemImage: "arrow.left.arrow.right")
+                }
+                .disabled(!store.directPageMapEnabled || store.pageMapCompareEnabled || store.lightBarriersCompareEnabled)
+
+                Text("On: switches direct translation on and off every 10 seconds and writes the result to the log, whatever the setting above says. Expect a short hitch at each switch. Stand still in a slow spot for a few minutes, then turn this off again. Changes apply on the next launch.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
                 Toggle(isOn: $store.gpuMipTargetsEnabled) {
                     Label("GPU: Mipmaps From Render Targets", systemImage: "square.stack.3d.down.right")
                 }

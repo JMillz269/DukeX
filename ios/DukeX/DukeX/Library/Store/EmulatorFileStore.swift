@@ -315,6 +315,16 @@ final class EmulatorFileStore: ObservableObject {
             UserDefaults.standard.set(lightBarriersEnabled, forKey: Self.lightBarriersEnabledKey)
         }
     }
+    @Published var directTranslationEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(directTranslationEnabled, forKey: Self.directTranslationEnabledKey)
+        }
+    }
+    @Published var directTranslationCompareEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(directTranslationCompareEnabled, forKey: Self.directTranslationCompareEnabledKey)
+        }
+    }
     @Published var gpuMipTargetsEnabled: Bool {
         didSet {
             UserDefaults.standard.set(gpuMipTargetsEnabled, forKey: Self.gpuMipTargetsEnabledKey)
@@ -470,6 +480,8 @@ final class EmulatorFileStore: ObservableObject {
     static let lightBarriersEnabledKey = "DukeXLightBarriersEnabled"
     static let pageMapCompareEnabledKey = "DukeXPageMapCompareEnabled"
     static let lightBarriersCompareEnabledKey = "DukeXLightBarriersCompareEnabled"
+    static let directTranslationEnabledKey = "DukeXDirectTranslationEnabled"
+    static let directTranslationCompareEnabledKey = "DukeXDirectTranslationCompareEnabled"
     static let hardFPUEnabledKey = "DukeXHardFPUEnabled"
     static let hardSSEEnabledKey = "DukeXHardSSEEnabled"
     static let metalQueriesEnabledKey = "DukeXMetalQueriesEnabled"
@@ -677,6 +689,8 @@ final class EmulatorFileStore: ObservableObject {
         lightBarriersEnabled = UserDefaults.standard.object(forKey: Self.lightBarriersEnabledKey) as? Bool ?? true
         pageMapCompareEnabled = UserDefaults.standard.object(forKey: Self.pageMapCompareEnabledKey) as? Bool ?? false
         lightBarriersCompareEnabled = UserDefaults.standard.object(forKey: Self.lightBarriersCompareEnabledKey) as? Bool ?? false
+        directTranslationEnabled = UserDefaults.standard.object(forKey: Self.directTranslationEnabledKey) as? Bool ?? false
+        directTranslationCompareEnabled = UserDefaults.standard.object(forKey: Self.directTranslationCompareEnabledKey) as? Bool ?? false
         hardFPUEnabled = UserDefaults.standard.object(forKey: Self.hardFPUEnabledKey) as? Bool ?? true
         hardSSEEnabled = UserDefaults.standard.object(forKey: Self.hardSSEEnabledKey) as? Bool ?? true
         metalQueriesEnabled = UserDefaults.standard.object(forKey: Self.metalQueriesEnabledKey) as? Bool ?? true
