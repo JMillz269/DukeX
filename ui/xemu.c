@@ -1409,6 +1409,32 @@ static void vblank_timer_callback(void *opaque)
     timer_mod_ns(vblank_timer, now + vblank_interval_ns);
 }
 
+#ifdef CONFIG_IOS
+/*
+ * Sleep until a time of QEMU_CLOCK_REALTIME. SDL_DelayPrecise sleeps 1 ms at
+ * a time (~16 wake-ups per vblank) and spins for the rest. iOS may end a sleep
+ * late by an eighth of its length, up to ~1 ms, so sleep to a little before
+ * the deadline, then for the short rest: ~0.1 ms late, two wake-ups.
+ */
+static void ios_sleep_until(int64_t deadline_ns)
+{
+    const int64_t margin_ns = 1250000;
+
+    for (;;) {
+        int64_t left = deadline_ns - qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+        if (left <= 0) {
+            return;
+        }
+        if (left > 2 * margin_ns) {
+            left -= margin_ns;
+        }
+        struct timespec ts = { left / NANOSECONDS_PER_SECOND,
+                               left % NANOSECONDS_PER_SECOND };
+        nanosleep(&ts, NULL);
+    }
+}
+#endif
+
 static void *vblank_timer_thread(void *opaque)
 {
     struct xemu_console *scon = (struct xemu_console *)opaque;
@@ -1429,7 +1455,11 @@ static void *vblank_timer_thread(void *opaque)
         // Wait until deadline
         int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
         if (now < next_vblank) {
+#ifdef CONFIG_IOS
+            ios_sleep_until(next_vblank);
+#else
             SDL_DelayPrecise(next_vblank - now);
+#endif
         } else if (now > next_vblank + vblank_interval_ns) {
             // We've fallen behind by more than one frame, reset to avoid
             // rapid-fire catch-up
