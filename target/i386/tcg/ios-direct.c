@@ -1275,16 +1275,25 @@ static void ldst_reg(DC *c, bool store, int sz, bool sign, int rt, int xn,
     w(c, 0x38204800 | op | wm << 16 | xn << 5);
 }
 
+/* The offset field of ldp and stp, which reaches less far than ldst() */
+static uint32_t pair_off(bool x, int off)
+{
+    int n = off / (x ? 8 : 4);
+
+    g_assert(off % (x ? 8 : 4) == 0 && n >= -64 && n < 64);
+    return (n & 0x7f) << 15;
+}
+
 static void ldp(DC *c, bool x, int a, int b, int xn, int off)
 {
-    w(c, (x ? 0xa9400000 : 0x29400000) | (off / (x ? 8 : 4) & 0x7f) << 15 |
-             b << 10 | xn << 5 | a);
+    w(c, (x ? 0xa9400000 : 0x29400000) | pair_off(x, off) | b << 10 | xn << 5 |
+             a);
 }
 
 static void stp(DC *c, bool x, int a, int b, int xn, int off)
 {
-    w(c, (x ? 0xa9000000 : 0x29000000) | (off / (x ? 8 : 4) & 0x7f) << 15 |
-             b << 10 | xn << 5 | a);
+    w(c, (x ? 0xa9000000 : 0x29000000) | pair_off(x, off) | b << 10 | xn << 5 |
+             a);
 }
 
 static void ldenv(DC *c, int rt, int off)
@@ -3568,7 +3577,9 @@ static void emit_insn(DC *c, const Insn *i)
         break;
     case K_EMMS:
         movi(c, T_V, 0x01010101);
-        stp(c, false, T_V, T_V, W_ENV, ENV(fptags));
+        /* Too far from env for stp */
+        stenv(c, T_V, ENV(fptags));
+        stenv(c, T_V, ENV(fptags) + 4);
         c->fp.tags = 0;
         break;
     case K_FWAIT:
