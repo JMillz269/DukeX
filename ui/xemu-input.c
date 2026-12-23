@@ -79,6 +79,18 @@ void xemu_ios_input_diagnostic_log(const char *fmt, ...)
     }
 }
 
+/* Every stick movement and poll, ~80 lines a second (XEMU_IOS_INPUT_LOG=1) */
+bool xemu_ios_input_log_all(void)
+{
+    static int cached = -1;
+
+    if (cached < 0) {
+        const char *v = getenv("XEMU_IOS_INPUT_LOG");
+        cached = v && v[0] == '1';
+    }
+    return cached;
+}
+
 void xemu_ios_set_input_diagnostic_callback(XemuIOSInputDiagnosticCallback callback)
 {
     s_ios_input_diagnostic_callback = callback;
@@ -420,6 +432,12 @@ void xemu_ios_set_touch_controller_state(int active,
         s_ios_last_logged_axis[CONTROLLER_AXIS_LSTICK_Y] != left_y ||
         s_ios_last_logged_axis[CONTROLLER_AXIS_RSTICK_X] != right_x ||
         s_ios_last_logged_axis[CONTROLLER_AXIS_RSTICK_Y] != right_y;
+
+    /* A moving stick changes up to 60 times a second: log only the rest */
+    if (changed && !xemu_ios_input_log_all()) {
+        changed = s_ios_last_logged_active != (active ? 1 : 0) ||
+                  s_ios_last_logged_buttons != buttons;
+    }
 
     if (changed) {
         s_ios_last_logged_active = active ? 1 : 0;
@@ -1031,7 +1049,8 @@ static void xemu_input_update_ios_touch_controller_state(ControllerState *state)
         state->axis[CONTROLLER_AXIS_RSTICK_X] ||
         state->axis[CONTROLLER_AXIS_RSTICK_Y];
     int64_t now = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
-    if (has_signal && now - s_ios_last_touch_update_log_us >= 50000) {
+    if (has_signal && xemu_ios_input_log_all() &&
+        now - s_ios_last_touch_update_log_us >= 50000) {
         s_ios_last_touch_update_log_us = now;
         xemu_ios_input_diagnostic_log(
             "touch_update bound=%d buttons=0x%x lt=%d rt=%d lx=%d ly=%d rx=%d ry=%d",

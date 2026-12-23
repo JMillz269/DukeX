@@ -117,7 +117,8 @@ void update_input(USBXIDGamepadState *s)
             state->axis[CONTROLLER_AXIS_RSTICK_Y];
 
         s_ios_xid_poll_log_counter++;
-        if (has_signal && s_ios_xid_poll_log_counter % 4 == 1) {
+        if (has_signal && xemu_ios_input_log_all() &&
+            s_ios_xid_poll_log_counter % 4 == 1) {
             xemu_ios_input_diagnostic_log(
                 "xid_poll port=%d buttons=0x%x wButtons=0x%x lt=%u rt=%u lx=%d ly=%d rx=%d ry=%d",
                 s->device_index + 1,

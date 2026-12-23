@@ -152,6 +152,7 @@ typedef void (*XemuIOSInputDiagnosticCallback)(const char *message);
 
 void xemu_ios_set_input_diagnostic_callback(XemuIOSInputDiagnosticCallback callback);
 void xemu_ios_input_diagnostic_log(const char *fmt, ...);
+bool xemu_ios_input_log_all(void);
 void xemu_ios_set_touch_controller_state(int active,
                                          uint32_t buttons,
                                          int16_t left_trigger,
