@@ -222,7 +222,9 @@ typedef struct IosSpinLoop {
     int64_t slept_us;
 } IosSpinLoop;
 
-static IosSpinLoop ios_spin_loops[64];
+#define SPIN_SETS 64
+#define SPIN_WAYS 4
+static IosSpinLoop ios_spin_loops[SPIN_SETS * SPIN_WAYS];
 
 /* A loop that slept this often is one that waits */
 #define SPIN_PROVEN 16
@@ -285,6 +287,33 @@ static void ios_spin_note_change(IosSpinLoop *l, CPUX86State *env)
         }
     }
     l->reg_changed[CPU_NB_REGS] += !reg;
+}
+
+/*
+ * The loop's entry, or the one it may replace (pc differs). Games run many
+ * short loops: with one place per hash, others kept pushing out the loop that
+ * waits, and what was known about it (1.1 million sleeps in log 1acc6cf0, 227
+ * of them by a loop still listed). So a loop that waits goes last.
+ */
+static IosSpinLoop *ios_spin_find(target_ulong pc)
+{
+    IosSpinLoop *set = &ios_spin_loops[(pc >> 2) % SPIN_SETS * SPIN_WAYS];
+    IosSpinLoop *old = NULL;
+
+    for (int i = 0; i < SPIN_WAYS; i++) {
+        IosSpinLoop *l = &set[i];
+        if (l->valid && l->pc == pc) {
+            return l;
+        }
+        if (!old || !l->valid ||
+            (old->valid &&
+             ((l->waits < old->waits) ||
+              (l->waits == old->waits &&
+               (int64_t)(l->last_check - old->last_check) < 0)))) {
+            old = l;
+        }
+    }
+    return old;
 }
 
 static void ios_spin_log_code(CPUState *cs, target_ulong pc, const char *what)
@@ -399,8 +428,7 @@ void helper_ios_spin_check(CPUX86State *env, target_ulong loop_pc)
     static int early_left; /* How many more may, without a sleep */
     static bool odd;
     CPUState *cs = env_cpu(env);
-    IosSpinLoop *l = &ios_spin_loops[(loop_pc >> 2) %
-                                     ARRAY_SIZE(ios_spin_loops)];
+    IosSpinLoop *l = ios_spin_find(loop_pc);
     bool is_early = early;
     int64_t wait_us = 0;
 
