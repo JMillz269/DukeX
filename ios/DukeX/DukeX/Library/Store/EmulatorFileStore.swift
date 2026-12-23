@@ -315,6 +315,11 @@ final class EmulatorFileStore: ObservableObject {
             UserDefaults.standard.set(spinYieldEnabled, forKey: Self.spinYieldEnabledKey)
         }
     }
+    @Published var spinQuickEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(spinQuickEnabled, forKey: Self.spinQuickEnabledKey)
+        }
+    }
     @Published var xboxCameraPeripheralEnabled: Bool {
         didSet {
             let effectiveValue = Self.xboxCameraPeripheralAvailable && xboxCameraPeripheralEnabled
@@ -437,6 +442,7 @@ final class EmulatorFileStore: ObservableObject {
     static let audioDSPEnabledKey = "DukeXAudioDSPEnabled"
     static let audioDSPJITEnabledKey = "DukeXAudioDSPJITEnabled"
     static let spinYieldEnabledKey = "DukeXSpinYieldEnabled"
+    static let spinQuickEnabledKey = "DukeXSpinQuickEnabled"
     static let presentOnChangeEnabledKey = "DukeXPresentOnChangeEnabled"
     static let gpuMipTargetsEnabledKey = "DukeXGPUMipTargetsEnabled"
     static let fastX87EnabledKey = "DukeXFastX87Enabled"
@@ -640,6 +646,7 @@ final class EmulatorFileStore: ObservableObject {
         audioDSPEnabled = UserDefaults.standard.bool(forKey: Self.audioDSPEnabledKey)
         audioDSPJITEnabled = UserDefaults.standard.object(forKey: Self.audioDSPJITEnabledKey) as? Bool ?? true
         spinYieldEnabled = UserDefaults.standard.object(forKey: Self.spinYieldEnabledKey) as? Bool ?? true
+        spinQuickEnabled = UserDefaults.standard.object(forKey: Self.spinQuickEnabledKey) as? Bool ?? true
         presentOnChangeEnabled = UserDefaults.standard.object(forKey: Self.presentOnChangeEnabledKey) as? Bool ?? true
         gpuMipTargetsEnabled = UserDefaults.standard.object(forKey: Self.gpuMipTargetsEnabledKey) as? Bool ?? true
         fastX87Enabled = UserDefaults.standard.object(forKey: Self.fastX87EnabledKey) as? Bool ?? true

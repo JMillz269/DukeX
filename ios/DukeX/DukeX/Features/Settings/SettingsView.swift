@@ -365,6 +365,15 @@ struct SettingsView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 
+                Toggle(isOn: $store.spinQuickEnabled) {
+                    Label("CPU: Sleep Sooner When Idle", systemImage: "moon.zzz")
+                }
+                .disabled(!store.spinYieldEnabled)
+
+                Text("On (default): a loop that has proven to be only waiting is put to sleep after a few trips instead of a few hundred. Needs the setting above. Turn it off if a game stutters. Changes apply on the next launch.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
                 Toggle(isOn: $store.hardFPUEnabled) {
                     Label("CPU: Hard FPU (JIT)", systemImage: "bolt")
                 }

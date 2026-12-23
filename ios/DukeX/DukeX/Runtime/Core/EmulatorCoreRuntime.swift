@@ -823,6 +823,8 @@ final class EmulatorCoreRuntime: ObservableObject {
             && (UserDefaults.standard.object(forKey: EmulatorFileStore.audioDSPJITEnabledKey) as? Bool ?? true)
         let spinYield =
             UserDefaults.standard.object(forKey: EmulatorFileStore.spinYieldEnabledKey) as? Bool ?? true
+        let spinQuick =
+            UserDefaults.standard.object(forKey: EmulatorFileStore.spinQuickEnabledKey) as? Bool ?? true
         let hardFPU =
             UserDefaults.standard.object(forKey: EmulatorFileStore.hardFPUEnabledKey) as? Bool ?? true
         let hardSSE =
@@ -906,6 +908,7 @@ final class EmulatorCoreRuntime: ObservableObject {
             ("XEMU_IOS_APU_SAMPLE_CLOCK", audioSampleClock ? "1" : "0"),
             ("XEMU_IOS_DSP_JIT", audioDSPJIT ? "1" : "0"),
             ("XEMU_IOS_SPIN_YIELD", spinYield ? "1" : "0"),
+            ("XEMU_IOS_SPIN_QUICK", spinQuick ? "1" : "0"),
             ("XEMU_IOS_PRESENT_UNLOCKED", presentUnlocked ? "1" : "0"),
             ("XEMU_IOS_PRESENT_ON_CHANGE", presentOnChange ? "1" : "0"),
             ("XEMU_IOS_GPU_MIP_TARGETS", gpuMipTargets ? "1" : "0"),

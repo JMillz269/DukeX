@@ -175,15 +175,6 @@ bool ios_spin_yield_enabled(void)
 }
 
 /*
- * Called from translated code on every 128th taken short backward branch
- * (loop bodies of 64 bytes or less).  If the whole register file and the
- * lazy flags are identical on several consecutive calls, the guest is only
- * waiting for something external (an interrupt handler updating a counter,
- * another thread, a device), so burning the host core gains nothing.  Sleep
- * a very short time instead.  Guest time is unaffected: the virtual clock
- * follows the host clock, and pending interrupts/exits cut the sleep short.
- */
-/*
  * The Xbox kernel's idle loop (KiIdleLoop), as in Fable's kernel at
  * 0x80024a96 (log 24004e4f):
  *     sti; nop; nop; cli
@@ -215,12 +206,52 @@ typedef struct IosSpinLoop {
     target_ulong pc;
     bool valid, idle;
     int same;
+    int waits;    /* Sleeps so far, counted up to SPIN_PROVEN */
+    bool irq_end; /* An interrupt ended its last sleep */
+    bool by_irq;  /* and that changed what the loop waits for */
     uint64_t last_check;
     target_ulong regs[CPU_NB_REGS];
     target_ulong cc_dst, cc_src, cc_src2;
     uint32_t cc_op;
     uint32_t eflags;
+    /* For the log, since its last line */
+    unsigned int checks, changed, sleeps;
+    unsigned int reg_changed[CPU_NB_REGS + 1]; /* The last one: only flags */
+    int64_t slept_us;
 } IosSpinLoop;
+
+static IosSpinLoop ios_spin_loops[64];
+
+/* A loop that slept this often is one that waits */
+#define SPIN_PROVEN 16
+/* Early checks without a sleep before going back to one in 128 */
+#define SPIN_EARLY_MAX 8
+
+static bool ios_spin_quick_enabled(void)
+{
+    static int cached = -1;
+
+    if (cached < 0) {
+        const char *v = getenv("XEMU_IOS_SPIN_QUICK");
+        cached = !(v && v[0] == '0');
+        fprintf(stderr, "xemu_ios: spin-yield: quick checks %s\n",
+                cached ? "on" : "off");
+    }
+    return cached;
+}
+
+/* A loop sleeps once it is unchanged at this many checks in a row */
+static int ios_spin_need(const IosSpinLoop *l)
+{
+    return ios_spin_quick_enabled() && l->waits >= SPIN_PROVEN ? 2 : 3;
+}
+
+/* Worth looking at again within a few trips: it waits, or looks like it */
+static bool ios_spin_wants_early(const IosSpinLoop *l)
+{
+    return l->idle || l->waits >= SPIN_PROVEN ||
+           (l->same > 0 && l->same < ios_spin_need(l));
+}
 
 static void ios_spin_snapshot(IosSpinLoop *l, CPUX86State *env)
 {
@@ -240,21 +271,150 @@ static bool ios_spin_unchanged(IosSpinLoop *l, CPUX86State *env)
            l->eflags == env->eflags;
 }
 
+static void ios_spin_note_change(IosSpinLoop *l, CPUX86State *env)
+{
+    bool reg = false;
+
+    l->changed++;
+    for (int i = 0; i < CPU_NB_REGS; i++) {
+        if (l->regs[i] != env->regs[i]) {
+            l->reg_changed[i]++;
+            reg = true;
+        }
+    }
+    l->reg_changed[CPU_NB_REGS] += !reg;
+}
+
+static void ios_spin_log_code(CPUState *cs, target_ulong pc, const char *what)
+{
+    uint8_t code[96];
+    char line[2 * sizeof(code) + 1];
+
+    if (cpu_memory_rw_debug(cs, pc, code, sizeof(code), false)) {
+        return;
+    }
+    for (int i = 0; i < sizeof(code); i++) {
+        snprintf(line + 2 * i, 3, "%02x", code[i]);
+    }
+    fprintf(stderr, "xemu_ios: spin-yield code: %s 0x%08x: %s\n", what,
+            (unsigned int)pc, line);
+}
+
+/* The code of a busy loop, once, and of the first function it calls */
+static void ios_spin_log_loop_once(CPUState *cs, target_ulong pc)
+{
+    static target_ulong logged[12];
+    static int num_logged;
+    uint8_t code[64];
+
+    if (num_logged == ARRAY_SIZE(logged)) {
+        return;
+    }
+    for (int i = 0; i < num_logged; i++) {
+        if (logged[i] == pc) {
+            return;
+        }
+    }
+    logged[num_logged++] = pc;
+    ios_spin_log_code(cs, pc, "loop");
+    if (cpu_memory_rw_debug(cs, pc, code, sizeof(code), false)) {
+        return;
+    }
+    for (int i = 0; i + 5 <= sizeof(code); i++) {
+        if (code[i] == 0xe8) { /* call rel32, if this is where one starts */
+            uint32_t to = pc + i + 5 + ldl_le_p(code + i + 1);
+            ios_spin_log_code(cs, to, "calls");
+            break;
+        }
+    }
+}
+
+/* The loops checked most since the last line, and what changed in them */
+static void ios_spin_log_loops(CPUState *cs)
+{
+    static const char *const names[] = { "eax", "ecx", "edx", "ebx",
+                                         "esp", "ebp", "esi", "edi" };
+    g_autoptr(GString) line = g_string_new(NULL);
+
+    for (int top = 0; top < 4; top++) {
+        IosSpinLoop *l = NULL;
+        for (int i = 0; i < ARRAY_SIZE(ios_spin_loops); i++) {
+            if (ios_spin_loops[i].checks > (l ? l->checks : 200)) {
+                l = &ios_spin_loops[i];
+            }
+        }
+        if (!l) {
+            break;
+        }
+        g_string_append_printf(line,
+                               " | 0x%08x: checks=%u sleeps=%u slept_ms=%d "
+                               "changed=%u",
+                               (unsigned int)l->pc, l->checks, l->sleeps,
+                               (int)(l->slept_us / 1000), l->changed);
+        for (int i = 0; i < ARRAY_SIZE(names); i++) {
+            if (l->reg_changed[i] > l->changed / 4) {
+                g_string_append_printf(line, " %s", names[i]);
+            }
+        }
+        if (l->reg_changed[CPU_NB_REGS] > l->changed / 4) {
+            g_string_append(line, " flags");
+        }
+        ios_spin_log_loop_once(cs, l->pc);
+        l->checks = 0; /* Not again in this line */
+    }
+    if (line->len) {
+        fprintf(stderr, "xemu_ios: spin-yield loops:%s\n", line->str);
+    }
+    for (int i = 0; i < ARRAY_SIZE(ios_spin_loops); i++) {
+        IosSpinLoop *l = &ios_spin_loops[i];
+        l->checks = l->changed = l->sleeps = 0;
+        l->slept_us = 0;
+        memset(l->reg_changed, 0, sizeof(l->reg_changed));
+    }
+}
+
+/*
+ * Called from translated code on every 128th taken short backward branch
+ * (loop bodies of 64 bytes or less).  If the whole register file and the
+ * lazy flags are identical on several consecutive calls, the guest is only
+ * waiting for something external (an interrupt handler updating a counter,
+ * another thread, a device), so burning the host core gains nothing.  Sleep
+ * a very short time instead.  Guest time is unaffected: the virtual clock
+ * follows the host clock, and pending interrupts/exits cut the sleep short.
+ *
+ * Quick checks: Halo 1 waits in a loop that reads a 1 ms tick counter. Each
+ * tick changes a register, and at one check in 128 trips it then ran ~500
+ * trips before it slept again: 15-17% of a core (logs 5976e7f0, e895f5b5).
+ * So once a loop looks unchanged, or has slept often before, the next checks
+ * come after 5 and 7 trips in turn. State that is the same at both can not
+ * come from an inner loop that repeats every few trips.
+ */
 void helper_ios_spin_check(CPUX86State *env, target_ulong loop_pc)
 {
-    static IosSpinLoop loops[16];
     static uint64_t checks, sleeps, idle_sleeps, slept_us, woken, changed;
     static int64_t last_log_us;
+    static bool early;     /* The last call asked for this one to come early */
+    static int early_left; /* How many more may, without a sleep */
+    static bool odd;
     CPUState *cs = env_cpu(env);
-    IosSpinLoop *l = &loops[(loop_pc >> 2) % ARRAY_SIZE(loops)];
+    IosSpinLoop *l = &ios_spin_loops[(loop_pc >> 2) %
+                                     ARRAY_SIZE(ios_spin_loops)];
+    bool is_early = early;
     int64_t wait_us = 0;
+
+    early = false;
+    if (is_early &&
+        (!l->valid || l->pc != loop_pc || !ios_spin_wants_early(l))) {
+        /* Another loop came first, such as one in an interrupt handler */
+        goto next;
+    }
 
     checks++;
     if (!l->valid || l->pc != loop_pc) {
+        memset(l, 0, sizeof(*l));
         l->valid = true;
         l->pc = loop_pc;
         l->idle = ios_is_kernel_idle_loop(cs, loop_pc);
-        l->same = 0;
         ios_spin_snapshot(l, env);
     } else if (checks - l->last_check > 64) {
         /* Last seen long ago: start over */
@@ -262,25 +422,37 @@ void helper_ios_spin_check(CPUX86State *env, target_ulong loop_pc)
         ios_spin_snapshot(l, env);
     } else if (ios_spin_unchanged(l, env)) {
         l->same++;
+        if (!is_early) {
+            early_left = SPIN_EARLY_MAX;
+        }
     } else {
         l->same = 0;
+        l->by_irq = l->irq_end;
         changed++;
+        ios_spin_note_change(l, env);
         ios_spin_snapshot(l, env);
     }
     l->last_check = checks;
+    l->checks++;
 
+    int need = ios_spin_need(l);
     if (l->idle) {
         /* Like HLT: wait for the interrupt (the timer ticks every 1 ms) */
         wait_us = 2000;
-    } else if (l->same >= 3) {
+    } else if (l->same >= need) {
         /*
          * Wait 50 us, then double up to ios_spin_max_shift while the loop
          * stays unchanged. An interrupt (qemu_cpu_kick -> xemu_ios_spin_wake)
          * or the GPU going idle ends the wait at once, so a loop waiting on
          * a timer-driven counter sleeps until the tick instead of waking
-         * thousands of times a second.
+         * thousands of times a second. If an interrupt is what ended the
+         * loop's wait the last time, start with the longest wait.
          */
-        wait_us = 50 << MIN(l->same - 3, ios_spin_max_shift());
+        int shift = l->same - need;
+        if (l->by_irq && need == 2) {
+            shift = ios_spin_max_shift();
+        }
+        wait_us = 50 << MIN(shift, ios_spin_max_shift());
     }
 
     if (wait_us && !qatomic_read(&cs->exit_request) &&
@@ -298,13 +470,17 @@ void helper_ios_spin_check(CPUX86State *env, target_ulong loop_pc)
         }
         qatomic_set(&ios_spin_waiting, 0);
         pthread_mutex_unlock(&ios_spin_mu);
+        t0 = g_get_monotonic_time() - t0;
         sleeps++;
         idle_sleeps += l->idle;
-        slept_us += g_get_monotonic_time() - t0;
-        if (qatomic_read(&cs->interrupt_request) ||
-            qatomic_read(&cs->exit_request)) {
-            woken++;
-        }
+        slept_us += t0;
+        l->sleeps++;
+        l->slept_us += t0;
+        l->waits = MIN(l->waits + 1, SPIN_PROVEN);
+        early_left = SPIN_EARLY_MAX;
+        l->irq_end = qatomic_read(&cs->interrupt_request) ||
+                     qatomic_read(&cs->exit_request);
+        woken += l->irq_end;
     }
 
     if (sleeps) {
@@ -319,10 +495,26 @@ void helper_ios_spin_check(CPUX86State *env, target_ulong loop_pc)
                         " gpu_wakes=%" PRIu64 "\n",
                         checks, sleeps, idle_sleeps, slept_us / 1000, woken,
                         changed, qatomic_xchg(&ios_spin_gpu_wakes, 0));
+                ios_spin_log_loops(cs);
             }
             last_log_us = now;
+            /* last_check counts in checks: keep the loops' distance to it */
+            for (int i = 0; i < ARRAY_SIZE(ios_spin_loops); i++) {
+                ios_spin_loops[i].last_check -= checks;
+            }
             checks = sleeps = idle_sleeps = slept_us = woken = changed = 0;
         }
+    }
+
+    if (!ios_spin_wants_early(l)) {
+        return;
+    }
+next:
+    if (ios_spin_quick_enabled() && early_left > 0) {
+        early_left--;
+        early = true;
+        odd = !odd;
+        env->ios_spin_ctr = 128 - (odd ? 5 : 7);
     }
 }
 #endif
