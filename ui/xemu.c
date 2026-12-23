@@ -1435,6 +1435,47 @@ static void ios_sleep_until(int64_t deadline_ns)
 }
 #endif
 
+#ifdef CONFIG_IOS
+int xemu_ios_take_long_bql_hold(const char **file, int *line); /* cpus.c */
+
+/*
+ * Halo froze for 0.3-0.65 s five times in 14 minutes, picture, sound and touch
+ * together (log 1acc6cf0), and nothing said why. This thread wants the main
+ * lock 60 times a second, so it notices: either it woke late itself, and the
+ * whole app was not running, or it waited for the lock, and this names the
+ * code that took it. Call with the lock held.
+ */
+static void ios_log_freeze(int64_t late_ns, int64_t waited_ns)
+{
+    static int lines;
+    const char *file;
+    int line;
+    int hold_ms = xemu_ios_take_long_bql_hold(&file, &line);
+
+    if ((late_ns < 50 * SCALE_MS && waited_ns < 50 * SCALE_MS) ||
+        ++lines > 200) {
+        return;
+    }
+
+    time_t now = time(NULL);
+    struct tm tm;
+    char when[16] = "";
+    if (localtime_r(&now, &tm)) {
+        strftime(when, sizeof(when), "%H:%M:%S", &tm);
+    }
+    fprintf(stderr,
+            "xemu_ios: freeze: %s woke %d ms late, waited %d ms for the main "
+            "lock, longest hold %d ms",
+            when, (int)(late_ns / SCALE_MS), (int)(waited_ns / SCALE_MS),
+            hold_ms);
+    if (hold_ms) {
+        const char *name = strrchr(file, '/');
+        fprintf(stderr, " by %s:%d", name ? name + 1 : file, line);
+    }
+    fputc('\n', stderr);
+}
+#endif
+
 static void *vblank_timer_thread(void *opaque)
 {
     struct xemu_console *scon = (struct xemu_console *)opaque;
@@ -1467,7 +1508,14 @@ static void *vblank_timer_thread(void *opaque)
         }
 
         if (!qatomic_read(&qemu_exiting)) {
+#ifdef CONFIG_IOS
+            int64_t woke = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+#endif
             xemu_main_loop_lock();
+#ifdef CONFIG_IOS
+            ios_log_freeze(now < next_vblank ? woke - next_vblank : 0,
+                           qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - woke);
+#endif
             process_vblank(scon);
             xemu_main_loop_unlock();
         }

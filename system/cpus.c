@@ -70,6 +70,73 @@
 static QemuMutex bql;
 
 #ifdef CONFIG_IOS
+/*
+ * Who held the main lock for long, for the log line of a freeze (ui/xemu.c).
+ * The first three belong to the holder, the rest to the last long hold.
+ */
+static struct {
+    const char *file;
+    int line;
+    int64_t since;
+    const char *long_file;
+    int long_line;
+    int long_ms;
+} ios_bql_hold;
+
+int xemu_ios_take_long_bql_hold(const char **file, int *line);
+
+/* Call with the main lock held. 0: none since the last call */
+int xemu_ios_take_long_bql_hold(const char **file, int *line)
+{
+    int ms = ios_bql_hold.long_ms;
+
+    *file = ios_bql_hold.long_file;
+    *line = ios_bql_hold.long_line;
+    ios_bql_hold.long_ms = 0;
+    return ms;
+}
+
+static void ios_bql_hold_begin(const char *file, int line)
+{
+    ios_bql_hold.file = file;
+    ios_bql_hold.line = line;
+    ios_bql_hold.since = get_clock();
+}
+
+static void ios_bql_hold_end(void)
+{
+    int64_t ms = (get_clock() - ios_bql_hold.since) / SCALE_MS;
+
+    if (ms >= 50 && ms > ios_bql_hold.long_ms) {
+        ios_bql_hold.long_ms = ms;
+        ios_bql_hold.long_file = ios_bql_hold.file;
+        ios_bql_hold.long_line = ios_bql_hold.line;
+    }
+}
+#endif
+
+/* These waits let go of the main lock in between: not one long hold */
+static bool bql_cond_wait(QemuCond *cond, int ms)
+{
+    bool signaled = true;
+#ifdef CONFIG_IOS
+    const char *file = ios_bql_hold.file;
+    int line = ios_bql_hold.line;
+
+    ios_bql_hold_end();
+#endif
+    if (ms < 0) {
+        qemu_cond_wait(cond, &bql);
+    } else {
+        signaled = qemu_cond_timedwait(cond, &bql, ms);
+    }
+#ifdef CONFIG_IOS
+    ios_bql_hold_begin(file, line);
+#endif
+    return signaled;
+}
+
+#ifdef CONFIG_IOS
 void qemu_ios_bql_stats_setup(void); /* util/qemu-thread-posix.c */
 #endif
 
@@ -476,7 +543,7 @@ void qemu_process_cpu_events(CPUState *cpu)
             slept = true;
             qemu_plugin_vcpu_idle_cb(cpu);
         }
-        qemu_cond_wait(cpu->halt_cond, &bql);
+        bql_cond_wait(cpu->halt_cond, -1);
     }
     if (slept) {
         qemu_plugin_vcpu_resume_cb(cpu);
@@ -590,23 +657,29 @@ void bql_lock_impl(const char *file, int line)
 
     g_assert(!bql_locked());
     bql_lock_fn(&bql, file, line);
+#ifdef CONFIG_IOS
+    ios_bql_hold_begin(file, line);
+#endif
 }
 
 void bql_unlock(void)
 {
     g_assert(bql_locked());
     g_assert(!bql_unlock_blocked);
+#ifdef CONFIG_IOS
+    ios_bql_hold_end();
+#endif
     qemu_mutex_unlock(&bql);
 }
 
 void qemu_cond_wait_bql(QemuCond *cond)
 {
-    qemu_cond_wait(cond, &bql);
+    bql_cond_wait(cond, -1);
 }
 
 void qemu_cond_timedwait_bql(QemuCond *cond, int ms)
 {
-    qemu_cond_timedwait(cond, &bql, ms);
+    bql_cond_wait(cond, ms);
 }
 
 /* signal CPU creation */

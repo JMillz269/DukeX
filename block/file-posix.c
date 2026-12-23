@@ -2549,6 +2549,36 @@ static void ios_raw_sync_log(const char *phase, int ret, int fd,
             " bytes=0x%016" PRIx64 " type=0x%x\n",
             phase, n, ret, fd, offset, bytes, type);
 }
+
+/* Runs func in the thread pool's thread and logs when storage was slow */
+static int ios_log_slow_io(ThreadPoolFunc *func, RawPosixAIOData *acb)
+{
+    int64_t start = get_clock();
+    int ret = func(acb);
+    int ms = (get_clock() - start) / SCALE_MS;
+
+    if (ms >= 50) {
+        fprintf(stderr,
+                "xemu_ios: slow storage: %s of %" PRIu64 " bytes took %d ms\n",
+                acb->aio_type & QEMU_AIO_FLUSH ? "flush" :
+                acb->aio_type & QEMU_AIO_WRITE ? "write" : "read",
+                acb->aio_nbytes, ms);
+    }
+    return ret;
+}
+
+static int ios_aiocb_rw(void *opaque)
+{
+    return ios_log_slow_io(handle_aiocb_rw, opaque);
+}
+
+static int ios_aiocb_flush(void *opaque)
+{
+    return ios_log_slow_io(handle_aiocb_flush, opaque);
+}
+#else
+#define ios_aiocb_rw handle_aiocb_rw
+#define ios_aiocb_flush handle_aiocb_flush
 #endif
 
 /*
@@ -2659,7 +2689,7 @@ raw_co_prw(BlockDriverState *bs, int64_t *offset_ptr, uint64_t bytes,
         ios_raw_sync_log("return", ret, acb.aio_fildes, offset, bytes, type);
     } else
 #endif
-    ret = raw_thread_pool_submit(handle_aiocb_rw, &acb);
+    ret = raw_thread_pool_submit(ios_aiocb_rw, &acb);
     if (ret == 0 && (flags & BDRV_REQ_FUA)) {
         /* TODO Use pwritev2() instead if it's available */
         ret = bdrv_co_flush(bs);
@@ -2738,7 +2768,7 @@ static int coroutine_fn raw_co_flush_to_disk(BlockDriverState *bs)
         return laio_co_submit(s->fd, 0, NULL, QEMU_AIO_FLUSH, 0, 0);
     }
 #endif
-    return raw_thread_pool_submit(handle_aiocb_flush, &acb);
+    return raw_thread_pool_submit(ios_aiocb_flush, &acb);
 }
 
 static void raw_close(BlockDriverState *bs)
