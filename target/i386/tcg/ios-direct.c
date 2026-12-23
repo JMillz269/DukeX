@@ -2739,7 +2739,7 @@ static void count_block(const uint8_t *unknown)
     direct = other = 0;
 }
 
-int ios_direct_translate(CPUState *cs, TranslationBlock *tb, uint64_t pc,
+int ios_direct_translate(CPUState *cs, TranslationBlock *tb, vaddr pc,
                          const void *host_pc, int max_insns)
 {
     /* Flags that make a block something else than plain flat ring 0 code */

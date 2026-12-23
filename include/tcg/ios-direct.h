@@ -18,6 +18,8 @@
 #ifndef TCG_IOS_DIRECT_H
 #define TCG_IOS_DIRECT_H
 
+#include "exec/vaddr.h"
+
 struct TranslationBlock;
 struct CPUState;
 
@@ -47,7 +49,7 @@ void ios_direct_flushed(void);
  * page. Returns the size of the code, or 0 to leave the block to TCG.
  */
 int ios_direct_translate(struct CPUState *cpu, struct TranslationBlock *tb,
-                         uint64_t pc, const void *host_pc, int max_insns);
+                         vaddr pc, const void *host_pc, int max_insns);
 
 /*
  * Returns and indirect jumps between direct blocks look up their target here.
@@ -56,9 +58,9 @@ int ios_direct_translate(struct CPUState *cpu, struct TranslationBlock *tb,
  */
 void ios_direct_cache_clear(void);
 void ios_direct_cache_remove(const struct TranslationBlock *tb);
-void ios_direct_cache_clear_pages(uint64_t first, uint64_t npages);
+void ios_direct_cache_clear_pages(vaddr first, vaddr npages);
 
 /* Block lookup for such a jump that found nothing there (cpu-exec.c) */
-struct TranslationBlock *tb_ios_direct_lookup(struct CPUState *cpu, uint64_t pc,
+struct TranslationBlock *tb_ios_direct_lookup(struct CPUState *cpu, vaddr pc,
                                               uint64_t cs_base, uint32_t flags);
 #endif
