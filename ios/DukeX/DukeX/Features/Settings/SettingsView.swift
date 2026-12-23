@@ -442,7 +442,7 @@ struct SettingsView: View {
                     Label("CPU: Compare Page Map (Test)", systemImage: "arrow.left.arrow.right")
                 }
 
-                Text("On: switches the direct page map on and off every 20 seconds and writes the result to the log, whatever the setting above says. Expect a short hitch at each switch. Stand still in a slow spot for a few minutes, then turn this off again. Changes apply on the next launch.")
+                Text("On: switches the direct page map on and off every 10 seconds and writes the result to the log, whatever the setting above says. Expect a short hitch at each switch. Stand still in a slow spot for a few minutes, then turn this off again. Changes apply on the next launch.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 

@@ -986,6 +986,9 @@ static void pgraph_mtl_draw_begin(NV2AState *d)
 static void pgraph_mtl_draw_end(NV2AState *d)
 {
     d->pgraph.mtl_renderer_state->stats.draws++;
+#ifdef CONFIG_IOS
+    qatomic_set(&xemu_ios_guest_draws, xemu_ios_guest_draws + 1);
+#endif
     pgraph_mtl_flush_draw(d);
     /* Registers a vertex program leaves for the next one (upstream aa54c34cae) */
     pgraph_vsh_carryover_update(&d->pgraph);

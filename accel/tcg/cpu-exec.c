@@ -1429,7 +1429,7 @@ void tcg_exec_unrealizefn(CPUState *cpu)
 #ifdef CONFIG_IOS
 XemuIosExecStats xemu_ios_exec_stats;
 bool xemu_ios_exec_stats_on;
-unsigned int xemu_ios_guest_flips;
+unsigned int xemu_ios_guest_flips, xemu_ios_guest_draws;
 
 static const char *xemu_ios_cc_op_name(int op)
 {

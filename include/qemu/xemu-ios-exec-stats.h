@@ -9,8 +9,8 @@
 #include "qemu/atomic.h"
 
 #ifdef CONFIG_IOS
-/* Frames the guest has finished (always counted) */
-extern unsigned int xemu_ios_guest_flips;
+/* Frames the guest has finished and draws it has made (always counted) */
+extern unsigned int xemu_ios_guest_flips, xemu_ios_guest_draws;
 
 typedef struct XemuIosExecStats {
     uint64_t tb_exec;          /* TBs entered from cpu_exec_loop */
