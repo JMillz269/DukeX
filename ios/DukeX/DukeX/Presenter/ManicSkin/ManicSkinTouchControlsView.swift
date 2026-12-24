@@ -839,14 +839,15 @@ final class ManicSkinTouchControlsView: UIView {
         }
     }
 
-    /// Checks for stale touches a few times a second while any control is held.
+    /// Checks for stale touches while any control is held. A missed lift keeps
+    /// a stick in its direction until then, so check often.
     private func updateStaleTouchLink() {
         if activeTouches.isEmpty {
             staleTouchLink?.invalidate()
             staleTouchLink = nil
         } else if staleTouchLink == nil {
             let link = CADisplayLink(target: self, selector: #selector(releaseStaleTouches))
-            link.preferredFramesPerSecond = 4
+            link.preferredFramesPerSecond = 20
             link.add(to: .main, forMode: .common)
             staleTouchLink = link
         }
@@ -1069,7 +1070,11 @@ private struct ActiveTouch {
         guard let uiTouch else {
             return true
         }
-        return uiTouch.phase == .ended || uiTouch.phase == .cancelled
+        guard uiTouch.phase == .ended || uiTouch.phase == .cancelled else {
+            return false
+        }
+        // The view may be about to be told: leave it the time to act on it.
+        return ProcessInfo.processInfo.systemUptime - uiTouch.timestamp > 0.05
     }
 
     var thumbstickElement: String? {
