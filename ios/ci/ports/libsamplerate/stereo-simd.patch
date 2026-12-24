@@ -1,0 +1,186 @@
+--- a/src/src_sinc.c
++++ b/src/src_sinc.c
+@@ -520,12 +520,183 @@
+ 	return SRC_ERR_NO_ERROR ;
+ } /* sinc_mono_vari_process */
+ 
++/*
++ * DukeX: the stereo filter four taps at a time, in single precision, for the
++ * fastest converter (128 coefficients per input frame).  Differs from the code
++ * below by about -140 dB.
++ */
++#if (defined (__GNUC__) || defined (__clang__)) && defined (ENABLE_SINC_FAST_CONVERTER)
++#define STEREO_SIMD			1
++#define SIMD_INC			128
++#define SIMD_TAPS			20 /* On each side, a multiple of 4 */
++
++typedef float simd_f4 __attribute__ ((vector_size (16))) ;
++typedef int32_t simd_i4 __attribute__ ((vector_size (16))) ;
++
++static inline simd_f4
++simd_load (const float *p)
++{	simd_f4 v ;
++	memcpy (&v, p, sizeof (v)) ;
++	return v ;
++} /* simd_load */
++
++static inline simd_f4
++simd_load_pairs (const float *a, const float *b)
++{	typedef float f2 __attribute__ ((vector_size (8))) ;
++	f2 x, y ;
++	memcpy (&x, a, sizeof (x)) ;
++	memcpy (&y, b, sizeof (y)) ;
++	return __builtin_shufflevector (x, y, 0, 1, 2, 3) ;
++} /* simd_load_pairs */
++
++/*
++ * When upsampling, the taps of an output frame are exactly SIMD_INC
++ * coefficients apart, so they all have the same fraction between two
++ * coefficients.  Row p holds the coefficients p, p + SIMD_INC, ...: forwards for
++ * the right half of the filter, backwards for the left one.
++ */
++static float simd_right [SIMD_INC + 2][SIMD_TAPS] __attribute__ ((aligned (16))) ;
++static float simd_left [SIMD_INC + 2][SIMD_TAPS] __attribute__ ((aligned (16))) ;
++
++/* All of them with zeros after the end */
++static float simd_coeffs [ARRAY_LEN (fastest_coeffs.coeffs) + 4 * SIMD_INC] ;
++
++__attribute__ ((constructor)) static void
++simd_init_tables (void)
++{	for (int p = 0 ; p < SIMD_INC + 2 ; p++)
++		for (int k = 0 ; k < SIMD_TAPS ; k++)
++		{	int indx = p + k * SIMD_INC ;
++			float c = indx < ARRAY_LEN (fastest_coeffs.coeffs) ? fastest_coeffs.coeffs [indx] : 0.0f ;
++			simd_right [p][k] = c ;
++			simd_left [p][SIMD_TAPS - 1 - k] = c ;
++			} ;
++	memcpy (simd_coeffs, fastest_coeffs.coeffs, sizeof (fastest_coeffs.coeffs)) ;
++} /* simd_init_tables */
++
++/* Adds up count taps (a multiple of 4) of row a + fraction * (b - a) */
++static inline void
++simd_sum_rows (const float *a, const float *b, float fraction, const float *in, simd_f4 sum [2])
++{	simd_f4	f = { fraction, fraction, fraction, fraction } ;
++
++	for (int k = 0 ; k < SIMD_TAPS ; k += 4)
++	{	simd_f4 c = simd_load (a + k), x = simd_load (in + 2 * k), y = simd_load (in + 2 * k + 4) ;
++		c += f * (simd_load (b + k) - c) ;
++		sum [0] += c * __builtin_shufflevector (x, y, 0, 2, 4, 6) ;
++		sum [1] += c * __builtin_shufflevector (x, y, 1, 3, 5, 7) ;
++		} ;
++} /* simd_sum_rows */
++
++static inline float
++simd_total (simd_f4 v)
++{	return (v [0] + v [1]) + (v [2] + v [3]) ;
++} /* simd_total */
++
++/*
++ * When downsampling the taps are closer together, each with a fraction of its
++ * own.  Half the filter, from the tap nearest to the output frame outwards; in
++ * steps from one input frame to the next (2 or -2 floats).  Up to 3 taps past
++ * the end get coefficients of 0.
++ */
++static inline void
++simd_sum_half (increment_t index, increment_t increment, int count, const float *in, int step, simd_f4 sum [2])
++{	simd_i4	at = { index, index + increment, index + 2 * increment, index + 3 * increment } ;
++	const simd_i4 next = { 4 * increment, 4 * increment, 4 * increment, 4 * increment } ;
++	const simd_i4 mask = { (1 << SHIFT_BITS) - 1, (1 << SHIFT_BITS) - 1, (1 << SHIFT_BITS) - 1, (1 << SHIFT_BITS) - 1 } ;
++	const float inv = (float) INV_FP_ONE ;
++	const simd_f4 inv4 = { inv, inv, inv, inv } ;
++
++	for ( ; count > 0 ; count -= 4)
++	{	simd_f4 ab, cd, c, d, x, y, left, right ;
++
++		/* Each coefficient with the one after it */
++		ab = simd_load_pairs (simd_coeffs + fp_to_int (at [0]), simd_coeffs + fp_to_int (at [1])) ;
++		cd = simd_load_pairs (simd_coeffs + fp_to_int (at [2]), simd_coeffs + fp_to_int (at [3])) ;
++		c = __builtin_shufflevector (ab, cd, 0, 2, 4, 6) ;
++		d = __builtin_shufflevector (ab, cd, 1, 3, 5, 7) ;
++		c += __builtin_convertvector (at & mask, simd_f4) * inv4 * (d - c) ;
++		at += next ;
++
++		if (step > 0)
++		{	x = simd_load (in) ;
++			y = simd_load (in + 4) ;
++			left = __builtin_shufflevector (x, y, 0, 2, 4, 6) ;
++			right = __builtin_shufflevector (x, y, 1, 3, 5, 7) ;
++			}
++		else
++		{	x = simd_load (in - 6) ;
++			y = simd_load (in - 2) ;
++			left = __builtin_shufflevector (x, y, 6, 4, 2, 0) ;
++			right = __builtin_shufflevector (x, y, 7, 5, 3, 1) ;
++			} ;
++		sum [0] += c * left ;
++		sum [1] += c * right ;
++		in += 4 * step ;
++		} ;
++} /* simd_sum_half */
++
++static inline int
++calc_output_stereo_simd_down (SINC_FILTER *filter, increment_t increment, increment_t start_filter_index, double scale, float * output)
++{	const float	*in = filter->buffer + filter->b_current ;
++	simd_f4		sum [2] = { { 0 }, { 0 } } ;
++	increment_t	max_filter_index = int_to_fp (filter->coeff_half_len) ;
++	int			left, right ;
++
++	if (start_filter_index < 0 || start_filter_index >= increment)
++		return 0 ;
++	left = (max_filter_index - start_filter_index) / increment + 1 ;
++	right = (max_filter_index - (increment - start_filter_index)) / increment + 1 ;
++	/* Up to 3 frames beyond each end are read, and multiplied by 0 */
++	if (filter->b_current - 2 * (left + 2) < 0 || filter->b_current + 2 * (right + 4) > filter->b_len)
++		return 0 ;
++	if (filter->b_current + 2 * (right + 1) > filter->b_end)
++		return 0 ;
++
++	simd_sum_half (start_filter_index, increment, left, in, -2, sum) ;
++	simd_sum_half (increment - start_filter_index, increment, right, in + 2, 2, sum) ;
++	for (int ch = 0 ; ch < 2 ; ch++)
++		output [ch] = (float) scale * simd_total (sum [ch]) ;
++	return 1 ;
++} /* calc_output_stereo_simd_down */
++
++/* Returns 0 if this output frame is not one for it */
++static inline int
++calc_output_stereo_simd (SINC_FILTER *filter, increment_t increment, increment_t start_filter_index, double scale, float * output)
++{	const float	*in = filter->buffer + filter->b_current ;
++	simd_f4		left [2] = { { 0 }, { 0 } }, right [2] = { { 0 }, { 0 } } ;
++
++	if (filter->index_inc != SIMD_INC)
++		return 0 ;
++	if (increment != int_to_fp (SIMD_INC))
++		return calc_output_stereo_simd_down (filter, increment, start_filter_index, scale, output) ;
++	if (filter->b_current < 2 * (SIMD_TAPS - 1) || filter->b_current + 2 * (SIMD_TAPS + 1) > filter->b_end)
++		return 0 ;
++	if (start_filter_index < 0 || start_filter_index >= increment)
++		return 0 ;
++
++	int p = fp_to_int (start_filter_index) ;
++	simd_sum_rows (simd_left [p], simd_left [p + 1], (float) fp_to_double (start_filter_index), in - 2 * (SIMD_TAPS - 1), left) ;
++
++	start_filter_index = increment - start_filter_index ;
++	p = fp_to_int (start_filter_index) ;
++	simd_sum_rows (simd_right [p], simd_right [p + 1], (float) fp_to_double (start_filter_index), in + 2, right) ;
++
++	for (int ch = 0 ; ch < 2 ; ch++)
++		output [ch] = (float) scale * simd_total (left [ch] + right [ch]) ;
++	return 1 ;
++} /* calc_output_stereo_simd */
++#endif
++
+ static inline void
+ calc_output_stereo (SINC_FILTER *filter, int channels, increment_t increment, increment_t start_filter_index, double scale, float * output)
+ {	double		fraction, left [2], right [2], icoeff ;
+ 	increment_t	filter_index, max_filter_index ;
+ 	int			data_index, coeff_count, indx ;
+ 
++	#ifdef STEREO_SIMD
++	if (calc_output_stereo_simd (filter, increment, start_filter_index, scale, output))
++		return ;
++#endif
++
+ 	/* Convert input parameters into fixed point. */
+ 	max_filter_index = int_to_fp (filter->coeff_half_len) ;
+ 

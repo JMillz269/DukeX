@@ -4,11 +4,10 @@ vcpkg_from_github(
     REF 0.2.2
     SHA512 37e0fd604907caf978659466289315befd66eec16c21a94e0b6106de18ffe803fbf2e7f3a8fb0430b33c0b784ecd6d4eaf3b9a862ed2670104647decbee913d6
     HEAD_REF master
-    # DukeX overlay: reuse the stereo sinc filter coefficients while the
-    # filter position repeats (constant ratio of 1.0 and similar).  Output
-    # is bit-identical to the unpatched library.
+    # DukeX overlay: SRC_SINC_FASTEST in stereo four taps at a time.  Output
+    # differs from the unpatched library by about -140 dB.
     PATCHES
-        unity-rate-coeff-cache.patch
+        stereo-simd.patch
 )
 
 vcpkg_cmake_configure(

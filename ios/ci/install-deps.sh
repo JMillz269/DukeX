@@ -60,7 +60,7 @@ print_vcpkg_failure() {
 }
 
 # Overlay ports (ios/ci/ports): libepoxy without GL backends, libsamplerate
-# with the unity-rate coefficient cache (port-version 2). The CI cache key
+# with a vectorized stereo filter (port-version 3). The CI cache key
 # hashes this file, so edit this comment when an overlay port changes to
 # make vcpkg rebuild it instead of keeping the installed copy.
 if ! "${DEPS_DIR}/vcpkg/vcpkg" install \
