@@ -209,7 +209,13 @@ typedef struct IosSpinLoop {
     target_ulong pc;
     bool valid, idle;
     int same;
-    int waits;    /* Sleeps so far, counted up to SPIN_PROVEN */
+    int waits; /* How sure it is that it only waits, for ios_spin_find */
+    /* Whether it only waits: see ios_spin_note_end() */
+    enum { SPIN_AWAKE, SPIN_WOKEN, SPIN_WENT_ON, SPIN_GONE } after;
+    int ends_at_once, ends_later;
+    int64_t seen_us; /* When it was last checked since a sleep, or woke up */
+    unsigned int unslept; /* Checks without the sleep it did not deserve */
+    unsigned int in_a_row; /* Sleeps since something changed */
     bool irq_end; /* An interrupt ended its last sleep */
     bool by_irq;  /* and that changed what the loop waits for */
     /* The renderer was told of this wait; what it had answered before */
@@ -232,8 +238,21 @@ typedef struct IosSpinLoop {
 #define SPIN_WAYS 4
 static IosSpinLoop ios_spin_loops[SPIN_SETS * SPIN_WAYS];
 
-/* A loop that slept this often is one that waits */
-#define SPIN_PROVEN 16
+/* Waits that ended with a sleep before a loop counts as one that waits */
+#define SPIN_PROVEN 8
+/* One that works sleeps at one check in this many, to see if it still does */
+#define SPIN_WORKS_EVERY 64
+/* Not checked for this long: the loop was left */
+#define SPIN_AWAY_US 1000
+/*
+ * After this many sleeps without a change (about 6 and 45 ms), 128 trips to the
+ * next one, and then 8 times that: little to pay for in a wait that long, and a
+ * loop that works after all is not held up for as long.
+ */
+#define SPIN_LONG 8
+#define SPIN_VERY_LONG 64
+/* Back edges of other loops (in interrupt handlers) before the first own one */
+#define SPIN_FIRST_MAX 32
 /* Early checks without a sleep before going back to one in 128 */
 #define SPIN_EARLY_MAX 8
 
@@ -250,17 +269,51 @@ static bool ios_spin_quick_enabled(void)
     return cached;
 }
 
+/*
+ * Registers that stay the same do not tell that a loop only waits: it may call
+ * something that does a step of work, or give way to a thread that does. Sleeps
+ * hold that up. Morrowind loads that way: at 6 trips between sleeps of 0.7 ms
+ * it took 90 s and not 20, and talking to people froze for half a second (logs
+ * 833900c0, ed5d43e6).
+ *
+ * What a loop waits for comes while it sleeps, so its first trip after that
+ * is the last or sees something new. With work of its own, it can be any trip.
+ */
+static void ios_spin_note_end(IosSpinLoop *l, bool at_once)
+{
+    if (at_once) {
+        l->ends_at_once++;
+    } else {
+        l->ends_later++;
+    }
+    if (l->ends_at_once + l->ends_later >= 64) {
+        l->ends_at_once /= 2;
+        l->ends_later /= 2;
+    }
+    l->waits = l->ends_at_once;
+}
+
+static bool ios_spin_waits(const IosSpinLoop *l)
+{
+    return l->ends_at_once >= SPIN_PROVEN &&
+           l->ends_at_once > 4 * l->ends_later;
+}
+
+static bool ios_spin_works(const IosSpinLoop *l)
+{
+    return l->ends_later >= 3 && l->ends_later > l->ends_at_once;
+}
+
 /* A loop sleeps once it is unchanged at this many checks in a row */
 static int ios_spin_need(const IosSpinLoop *l)
 {
-    return ios_spin_quick_enabled() && l->waits >= SPIN_PROVEN ? 2 : 3;
+    return ios_spin_quick_enabled() && ios_spin_waits(l) ? 2 : 3;
 }
 
-/* Worth looking at again within a few trips: it waits, or looks like it */
+/* Worth looking at again within a few trips: it waits */
 static bool ios_spin_wants_early(const IosSpinLoop *l)
 {
-    return l->idle || l->waits >= SPIN_PROVEN ||
-           (l->same > 0 && l->same < ios_spin_need(l));
+    return l->idle || (ios_spin_waits(l) && l->in_a_row < SPIN_LONG);
 }
 
 static void ios_spin_snapshot(IosSpinLoop *l, CPUX86State *env)
@@ -385,9 +438,14 @@ static void ios_spin_log_loops(CPUState *cs)
         }
         g_string_append_printf(line,
                                " | 0x%08x: checks=%u sleeps=%u slept_ms=%d "
-                               "changed=%u",
+                               "changed=%u %s(%d/%d)",
                                (unsigned int)l->pc, l->checks, l->sleeps,
-                               (int)(l->slept_us / 1000), l->changed);
+                               (int)(l->slept_us / 1000), l->changed,
+                               l->idle           ? "idle" :
+                               ios_spin_waits(l) ? "waits" :
+                               ios_spin_works(l) ? "works" :
+                                                   "unknown",
+                               l->ends_at_once, l->ends_later);
         for (int i = 0; i < ARRAY_SIZE(names); i++) {
             if (l->reg_changed[i] > l->changed / 4) {
                 g_string_append_printf(line, " %s", names[i]);
@@ -433,19 +491,46 @@ void helper_ios_spin_check(CPUX86State *env, target_ulong loop_pc)
     static bool early;     /* The last call asked for this one to come early */
     static int early_left; /* How many more may, without a sleep */
     static bool odd;
+    static IosSpinLoop *first; /* Slept last: its first trip is to come */
+    static int first_left;
     CPUState *cs = env_cpu(env);
     IosSpinLoop *l = ios_spin_find(loop_pc);
-    bool is_early = early;
+    bool is_early = early, is_first = false;
     int64_t wait_us = 0;
 
+    if (first) {
+        bool own = l == first && l->valid && l->pc == loop_pc;
+        if (!own && first_left-- > 0) {
+            env->ios_spin_ctr = 127; /* The next back edge */
+            return;
+        }
+        if (!own) {
+            first->after = SPIN_GONE;
+        }
+        is_first = own;
+        first = NULL;
+    }
     early = false;
-    if (is_early &&
+    if (is_early && !is_first &&
         (!l->valid || l->pc != loop_pc || !ios_spin_wants_early(l))) {
         /* Another loop came first, such as one in an interrupt handler */
         goto next;
     }
 
     checks++;
+    bool first_trip = false;
+    if (l->valid && l->pc == loop_pc && l->after != SPIN_AWAKE) {
+        int64_t now_us = g_get_monotonic_time();
+        /* It may be back later with the same registers */
+        if (!ios_spin_unchanged(l, env) || now_us - l->seen_us > SPIN_AWAY_US) {
+            ios_spin_note_end(l, l->after != SPIN_WENT_ON);
+            l->after = SPIN_AWAKE;
+        } else {
+            first_trip = l->after == SPIN_WOKEN;
+            l->after = SPIN_WENT_ON;
+            l->seen_us = now_us;
+        }
+    }
     if (!l->valid || l->pc != loop_pc) {
         memset(l, 0, sizeof(*l));
         l->valid = true;
@@ -454,15 +539,15 @@ void helper_ios_spin_check(CPUX86State *env, target_ulong loop_pc)
         ios_spin_snapshot(l, env);
     } else if (checks - l->last_check > 64) {
         /* Last seen long ago: start over */
-        l->same = 0;
+        l->same = l->in_a_row = 0;
         ios_spin_snapshot(l, env);
     } else if (ios_spin_unchanged(l, env)) {
         l->same++;
-        if (!is_early) {
+        if (!is_early || is_first) {
             early_left = SPIN_EARLY_MAX;
         }
     } else {
-        l->same = 0;
+        l->same = l->in_a_row = 0;
         l->by_irq = l->irq_end;
         changed++;
         ios_spin_note_change(l, env);
@@ -478,7 +563,7 @@ void helper_ios_spin_check(CPUX86State *env, target_ulong loop_pc)
      * for the next report with the same registers.
      */
     if (l->answered_us) {
-        l->other_wait |= is_early && l->same > 0 &&
+        l->other_wait |= (is_early || is_first) && l->same > 0 &&
                          g_get_monotonic_time() - l->answered_us < 500;
         l->told = false;
         l->answered_us = 0;
@@ -487,7 +572,10 @@ void helper_ios_spin_check(CPUX86State *env, target_ulong loop_pc)
     }
 
     int need = ios_spin_need(l);
-    if (l->idle) {
+    if (first_trip) {
+        /* See whether one of the next trips is the last */
+        early_left = SPIN_EARLY_MAX;
+    } else if (l->idle) {
         /* Like HLT: wait for the interrupt (the timer ticks every 1 ms) */
         wait_us = 2000;
     } else if (l->same >= need) {
@@ -504,6 +592,12 @@ void helper_ios_spin_check(CPUX86State *env, target_ulong loop_pc)
             shift = ios_spin_max_shift();
         }
         wait_us = 50 << MIN(shift, ios_spin_max_shift());
+        unsigned int every = ios_spin_works(l)             ? SPIN_WORKS_EVERY :
+                             l->in_a_row >= SPIN_VERY_LONG ? 8 :
+                                                             1;
+        if (++l->unslept % every) {
+            wait_us = 0;
+        }
     }
 
     if (wait_us && !qatomic_read(&cs->exit_request) &&
@@ -537,11 +631,17 @@ void helper_ios_spin_check(CPUX86State *env, target_ulong loop_pc)
         slept_us += t0;
         l->sleeps++;
         l->slept_us += t0;
-        l->waits = MIN(l->waits + 1, SPIN_PROVEN);
         early_left = SPIN_EARLY_MAX;
         l->irq_end = qatomic_read(&cs->interrupt_request) ||
                      qatomic_read(&cs->exit_request);
         woken += l->irq_end;
+        if (!l->idle) {
+            l->in_a_row++;
+            l->after = SPIN_WOKEN;
+            l->seen_us = g_get_monotonic_time();
+            first = l;
+            first_left = SPIN_FIRST_MAX;
+        }
     }
     /* The loop's next trips see the report, and leave if they wait for it */
     if (l->told &&
@@ -572,6 +672,10 @@ void helper_ios_spin_check(CPUX86State *env, target_ulong loop_pc)
         }
     }
 
+    if (first) {
+        env->ios_spin_ctr = 127;
+        return;
+    }
     if (!ios_spin_wants_early(l)) {
         return;
     }
