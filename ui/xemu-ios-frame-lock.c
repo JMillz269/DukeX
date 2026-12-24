@@ -76,6 +76,8 @@
 /* Frames that tell how long one usually takes from the flip to the screen */
 #define USUAL_FRAMES 64
 
+/* More odd gaps than this: the screen is at 120 Hz */
+#define MAX_ODD 0.05
 /* Once a 120 Hz screen was seen, expect it for this long */
 #define FAST_US (30 * 1000 * 1000LL)
 
@@ -345,7 +347,7 @@ void xemu_ios_frame_lock_shown(double flip, double ready, double shown,
         }
     }
     state.last_shown = MAX(shown, state.last_shown);
-    if (state.odd > 0.05) {
+    if (state.odd > MAX_ODD) {
         state.fast_until_us = now + FAST_US;
     }
     if (state.fast != (now < state.fast_until_us)) {
@@ -379,7 +381,11 @@ void xemu_ios_frame_lock_shown(double flip, double ready, double shown,
     }
 
     if (state.sweeping) {
-        if (state.fast || state.pace_frames < PACE_FRAMES) {
+        /*
+         * Not only once FAST_US is over, as frames are late until this is done:
+         * a whole round without odd gaps tells that the screen is at 60 Hz.
+         */
+        if (state.odd > MAX_ODD || state.pace_frames < PACE_FRAMES) {
             start_sweep();
         } else {
             if (state.num_samples < MAX_SAMPLES) {
@@ -387,6 +393,8 @@ void xemu_ios_frame_lock_shown(double flip, double ready, double shown,
             }
             if (state.swept_ms >= REFRESH_MS && state.num_samples >= 100) {
                 end_sweep(now);
+                state.fast_until_us = now;
+                state.fast = false;
             }
         }
     } else {
