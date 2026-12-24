@@ -84,6 +84,7 @@ typedef struct CompileJob {
 } CompileJob;
 
 #define MAX_COMPILER_THREADS 4
+#define MAX_LOGGED_VERTEX_SHADERS 200
 
 /*
  * Background shader and pipeline builds. Several threads take jobs from one
@@ -728,6 +729,45 @@ static MtlGuestShader *get_shader(PGRAPHMtlState *r, bool fragment,
     return entry;
 }
 
+/* What sets a vertex shader apart, to see what makes a game need many */
+static void log_new_vertex_shader(const VshState *vsh, unsigned int number)
+{
+    const FixedFunctionVshState *ff = &vsh->fixed_function;
+
+    if (number > MAX_LOGGED_VERTEX_SHADERS) {
+        return;
+    }
+    fprintf(stderr,
+            "xemu_ios: metal: vertex shader %u: attrs uniform=%04x "
+            "compressed=%04x swizzle=%04x fog=%d/%d spec=%d%d%d "
+            "point=%d/%.1f",
+            number, vsh->uniform_attrs, vsh->compressed_attrs,
+            vsh->swizzle_attrs, vsh->fog_enable, vsh->fog_mode,
+            vsh->specular_enable, vsh->separate_specular,
+            vsh->ignore_specular_alpha, vsh->point_params_enable,
+            vsh->point_size);
+    if (!vsh->is_fixed_function) {
+        fprintf(stderr, " program=%d %08x\n", vsh->programmable.program_length,
+                (unsigned int)fast_hash(
+                    (const uint8_t *)vsh->programmable.program_data,
+                    vsh->programmable.program_length * VSH_TOKEN_SIZE *
+                        sizeof(uint32_t)));
+        return;
+    }
+    fprintf(stderr,
+            " fixed skin=%d norm=%d light=%d%d eye=%d%d src=%d%d%d%d foggen=%d "
+            "texgen=",
+            ff->skinning, ff->normalization, ff->lighting, ff->light_two_side,
+            ff->local_eye, ff->texgen_infinite_viewer, ff->emission_src,
+            ff->ambient_src, ff->diffuse_src, ff->specular_src, ff->foggen);
+    for (int i = 0; i < 4; i++) {
+        fprintf(stderr, "%d%d%d%d%s", ff->texgen[i][0], ff->texgen[i][1],
+                ff->texgen[i][2], ff->texgen[i][3],
+                ff->texture_matrix_enable[i] ? "m " : " ");
+    }
+    fprintf(stderr, "\n");
+}
+
 static void build_program(PGRAPHMtlState *r, MtlProgram *program)
 {
     int64_t start = g_get_monotonic_time();
@@ -771,8 +811,12 @@ static void build_program(PGRAPHMtlState *r, MtlProgram *program)
                                             &direct_vsh_layout);
     }
 
+    guint num_vsh = g_hash_table_size(r->vertex_shaders);
     program->vsh = get_shader(r, false, vsh_code, vsh_direct,
                               &direct_vsh_layout);
+    if (g_hash_table_size(r->vertex_shaders) > num_vsh) {
+        log_new_vertex_shader(&program->state.vsh, num_vsh + 1);
+    }
     program->psh = get_shader(r, true, psh_code, psh_direct, &direct_layout);
 
     mstring_unref(vsh_code);
