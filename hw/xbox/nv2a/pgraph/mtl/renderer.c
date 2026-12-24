@@ -558,6 +558,8 @@ static bool sync_skin(PGRAPHMtlState *r)
 
 /* Longer than a frame at 60 fps, much shorter than one at 30 */
 #define FLIP_PRESENT_US 20000
+/* A game at 30 or 20 fps shows its next frame, with new controls, by then */
+#define CONTROLS_WAIT_US 60000
 
 static bool present_would_repeat(NV2AState *d, PGRAPHMtlState *r)
 {
@@ -640,9 +642,20 @@ static void pgraph_mtl_present(NV2AState *d)
 
     sync_skin(r);
     bool skin_changed = r->skin_dirty;
-    r->skin_dirty = false;
     bool repeat = (!skin_changed || (r->skin_repeat && r->late_present)) &&
                   present_would_repeat(d, r);
+    /*
+     * The next frame draws the new controls. Showing this one again for them
+     * (15 times a second in log 95104b48) takes GPU time and a drawable from
+     * it.
+     */
+    if (repeat && skin_changed && !flipped && xemu_ios_frame_lock_waits() &&
+        start - r->flip_present_us < CONTROLS_WAIT_US) {
+        r->stats.skipped_presents++;
+        pgraph_mtl_log_stats(r);
+        return;
+    }
+    r->skin_dirty = false;
     /* Only the controls changed: show the same copy of the frame again */
     if (repeat && skin_changed) {
         repeat = r->last_present.late &&
