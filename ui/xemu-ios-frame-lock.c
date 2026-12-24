@@ -358,9 +358,21 @@ void xemu_ios_frame_lock_shown(double flip, double ready, double shown,
         pthread_mutex_unlock(&state.lock);
         return;
     }
+    check_pace();
+    if (!state.slow) {
+        /*
+         * At 60 fps the frames in front often fill the queue. A frame then gets
+         * ready just as the screen has done with one, always at the same time
+         * before it is shown, however the flips move. So look at those.
+         */
+        if (flip <= 0.0) {
+            pthread_mutex_unlock(&state.lock);
+            return;
+        }
+        ms = (shown - flip) * 1000.0;
+    }
     state.log_frames++;
     state.sum_ms += ms;
-    check_pace();
 
     if (flip > 0.0) {
         note_latency((shown - flip) * 1000.0);
@@ -422,7 +434,7 @@ void xemu_ios_frame_lock_log(void)
     pthread_mutex_lock(&state.lock);
     fprintf(stderr,
             "xemu_ios: frame lock: %s: frames=%u uneven=%u "
-            "ready_to_screen avg=%.1fms target=%.1fms error=%.1fms "
+            "%s_to_screen avg=%.1fms target=%.1fms error=%.1fms "
             "steady=%.0f%% wait=%.1fms waited=%u not_ready=%u "
             "flip_to_screen=%.1fms "
             "sweeps=%u screen=%dHz | game "
@@ -431,7 +443,7 @@ void xemu_ios_frame_lock_log(void)
             !xemu_ios_frame_lock_enabled() ? "off" :
             state.sweeping                 ? "measuring" :
                                              "on",
-            state.log_frames, state.log_uneven,
+            state.log_frames, state.log_uneven, state.slow ? "ready" : "flip",
             state.log_frames ? state.sum_ms / state.log_frames : 0.0,
             target_ms(), state.error_ms, 100.0 * hypot(state.c, state.s),
             state.wait_ms, state.log_waited, state.log_late, state.usual_ms,
