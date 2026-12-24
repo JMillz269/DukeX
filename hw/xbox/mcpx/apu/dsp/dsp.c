@@ -179,6 +179,14 @@ void dsp_write_memory(DSPState *dsp, char space, uint32_t address,
     dsp->ops->write_memory(dsp, space, address, value);
 }
 
+uint32_t *dsp_memory_ptr(DSPState *dsp, int space, uint32_t addr,
+                         uint32_t count)
+{
+    return dsp->dma.mem_ptr ?
+               dsp->dma.mem_ptr(dsp->dma.mem_ptr_opaque, space, addr, count) :
+               NULL;
+}
+
 bool dsp_get_halt_requested(DSPState *dsp)
 {
     return dsp->ops->get_halt_requested(dsp);

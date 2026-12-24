@@ -261,6 +261,7 @@ void dsp_c_init(DSPState *dsp)
     dsp->dma.mem_opaque = core;
     dsp->dma.mem_read = c_dma_mem_read;
     dsp->dma.mem_write = c_dma_mem_write;
+    dsp->dma.mem_ptr = NULL;
 
     /* Ensure the interpreter's opcode decoder tables are initialized.
      * dsp56k_reset_cpu populates the static nonparallel_matches[] array

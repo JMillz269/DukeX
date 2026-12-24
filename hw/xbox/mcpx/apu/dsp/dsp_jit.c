@@ -93,6 +93,34 @@ static void jit_dma_mem_write(void *opaque, int space, uint32_t addr,
                           value);
 }
 
+static uint32_t *jit_mem_ptr(void *opaque, int space, uint32_t addr,
+                             uint32_t count)
+{
+    JitBackend *be = opaque;
+
+    /* As the regions in dsp_create_jit_backend */
+    switch (space) {
+    case DSP_SPACE_X:
+        if (addr < DSP_XRAM_SIZE && count <= DSP_XRAM_SIZE - addr) {
+            return be->xram + addr;
+        }
+        if (addr >= 0x1400 && addr < 0x1800 && count <= 0x1800 - addr) {
+            return be->xram + 0xC00 + (addr - 0x1400);
+        }
+        return NULL;
+    case DSP_SPACE_Y:
+        return addr < DSP_YRAM_SIZE && count <= DSP_YRAM_SIZE - addr ?
+                   be->yram + addr :
+                   NULL;
+    case DSP_SPACE_P:
+        return addr < DSP_PRAM_SIZE && count <= DSP_PRAM_SIZE - addr ?
+                   be->pram + addr :
+                   NULL;
+    default:
+        return NULL;
+    }
+}
+
 static uint32_t jit_read_peripheral(void *opaque, uint32_t address)
 {
     return read_peripheral((DSPState *)opaque, address);
@@ -396,6 +424,8 @@ void dsp_jit_init(DSPState *dsp)
     dsp->dma.mem_opaque = be->jit;
     dsp->dma.mem_read = jit_dma_mem_read;
     dsp->dma.mem_write = jit_dma_mem_write;
+    dsp->dma.mem_ptr = jit_mem_ptr;
+    dsp->dma.mem_ptr_opaque = be;
 }
 
 static void dsp_jit_finalize(DSPState *dsp)

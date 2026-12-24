@@ -43,11 +43,21 @@ typedef enum DSPDMARegister {
 typedef uint32_t (*dsp_dma_mem_read_func)(void *opaque, int space, uint32_t addr);
 typedef void (*dsp_dma_mem_write_func)(void *opaque, int space, uint32_t addr, uint32_t value);
 
+/*
+ * Where @count words from @addr are in host memory, or NULL if they are not
+ * all in one piece. Only their low 24 bits count. Do not write to P space
+ * this way: a backend has to know when code changes.
+ */
+typedef uint32_t *(*dsp_dma_mem_ptr_func)(void *opaque, int space,
+                                          uint32_t addr, uint32_t count);
+
 typedef struct DSPDMAState {
     /* DSP memory access (backend-agnostic) */
     void *mem_opaque;
     dsp_dma_mem_read_func mem_read;
     dsp_dma_mem_write_func mem_write;
+    dsp_dma_mem_ptr_func mem_ptr; /* Optional */
+    void *mem_ptr_opaque;
 
     /* System memory access */
     void *rw_opaque;

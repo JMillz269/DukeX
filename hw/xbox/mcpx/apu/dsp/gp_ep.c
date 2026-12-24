@@ -443,11 +443,19 @@ const MemoryRegionOps ep_ops = {
 void mcpx_apu_dsp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME])
 {
     /* Write VP results to the GP DSP MIXBUF */
-    for (int mixbin = 0; mixbin < NUM_MIXBINS; mixbin++) {
-        uint32_t base = GP_DSP_MIXBUF_BASE + mixbin * NUM_SAMPLES_PER_FRAME;
-        for (int sample = 0; sample < NUM_SAMPLES_PER_FRAME; sample++) {
-            dsp_write_memory(d->gp.dsp, 'X', base + sample,
-                             float_to_24b(mixbins[mixbin][sample]));
+    uint32_t *mixbuf =
+        dsp_memory_ptr(d->gp.dsp, DSP_SPACE_X, GP_DSP_MIXBUF_BASE,
+                       NUM_MIXBINS * NUM_SAMPLES_PER_FRAME);
+    if (mixbuf) {
+        float_to_24b_array(mixbuf, &mixbins[0][0],
+                           NUM_MIXBINS * NUM_SAMPLES_PER_FRAME);
+    } else {
+        for (int mixbin = 0; mixbin < NUM_MIXBINS; mixbin++) {
+            uint32_t base = GP_DSP_MIXBUF_BASE + mixbin * NUM_SAMPLES_PER_FRAME;
+            for (int sample = 0; sample < NUM_SAMPLES_PER_FRAME; sample++) {
+                dsp_write_memory(d->gp.dsp, 'X', base + sample,
+                                 float_to_24b(mixbins[mixbin][sample]));
+            }
         }
     }
     mcpx_apu_frame_part_done(APU_PART_MIXBUF);

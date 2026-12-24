@@ -122,6 +122,10 @@ uint32_t dsp_read_memory(DSPState *dsp, char space, uint32_t addr);
 void dsp_write_memory(DSPState *dsp, char space, uint32_t address,
                       uint32_t value);
 
+/* See dsp_dma_mem_ptr_func; NULL also if the backend has no such memory */
+uint32_t *dsp_memory_ptr(DSPState *dsp, int space, uint32_t addr,
+                         uint32_t count);
+
 /* Accessor functions for backend-independent state access */
 bool dsp_get_halt_requested(DSPState *dsp);
 void dsp_set_halt_requested(DSPState *dsp, bool idle);
