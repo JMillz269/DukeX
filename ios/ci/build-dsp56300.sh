@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Builds the audio DSP JIT (dsp56300) for iOS, with our patch that lets it run
-# from the app's dual-mapped JIT memory. Output: build-ios-dsp56300/.
+# Builds the audio DSP JIT (dsp56300) for iOS, with our patches: it runs from
+# the app's dual-mapped JIT memory, and compiles faster code. Output: build-ios-dsp56300/.
 # Needs the Rust toolchain that install-deps.sh sets up.
 set -euo pipefail
 
@@ -28,7 +28,10 @@ fi
 # Start from clean sources so an edited patch applies; cargo's target/ stays.
 git -C "${CHECKOUT}" checkout -q -- .
 git -C "${CHECKOUT}" clean -qfd -e target
-git -C "${CHECKOUT}" apply "${SOURCE_DIR}/ios/ci/patches/dsp56300-ios-jit.patch"
+# Then: compile blocks for the arithmetic mode they are entered in
+for patch in ios-jit known-mode; do
+  git -C "${CHECKOUT}" apply "${SOURCE_DIR}/ios/ci/patches/dsp56300-${patch}.patch"
+done
 
 # Link-time optimization across the library's crates.
 export CARGO_PROFILE_RELEASE_LTO=fat
