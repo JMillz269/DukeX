@@ -99,7 +99,8 @@ void pgraph_glsl_set_vsh_state(PGRAPHState *pg, VshState *state);
     DECL(S, specularParams, vec3, 1)                         \
     DECL(S, specularParamsBack, vec3, 1)                     \
     DECL(S, surfaceSize, vec2, 1)                            \
-    DECL(S, vshCarryFog, vec4, 1)
+    DECL(S, vshCarryFog, vec4, 1)                            \
+    DECL(S, lightType, int, NV2A_MAX_LIGHTS)
 
 DECL_UNIFORM_TYPES(VshUniform, VSH_UNIFORM_DECL_X)
 
@@ -110,7 +111,16 @@ typedef struct GenVshGlslOptions {
     int ubo_binding;
     /* Write Metal Shading Language; ubo_binding is the buffer index */
     bool msl;
+    /*
+     * Fixed function lighting: read each light's type from lightType, instead
+     * of writing another shader for every mix of lights
+     */
+    bool light_type_uniform;
 } GenVshGlslOptions;
+
+/* Whether that shader has the lightType uniform; it is left out otherwise */
+bool pgraph_glsl_vsh_has_light_type(const VshState *state,
+                                    GenVshGlslOptions opts);
 
 MString *pgraph_glsl_gen_vsh(const VshState *state,
                              GenVshGlslOptions glsl_opts);

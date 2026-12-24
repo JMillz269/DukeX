@@ -236,6 +236,10 @@ static MString *vsh_msl_assemble(const VshState *state, GenVshGlslOptions opts,
 
     /* Only now: these names are also struct members above */
     for (int i = 0; i < ARRAY_SIZE(VshUniformInfo); i++) {
+        if (i == VshUniform_lightType &&
+            !pgraph_glsl_vsh_has_light_type(state, opts)) {
+            continue;
+        }
         mstring_append_fmt(out, "#define %s vsh_u->%s\n",
                            VshUniformInfo[i].name, VshUniformInfo[i].name);
     }
@@ -284,8 +288,16 @@ static MString *vsh_msl_assemble(const VshState *state, GenVshGlslOptions opts,
     return out;
 }
 
+bool pgraph_glsl_vsh_has_light_type(const VshState *state,
+                                    GenVshGlslOptions opts)
+{
+    return opts.light_type_uniform && state->is_fixed_function &&
+           state->fixed_function.lighting;
+}
+
 MString *pgraph_glsl_gen_vsh(const VshState *state, GenVshGlslOptions opts)
 {
+    bool has_light_type = pgraph_glsl_vsh_has_light_type(state, opts);
     MString *uniforms = mstring_new();
     const char *u = opts.vulkan || opts.msl ? "" : "uniform ";
     for (int i = 0; i < ARRAY_SIZE(VshUniformInfo); i++) {
@@ -294,6 +306,9 @@ MString *pgraph_glsl_gen_vsh(const VshState *state, GenVshGlslOptions opts)
         if (i == VshUniform_inlineValue &&
             (!state->uniform_attrs ||
              opts.use_push_constants_for_uniform_attrs)) {
+            continue;
+        }
+        if (i == VshUniform_lightType && !has_light_type) {
             continue;
         }
         if (info->count == 1) {
@@ -443,7 +458,7 @@ MString *pgraph_glsl_gen_vsh(const VshState *state, GenVshGlslOptions opts)
     }
 
     if (state->is_fixed_function) {
-        pgraph_glsl_gen_vsh_ff(state, header, body);
+        pgraph_glsl_gen_vsh_ff(state, has_light_type, header, body);
     } else {
         mstring_append(body, "  oFog = vshCarryFog;\n");
         pgraph_glsl_gen_vsh_prog(
@@ -746,6 +761,12 @@ void pgraph_glsl_set_vsh_uniform_values(PGRAPHState *pg, const VshState *state,
                                "Uniform value size inconsistency");
             memcpy(values->lightLocalAttenuation, pg->light_local_attenuation,
                    sizeof(pg->light_local_attenuation));
+        }
+
+        if (locs[VshUniform_lightType] != -1) {
+            for (int i = 0; i < NV2A_MAX_LIGHTS; i++) {
+                values->lightType[i] = state->fixed_function.light[i];
+            }
         }
 
         if (locs[VshUniform_specularParams] != -1) {

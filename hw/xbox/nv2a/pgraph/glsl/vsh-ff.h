@@ -25,7 +25,8 @@
 #include "qemu/mstring.h"
 #include "vsh.h"
 
-void pgraph_glsl_gen_vsh_ff(const VshState *state, MString *header,
-                            MString *body);
+/* light_type_uniform: see GenVshGlslOptions */
+void pgraph_glsl_gen_vsh_ff(const VshState *state, bool light_type_uniform,
+                            MString *header, MString *body);
 
 #endif

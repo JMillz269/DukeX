@@ -79,8 +79,8 @@ static const char *vertex_color_factor(enum MaterialColorSource src)
     }
 }
 
-void pgraph_glsl_gen_vsh_ff(const VshState *state, MString *header,
-                            MString *body)
+void pgraph_glsl_gen_vsh_ff(const VshState *state, bool light_type_uniform,
+                            MString *header, MString *body)
 {
     int i, j;
     const bool two_side = state->fixed_function.light_two_side;
@@ -403,29 +403,61 @@ GLSL_DEFINE(backMaterialAlpha, GLSL_LTCTXA(NV_IGRAPH_XF_LTCTXA_BCM_COL) ".a")
             );
         }
 
-        for (i = 0; i < NV2A_MAX_LIGHTS; i++) {
-            if (state->fixed_function.light[i] == LIGHT_OFF) {
+        /*
+         * With the types as a uniform, one loop has the code for spot lights,
+         * which includes that for local ones, and the code for infinite ones.
+         */
+        static const enum VshLight loop_types[] = { LIGHT_SPOT,
+                                                    LIGHT_INFINITE };
+        const int num_lights =
+            light_type_uniform ? ARRAY_SIZE(loop_types) : NV2A_MAX_LIGHTS;
+
+        if (light_type_uniform) {
+            mstring_append_fmt(body, "for (int li = 0; li < %d; li++) {\n",
+                               NV2A_MAX_LIGHTS);
+        }
+
+        for (i = 0; i < num_lights; i++) {
+            const enum VshLight type = light_type_uniform ?
+                                           loop_types[i] :
+                                           state->fixed_function.light[i];
+            char index[12];
+
+            if (type == LIGHT_OFF) {
                 continue;
             }
 
-            mstring_append_fmt(body, "/* Light %d */ {\n", i);
+            if (light_type_uniform) {
+                snprintf(index, sizeof(index), "li");
+                if (type == LIGHT_SPOT) {
+                    mstring_append_fmt(body,
+                                       "if (lightType[li] == %d || "
+                                       "lightType[li] == %d) {\n",
+                                       LIGHT_LOCAL, LIGHT_SPOT);
+                } else {
+                    mstring_append_fmt(body, "if (lightType[li] == %d) {\n",
+                                       type);
+                }
+            } else {
+                snprintf(index, sizeof(index), "%d", i);
+                mstring_append_fmt(body, "/* Light %d */ {\n", i);
+            }
 
-            if (state->fixed_function.light[i] == LIGHT_LOCAL
-                    || state->fixed_function.light[i] == LIGHT_SPOT) {
+            if (type == LIGHT_LOCAL || type == LIGHT_SPOT) {
 
                 mstring_append_fmt(body,
                     "  vec3 tPos = tPosition.xyz/tPosition.w;\n"
-                    "  vec3 VP = lightLocalPosition[%d] - tPos;\n"
+                    "  vec3 VP = lightLocalPosition[%s] - tPos;\n"
                     "  float d = length(VP);\n"
-                    "  if (d <= lightLocalRange(%d)) {\n"  /* FIXME: Double check that range is inclusive */
+                    "  if (d <= lightLocalRange(%s)) {\n"  /* FIXME: Double check that range is inclusive */
                     "    VP = normalize(VP);\n"
-                    "    float attenuation = 1.0 / (lightLocalAttenuation[%d].x\n"
-                    "                                 + lightLocalAttenuation[%d].y * d\n"
-                    "                                 + lightLocalAttenuation[%d].z * d * d);\n"
+                    "    float attenuation = 1.0 / (lightLocalAttenuation[%s].x\n"
+                    "                                 + lightLocalAttenuation[%s].y * d\n"
+                    "                                 + lightLocalAttenuation[%s].z * d * d);\n"
                     "    vec3 halfVector = normalize(VP + %s);\n"
                     "    float nDotVP = max(0.0, dot(tNormal, VP));\n"
                     "    float nDotHV = max(0.0, dot(tNormal, halfVector));\n",
-                    i, i, i, i, i,
+                    index, index, index, index, index,
                     state->fixed_function.local_eye ? "VPeye" : "vec3(0.0, 0.0, 0.0)"
                 );
                 if (two_side) {
@@ -438,7 +470,7 @@ GLSL_DEFINE(backMaterialAlpha, GLSL_LTCTXA(NV_IGRAPH_XF_LTCTXA_BCM_COL) ".a")
                 }
             }
 
-            switch(state->fixed_function.light[i]) {
+            switch (type) {
             case LIGHT_INFINITE:
 
                 /* lightLocalRange will be 1e+30 here */
@@ -446,17 +478,17 @@ GLSL_DEFINE(backMaterialAlpha, GLSL_LTCTXA(NV_IGRAPH_XF_LTCTXA_BCM_COL) ".a")
                 mstring_append_fmt(body,
                     "  {\n"
                     "    float attenuation = 1.0;\n"
-                    "    vec3 lightDirection = normalize(lightInfiniteDirection[%d]);\n"
+                    "    vec3 lightDirection = normalize(lightInfiniteDirection[%s]);\n"
                     "    float nDotVP = max(0.0, dot(tNormal, lightDirection));\n",
-                    i);
+                    index);
                 if (state->fixed_function.local_eye) {
                     mstring_append(body,
                         "    vec3 halfVector = normalize(lightDirection + VPeye);\n"
                     );
                 } else {
                     mstring_append_fmt(body,
-                        "    vec3 halfVector = lightInfiniteHalfVector[%d];\n",
-                        i
+                        "    vec3 halfVector = lightInfiniteHalfVector[%s];\n",
+                        index
                     );
                 }
                 mstring_append(body,
@@ -479,14 +511,18 @@ GLSL_DEFINE(backMaterialAlpha, GLSL_LTCTXA(NV_IGRAPH_XF_LTCTXA_BCM_COL) ".a")
                  * When s >= 1.0, the vertex is inside the inner cone (1.0).
                  * When s <= 0.0 or s <= -L, the factor is clamped to 0.0.
                  */
+                if (light_type_uniform) {
+                    mstring_append_fmt(body, "    if (lightType[li] == %d) {\n",
+                                       LIGHT_SPOT);
+                }
                 mstring_append_fmt(body,
-                    "    vec4 spotDir = lightSpotDirection(%d);\n"
+                    "    vec4 spotDir = lightSpotDirection(%s);\n"
                     "    float spotDirDotVP = dot(spotDir.xyz, VP);\n"
                     "    float s = spotDirDotVP + spotDir.w;\n"
                     "    if (s <= 0.0) {\n"
                     "      attenuation = 0.0;\n"
                     "    } else if (s < 1.0) {\n"
-                    "      vec3 spotFalloff = lightSpotFalloff(%d);\n"
+                    "      vec3 spotFalloff = lightSpotFalloff(%s);\n"
                     "      float spotFactor = 0.0;\n"
                     "      if (s > -spotFalloff.x) {\n"
                     "        float denom = spotFalloff.y * s + spotFalloff.z;\n"
@@ -499,7 +535,10 @@ GLSL_DEFINE(backMaterialAlpha, GLSL_LTCTXA(NV_IGRAPH_XF_LTCTXA_BCM_COL) ".a")
                     "      }\n"
                     "      attenuation *= spotFactor;\n"
                     "    }\n",
-                    i, i);
+                    index, index);
+                if (light_type_uniform) {
+                    mstring_append(body, "    }\n");
+                }
                 break;
             default:
                 assert(!"Invalid light type");
@@ -522,10 +561,10 @@ GLSL_DEFINE(backMaterialAlpha, GLSL_LTCTXA(NV_IGRAPH_XF_LTCTXA_BCM_COL) ".a")
                 "        pf = clamp((nDotHV + specularParams.x) / denom, 0.0, 10000.0);\n"
                 "      }\n"
                 "    }\n"
-                "    vec3 lightAmbient = lightAmbientColor(%d) * attenuation;\n"
-                "    vec3 lightDiffuse = lightDiffuseColor(%d) * attenuation * nDotVP;\n"
-                "    vec3 lightSpecular = lightSpecularColor(%d) * attenuation * pf;\n",
-                i, i, i);
+                "    vec3 lightAmbient = lightAmbientColor(%s) * attenuation;\n"
+                "    vec3 lightDiffuse = lightDiffuseColor(%s) * attenuation * nDotVP;\n"
+                "    vec3 lightSpecular = lightSpecularColor(%s) * attenuation * pf;\n",
+                index, index, index);
 
             switch (state->fixed_function.ambient_src) {
             case MATERIAL_COLOR_SRC_MATERIAL:
@@ -584,17 +623,20 @@ GLSL_DEFINE(backMaterialAlpha, GLSL_LTCTXA(NV_IGRAPH_XF_LTCTXA_BCM_COL) ".a")
                     "        bPf = clamp((bNDotHV + specularParamsBack.x) / denom, 0.0, 10000.0);\n"
                     "      }\n"
                     "    }\n"
-                    "    oB0.rgb += %slightBackAmbientColor(%d) * attenuation;\n"
-                    "    oB0.rgb += %slightBackDiffuseColor(%d) * attenuation * bNDotVP;\n"
-                    "    oB1.rgb += %slightBackSpecularColor(%d) * attenuation * bPf;\n",
-                    vertex_color_factor(state->fixed_function.back_ambient_src), i,
-                    vertex_color_factor(state->fixed_function.back_diffuse_src), i,
-                    vertex_color_factor(state->fixed_function.back_specular_src), i);
+                    "    oB0.rgb += %slightBackAmbientColor(%s) * attenuation;\n"
+                    "    oB0.rgb += %slightBackDiffuseColor(%s) * attenuation * bNDotVP;\n"
+                    "    oB1.rgb += %slightBackSpecularColor(%s) * attenuation * bPf;\n",
+                    vertex_color_factor(state->fixed_function.back_ambient_src), index,
+                    vertex_color_factor(state->fixed_function.back_diffuse_src), index,
+                    vertex_color_factor(state->fixed_function.back_specular_src), index);
                 // clang-format on
             }
 
             mstring_append(body, "  }\n"
                                  "}\n");
+        }
+        if (light_type_uniform) {
+            mstring_append(body, "}\n");
         }
 
         if (!two_side) {

@@ -271,6 +271,7 @@ static bool fixed_function_only(int uniform)
     case VshUniform_lightInfiniteHalfVector:
     case VshUniform_lightLocalAttenuation:
     case VshUniform_lightLocalPosition:
+    case VshUniform_lightType:
     case VshUniform_ltc1:
     case VshUniform_ltctxa:
     case VshUniform_ltctxb:
@@ -734,6 +735,12 @@ static void build_program(PGRAPHMtlState *r, MtlProgram *program)
     GenVshGlslOptions vsh_opts = {
         .vulkan = true,
         .ubo_binding = MTL_VERTEX_UNIFORM_INDEX,
+        /*
+         * Hunter goes through hundreds of mixes of lights as things move past
+         * them. Each used to be a new shader, about 100 ms to build, with its
+         * draws skipped until then (849 in log cf70eeba).
+         */
+        .light_type_uniform = true,
     };
     MString *vsh_code = pgraph_glsl_gen_vsh(&program->state.vsh, vsh_opts);
 

@@ -267,9 +267,9 @@ char *pgraph_mtl_translate_glsl(bool fragment, const char *glsl,
 
 /*
  * Directly written shaders declare the uniform struct with MSL's own types,
- * laid out as MSL lays those out. skip is a member left out, or -1.
+ * laid out as MSL lays those out. skip has a bit for each member left out.
  */
-static void msl_layout(const UniformInfo *infos, int num_infos, int skip,
+static void msl_layout(const UniformInfo *infos, int num_infos, uint32_t skip,
                        MtlShaderLayout *layout)
 {
     uint32_t offset = 0;
@@ -280,7 +280,7 @@ static void msl_layout(const UniformInfo *infos, int num_infos, int skip,
         const UniformInfo *info = &infos[i];
         uint32_t columns = 1, size, align;
 
-        if (i == skip) {
+        if (skip & (1u << i)) {
             continue;
         }
         MtlUniform *u = &layout->uniforms[layout->num_uniforms++];
@@ -334,8 +334,14 @@ char *pgraph_mtl_gen_vsh_msl(const VshState *state, GenVshGlslOptions opts,
     char *msl = g_strdup(mstring_get_str(code));
     mstring_unref(code);
 
-    msl_layout(VshUniformInfo, VshUniform__COUNT,
-               state->uniform_attrs ? -1 : VshUniform_inlineValue, layout);
+    uint32_t skip = 0;
+    if (!state->uniform_attrs) {
+        skip |= 1u << VshUniform_inlineValue;
+    }
+    if (!pgraph_glsl_vsh_has_light_type(state, opts)) {
+        skip |= 1u << VshUniform_lightType;
+    }
+    msl_layout(VshUniformInfo, VshUniform__COUNT, skip, layout);
     return msl;
 }
 
@@ -354,7 +360,7 @@ char *pgraph_mtl_gen_psh_msl(const PshState *state, GenPshGlslOptions opts,
     mstring_unref(code);
 
     QEMU_BUILD_BUG_ON(PshUniform__COUNT > MTL_MAX_UNIFORMS);
-    msl_layout(PshUniformInfo, PshUniform__COUNT, -1, layout);
+    msl_layout(PshUniformInfo, PshUniform__COUNT, 0, layout);
     for (int i = 0; i < MTL_NUM_TEXTURES; i++) {
         if (!samplers[i]) {
             continue;
