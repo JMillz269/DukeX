@@ -64,6 +64,15 @@
  */
 #define MIN_WAIT_GAP_US 28000
 
+/*
+ * At 60 fps frames wait behind others, so what is measured there (often the
+ * game's intro) is wrong at 30: each has its own target. This many frames in a
+ * row tell that the game changed, and this many more let the wait settle before
+ * measuring.
+ */
+#define CHANGE_FRAMES 30
+#define PACE_FRAMES 90
+
 /* Frames that tell how long one usually takes from the flip to the screen */
 #define USUAL_FRAMES 64
 
@@ -86,8 +95,12 @@ static struct {
     float samples[MAX_SAMPLES];
     unsigned int num_samples;
 
-    /* Time to the screen to aim for (at 60 Hz), 0: not known yet */
-    double target_ms;
+    /* The game flips at 30 fps or so, see MIN_WAIT_GAP_US */
+    bool slow;
+    unsigned int other_frames, pace_frames;
+
+    /* Time to the screen to aim for (at 60 Hz), by slow; 0: not known yet */
+    double target_ms[2];
     double c, s; /* Mean direction, with one refresh as a full turn */
     unsigned int frames, uneven;
     int64_t swept_us, retry_us;
@@ -174,12 +187,33 @@ static void end_sweep(int64_t now)
     unsigned int n = state.num_samples;
 
     qsort(state.samples, n, sizeof(state.samples[0]), compare_float);
-    state.target_ms = state.samples[n / 2];
+    state.target_ms[state.slow] = state.samples[n / 2];
     state.c = state.s = 0.0;
     state.frames = state.uneven = 0;
     state.swept_us = now;
     state.sweeping = false;
     state.sweeps++;
+}
+
+static void check_pace(void)
+{
+    state.pace_frames++;
+    if (state.slow == xemu_ios_frame_lock_waits()) {
+        state.other_frames = 0;
+        return;
+    }
+    if (++state.other_frames < CHANGE_FRAMES) {
+        return;
+    }
+    state.slow = !state.slow;
+    state.other_frames = state.pace_frames = 0;
+    state.c = state.s = 0.0;
+    state.frames = state.uneven = state.num_latency = 0;
+    if (state.target_ms[state.slow] > 0.0) {
+        state.sweeping = false;
+    } else {
+        start_sweep();
+    }
 }
 
 static void check_result(int64_t now)
@@ -210,7 +244,8 @@ static double period_ms(void)
  */
 static double target_ms(void)
 {
-    return state.target_ms - (REFRESH_MS - period_ms()) / 2 + EARLIER_MS;
+    return state.target_ms[state.slow] - (REFRESH_MS - period_ms()) / 2 +
+           EARLIER_MS;
 }
 
 double xemu_ios_frame_lock_take_flip(void)
@@ -325,13 +360,14 @@ void xemu_ios_frame_lock_shown(double flip, double ready, double shown,
     }
     state.log_frames++;
     state.sum_ms += ms;
+    check_pace();
 
     if (flip > 0.0) {
         note_latency((shown - flip) * 1000.0);
     }
 
     if (state.sweeping) {
-        if (state.fast) {
+        if (state.fast || state.pace_frames < PACE_FRAMES) {
             start_sweep();
         } else {
             if (state.num_samples < MAX_SAMPLES) {
