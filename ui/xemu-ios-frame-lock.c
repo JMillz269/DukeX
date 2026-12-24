@@ -88,20 +88,24 @@
  * After a late frame at 60 fps every later one waits in the queue for one
  * refresh more, for good: as many come in as go out. In Hunter (log 3c019cb5)
  * that was 47 ms from the flip to the screen instead of 31, for 70% of the
- * run. All drawables are in use then, so getting one takes a while. So leave
- * out one frame when that is so for this many in a row. That does not help if
- * the GPU needs the time, but nothing seen in the queue tells: there, half of
- * the frames are done just after they get their drawable, whatever the game
- * draws (log cf70eeba).
+ * run. So leave out one frame when that is so for this many in a row.
  */
-#define QUEUED_US 4000
 #define QUEUED_FRAMES 60
 /* If the queue is back this soon, it may be needed: try less often */
-#define CALM_US (15 * 1000 * 1000LL)
+#define CALM_US (5 * 1000 * 1000LL)
 #define MIN_LEAVE_OUT_US (5 * 1000 * 1000LL)
 #define MAX_LEAVE_OUT_US (640 * 1000 * 1000LL)
-/* Times to measure again as frames were in the queue, for games that need it */
-#define MAX_QUEUE_SWEEPS 3
+/*
+ * While measuring, the queue must be empty: the time to the screen in a queue
+ * says nothing about how soon a frame can get there. Runs measured like that
+ * aimed for 36-44 ms and had 5 or 6 late frames a minute, one with an empty
+ * queue for 30 ms and had less than one (logs f463c07c, cf70eeba, 3c019cb5).
+ * All drawables are in use with a queue, so getting one takes a while. The
+ * latest frames of a round may wait for one too; hence the limit.
+ */
+#define SWEEP_QUEUED_US 1000
+#define SWEEP_QUEUED_FRAMES 10
+#define SWEEP_MAX_LEFT_OUT 20
 
 #define MAX_SAMPLES 1024
 
@@ -117,7 +121,7 @@ static struct {
     bool sweeping;
     double swept_ms;
     float samples[MAX_SAMPLES];
-    unsigned int num_samples, queued_samples;
+    unsigned int num_samples, sweep_left_out;
 
     /* The game flips at 30 fps or so, see MIN_WAIT_GAP_US */
     bool slow;
@@ -137,8 +141,6 @@ static struct {
     unsigned int queued_frames;
     int64_t left_out_us, leave_out_gap_us;
     bool queue_judged; /* Whether that gap is up to date */
-    bool target_queued; /* The 60 fps target is from frames in the queue */
-    unsigned int queue_sweeps;
 
     /* For the log */
     double error_ms, sum_ms;
@@ -212,7 +214,8 @@ static void start_sweep(void)
 {
     state.sweeping = true;
     state.swept_ms = 0.0;
-    state.num_samples = state.queued_samples = 0;
+    state.num_samples = state.sweep_left_out = 0;
+    state.queued_frames = 0;
 }
 
 static void end_sweep(int64_t now)
@@ -221,9 +224,7 @@ static void end_sweep(int64_t now)
 
     qsort(state.samples, n, sizeof(state.samples[0]), compare_float);
     state.target_ms[state.slow] = state.samples[n / 2];
-    if (!state.slow) {
-        state.target_queued = state.queued_samples > n / 2;
-    }
+    state.queued_frames = 0;
     state.c = state.s = 0.0;
     state.frames = state.uneven = 0;
     state.swept_us = now;
@@ -345,20 +346,20 @@ bool xemu_ios_frame_lock_leave_out(double flip)
         return false;
     }
     pthread_mutex_lock(&state.lock);
-    leave_out = state.queued_frames >= QUEUED_FRAMES &&
-                now - state.left_out_us >= state.leave_out_gap_us;
-    if (leave_out) {
-        /* Frames in the queue have other last moments than those without */
-        if (state.sweeping) {
-            start_sweep();
-        } else if (state.target_queued &&
-                   state.queue_sweeps < MAX_QUEUE_SWEEPS) {
-            state.queue_sweeps++;
-            start_sweep();
+    if (state.sweeping) {
+        leave_out = state.queued_frames >= SWEEP_QUEUED_FRAMES &&
+                    state.sweep_left_out < SWEEP_MAX_LEFT_OUT;
+        state.sweep_left_out += leave_out;
+    } else {
+        leave_out = state.queued_frames >= QUEUED_FRAMES &&
+                    now - state.left_out_us >= state.leave_out_gap_us;
+        if (leave_out) {
+            state.left_out_us = now;
+            state.queue_judged = false;
         }
+    }
+    if (leave_out) {
         state.queued_frames = 0;
-        state.left_out_us = now;
-        state.queue_judged = false;
         state.log_left_out++;
     }
     pthread_mutex_unlock(&state.lock);
@@ -371,17 +372,26 @@ void xemu_ios_frame_lock_drawable(double flip, int64_t waited_us)
         return;
     }
     pthread_mutex_lock(&state.lock);
-    state.queued_samples += state.sweeping && waited_us >= QUEUED_US;
-    if (waited_us < QUEUED_US || xemu_ios_frame_lock_waits()) {
+    if (state.sweeping) {
+        bool queued =
+            waited_us >= SWEEP_QUEUED_US && !xemu_ios_frame_lock_waits();
+        state.queued_frames = queued ? state.queued_frames + 1 : 0;
+    }
+    pthread_mutex_unlock(&state.lock);
+}
+
+/* A frame got to the screen this long after its flip, at 60 fps */
+static void note_queue(double latency_ms, int64_t now)
+{
+    if (state.fast || latency_ms < target_ms() + REFRESH_MS / 2) {
         state.queued_frames = 0;
     } else if (++state.queued_frames >= QUEUED_FRAMES && !state.queue_judged) {
-        bool soon = g_get_monotonic_time() - state.left_out_us < CALM_US;
+        bool soon = now - state.left_out_us < CALM_US;
         state.leave_out_gap_us =
             soon ? MIN(state.leave_out_gap_us * 2, MAX_LEAVE_OUT_US) :
                    MIN_LEAVE_OUT_US;
         state.queue_judged = true;
     }
-    pthread_mutex_unlock(&state.lock);
 }
 
 static void note_latency(double latency_ms)
@@ -485,6 +495,9 @@ void xemu_ios_frame_lock_shown(double flip, double ready, double shown,
         state.s += (sin(turn) - state.s) * 0.05;
         state.error_ms = atan2(state.s, state.c) * period_ms() / (2 * M_PI);
         state.frames++;
+        if (!state.slow) {
+            note_queue(ms, now);
+        }
         if (!state.fast) {
             check_result(now);
         }
