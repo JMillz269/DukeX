@@ -240,8 +240,105 @@ static void throttle(MCPXAPUState *d)
     }
 }
 
+#ifdef CONFIG_IOS
+#define APU_SLOW_FRAME_NS (10 * SCALE_MS)
+
+static struct {
+    int64_t last_ns;
+    int64_t part_ns[APU_PART__COUNT]; /* of this frame */
+    int64_t total_ns[APU_PART__COUNT];
+    int64_t frame_max_ns;
+    int64_t window_start_ns;
+    int frames;
+} frame_time;
+
+static int64_t lock_wait_ns, lock_wait_max_ns;
+static int lock_waits;
+
+void mcpx_apu_frame_part_done(APUFramePart part)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+
+    frame_time.part_ns[part] += now - frame_time.last_ns;
+    frame_time.last_ns = now;
+}
+
+void mcpx_apu_note_lock_wait(int64_t ns)
+{
+    /* Written with the BQL held, taken by the APU thread: may miss one */
+    qatomic_set(&lock_wait_ns, qatomic_read(&lock_wait_ns) + ns);
+    qatomic_set(&lock_wait_max_ns, MAX(qatomic_read(&lock_wait_max_ns), ns));
+    qatomic_set(&lock_waits, qatomic_read(&lock_waits) + 1);
+}
+
+static void frame_time_print(const char *what, const int64_t *ns)
+{
+    fprintf(stderr,
+            "xemu_ios: audio: %s: voice_list=%.1fms locked_voice=%.1fms "
+            "voices=%.1fms mixbuf=%.1fms gp=%.1fms ep=%.1fms output=%.1fms",
+            what, ns[APU_PART_VOICE_LIST] / 1e6,
+            ns[APU_PART_LOCKED_VOICE] / 1e6, ns[APU_PART_VOICES] / 1e6,
+            ns[APU_PART_MIXBUF] / 1e6, ns[APU_PART_GP] / 1e6,
+            ns[APU_PART_EP] / 1e6, ns[APU_PART_OUTPUT] / 1e6);
+}
+
+static int64_t frame_time_begin(void)
+{
+    memset(frame_time.part_ns, 0, sizeof(frame_time.part_ns));
+    frame_time.last_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    return frame_time.last_ns;
+}
+
+/*
+ * The emulated CPU waits for this thread when it locks a voice, with the BQL
+ * held: a frame that takes long freezes picture, sound and touch. Log what
+ * such a frame did, and where the time goes over 5 s.
+ */
+static void frame_time_end(int64_t start_ns)
+{
+    static int slow_lines;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    int64_t frame_ns = now - start_ns;
+
+    for (int i = 0; i < APU_PART__COUNT; i++) {
+        frame_time.total_ns[i] += frame_time.part_ns[i];
+    }
+    frame_time.frames++;
+    frame_time.frame_max_ns = MAX(frame_time.frame_max_ns, frame_ns);
+
+    if (frame_ns >= APU_SLOW_FRAME_NS && slow_lines < 200) {
+        slow_lines++;
+        frame_time_print("slow frame", frame_time.part_ns);
+        fprintf(stderr, " total=%.1fms\n", frame_ns / 1e6);
+    }
+
+    if (!frame_time.window_start_ns) {
+        frame_time.window_start_ns = start_ns;
+    }
+    if (now - frame_time.window_start_ns < 5 * NANOSECONDS_PER_SECOND) {
+        return;
+    }
+
+    frame_time_print("thread", frame_time.total_ns);
+    fprintf(stderr,
+            " frames=%d frame_max=%.1fms | cpu waited for it: %d times %.1fms "
+            "max=%.1fms\n",
+            frame_time.frames, frame_time.frame_max_ns / 1e6,
+            qatomic_xchg(&lock_waits, 0), qatomic_xchg(&lock_wait_ns, 0) / 1e6,
+            qatomic_xchg(&lock_wait_max_ns, 0) / 1e6);
+
+    memset(frame_time.total_ns, 0, sizeof(frame_time.total_ns));
+    frame_time.frame_max_ns = 0;
+    frame_time.frames = 0;
+    frame_time.window_start_ns = now;
+}
+#endif
+
 static void se_frame(MCPXAPUState *d)
 {
+#ifdef CONFIG_IOS
+    int64_t frame_start_ns = frame_time_begin();
+#endif
     mcpx_apu_update_dsp_preference(d);
     mcpx_debug_begin_frame();
     g_dbg.gp_realtime = d->gp.realtime;
@@ -271,11 +368,15 @@ static void se_frame(MCPXAPUState *d)
     mcpx_apu_vp_frame(d, mixbins);
     mcpx_apu_dsp_frame(d, mixbins);
     mcpx_apu_monitor_frame(d);
+    mcpx_apu_frame_part_done(APU_PART_OUTPUT);
 
     d->ep_frame_div++;
     d->frame_work_acc_us += qemu_clock_get_us(QEMU_CLOCK_REALTIME) - start_us;
 
     mcpx_debug_end_frame();
+#ifdef CONFIG_IOS
+    frame_time_end(frame_start_ns);
+#endif
 }
 
 static void *mcpx_apu_frame_thread(void *arg)

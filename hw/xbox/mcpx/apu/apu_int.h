@@ -136,4 +136,27 @@ void mcpx_apu_monitor_init(MCPXAPUState *d, Error **errp);
 void mcpx_apu_monitor_finalize(MCPXAPUState *d);
 void mcpx_apu_monitor_frame(MCPXAPUState *d);
 
+/* What a frame of the APU thread spends its time on, for the iOS log */
+typedef enum APUFramePart {
+    APU_PART_VOICE_LIST,
+    APU_PART_LOCKED_VOICE, /* waits with d->lock released */
+    APU_PART_VOICES,
+    APU_PART_MIXBUF,
+    APU_PART_GP,
+    APU_PART_EP,
+    APU_PART_OUTPUT,
+    APU_PART__COUNT,
+} APUFramePart;
+
+#ifdef CONFIG_IOS
+/* Adds the time since the last call to @part. APU thread only. */
+void mcpx_apu_frame_part_done(APUFramePart part);
+/* The emulated CPU waited @ns for d->lock. */
+void mcpx_apu_note_lock_wait(int64_t ns);
+#else
+static inline void mcpx_apu_frame_part_done(APUFramePart part)
+{
+}
+#endif
+
 #endif

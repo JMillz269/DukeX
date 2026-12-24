@@ -450,6 +450,7 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_
                              float_to_24b(mixbins[mixbin][sample]));
         }
     }
+    mcpx_apu_frame_part_done(APU_PART_MIXBUF);
 
     bool ep_enabled = (d->ep.regs[NV_PAPU_EPRST] & NV_PAPU_GPRST_GPRST) &&
                       (d->ep.regs[NV_PAPU_EPRST] & NV_PAPU_GPRST_GPDSPRST);
@@ -477,6 +478,7 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_
             }
         }
     }
+    mcpx_apu_frame_part_done(APU_PART_GP);
 
     /* Run EP */
     if ((d->ep.regs[NV_PAPU_EPRST] & NV_PAPU_GPRST_GPRST) &&
@@ -491,6 +493,7 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_
             g_dbg.ep.cycles = dsp_get_cycle_count(d->ep.dsp);
         }
     }
+    mcpx_apu_frame_part_done(APU_PART_EP);
 }
 
 void mcpx_apu_dsp_init(MCPXAPUState *d)

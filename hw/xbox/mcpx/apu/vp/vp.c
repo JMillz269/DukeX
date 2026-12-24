@@ -399,7 +399,15 @@ static bool voice_lock_signal(void)
 static void voice_lock(MCPXAPUState *d, uint16_t v, bool lock)
 {
     assert(v < MCPX_HW_MAX_VOICES);
+#ifdef CONFIG_IOS
+    if (qemu_mutex_trylock(&d->lock)) {
+        int64_t start = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+        qemu_mutex_lock(&d->lock);
+        mcpx_apu_note_lock_wait(qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - start);
+    }
+#else
     qemu_mutex_lock(&d->lock);
+#endif
 
     uint64_t mask = 1LL << (v % 64);
     if (lock) {
@@ -2080,6 +2088,7 @@ voice_work_dispatch(MCPXAPUState *d,
 
         qemu_cond_timedwait(&d->cond, &d->lock, 1);
     }
+    mcpx_apu_frame_part_done(APU_PART_LOCKED_VOICE);
 
     qemu_mutex_lock(&vwd->lock);
 
@@ -2257,6 +2266,7 @@ void mcpx_apu_vp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_P
         }
     }
 #ifdef CONFIG_IOS
+    mcpx_apu_frame_part_done(APU_PART_VOICE_LIST);
     int64_t dispatch_start = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
     int queued_voices = d->vp.voice_work_dispatch.queue_len;
 #endif
@@ -2280,6 +2290,7 @@ void mcpx_apu_vp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_P
         memset(d->vp.sample_buf, 0, sizeof(d->vp.sample_buf));
         memset(mixbins, 0, sizeof(float[32][32]));
     }
+    mcpx_apu_frame_part_done(APU_PART_VOICES);
 }
 
 void mcpx_apu_vp_init(MCPXAPUState *d)
