@@ -64,6 +64,7 @@ final class NativeMetalPresenterHost {
         ) as? Bool ?? true
     }
     private var geometryDisplayLink: CADisplayLink?
+    private var refreshRateDisplayLink: CADisplayLink?
     private var lastLoggedGeometry: CGSize = .zero
     private var isSyncingGeometry = false
     private var pendingManicSkinLayoutRefresh = false
@@ -260,6 +261,7 @@ final class NativeMetalPresenterHost {
             NativeMetalDiagnostics.log("GLOBAL_ROUTER", "disabled reason=direct-uikit-touch-test")
         }
         startGeometryDisplayLink()
+        startRefreshRateDisplayLink()
         forcePresenterLayout(reason: "start")
 
         let layer = presenterView.metalLayer
@@ -795,6 +797,25 @@ final class NativeMetalPresenterHost {
         NativeMetalDiagnostics.logHeartbeat(host: self)
         syncPresenterGeometry(reason: "display-link")
     }
+
+    /*
+     * Games flip at 60 fps at most, so ask a ProMotion screen for 60 Hz. There
+     * is no setting for the refresh rate itself: the system picks one from what
+     * its display links and animations ask for, and may still go higher.
+     */
+    private func startRefreshRateDisplayLink() {
+        guard refreshRateDisplayLink == nil, UIScreen.main.maximumFramesPerSecond > 60 else {
+            return
+        }
+
+        let displayLink = CADisplayLink(target: self, selector: #selector(handleRefreshRateDisplayLink(_:)))
+        displayLink.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 60, preferred: 60)
+        displayLink.add(to: .main, forMode: .common)
+        refreshRateDisplayLink = displayLink
+    }
+
+    /* Only the rate it asks for matters */
+    @objc private func handleRefreshRateDisplayLink(_ displayLink: CADisplayLink) {}
 
     private func handleGeometryChange(reason: String) {
         NativeMetalDiagnostics.log(
@@ -2911,6 +2932,8 @@ final class NativeMetalPresenterHost {
     func stop() {
         geometryDisplayLink?.invalidate()
         geometryDisplayLink = nil
+        refreshRateDisplayLink?.invalidate()
+        refreshRateDisplayLink = nil
         removeExternalScreenObservers()
         runLoopTimers.forEach { $0.invalidate() }
         runLoopTimers.removeAll()
