@@ -3110,7 +3110,7 @@ static void late_present_now(MtlBackend *backend, id<MTLTexture> frame,
             __atomic_fetch_add(&backend->late_skipped, 1, __ATOMIC_RELAXED);
             return;
         }
-        xemu_ios_frame_lock_drawable(flip, (int64_t)(waited * 1e6), true);
+        xemu_ios_frame_lock_drawable(flip, (int64_t)(waited * 1e6));
 
         id<MTLTexture> target = drawable.texture;
         MTLRenderPassDescriptor *pass =

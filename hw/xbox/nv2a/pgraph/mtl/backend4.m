@@ -4056,8 +4056,7 @@ static void late_present_now(MtlBackend *backend)
             __atomic_fetch_add(&backend->late_skipped, 1, __ATOMIC_RELAXED);
             return;
         }
-        xemu_ios_frame_lock_drawable(flip, waited / 1000,
-                                     main_done(backend, ready));
+        xemu_ios_frame_lock_drawable(flip, waited / 1000);
 
         /* The newest frame now, which may have come in while waiting */
         pthread_mutex_lock(&backend->late_lock);

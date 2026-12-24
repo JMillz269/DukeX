@@ -40,8 +40,8 @@ void xemu_ios_frame_lock_ready(double flip, bool ready);
  */
 bool xemu_ios_frame_lock_leave_out(double flip);
 
-/* How long it took to get the drawable, and if the GPU was done by then */
-void xemu_ios_frame_lock_drawable(double flip, int64_t waited_us, bool ready);
+/* How long it took to get the drawable */
+void xemu_ios_frame_lock_drawable(double flip, int64_t waited_us);
 
 /*
  * A frame reached the screen (times as above; 0: unknown). ready: when iOS had
