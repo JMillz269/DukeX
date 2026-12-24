@@ -20,6 +20,15 @@ final class ManicSkinTouchControlsView: UIView {
 
     private(set) var lastDirectTouchDeliveryTime: CFTimeInterval = 0
     private var lastTouchDelayLogTime: TimeInterval = 0
+    /* How late touches reached us since the last log line, in seconds */
+    private var touchDelayWindowStart: TimeInterval = 0
+    private var touchDelayCount = 0
+    private var touchDelayOver30 = 0
+    private var touchDelaySum: TimeInterval = 0
+    private var touchDelayMax: TimeInterval = 0
+    private var touchLiftCount = 0
+    private var touchLiftDelayMax: TimeInterval = 0
+    private var touchMissedLifts = 0
 
     private let skin: ManicSkin
     private let portraitSkin: ManicSkin?
@@ -154,6 +163,7 @@ final class ManicSkinTouchControlsView: UIView {
             "count=\(touches.count) touches=\(touches.map { NativeMetalDiagnostics.touch($0, in: self) }.joined(separator: " | "))"
         )
         for touch in touches {
+            noteTouchDelay(touch)
             beginTracking(touch)
         }
     }
@@ -177,6 +187,7 @@ final class ManicSkinTouchControlsView: UIView {
             "count=\(touches.count) touches=\(touches.map { NativeMetalDiagnostics.touch($0, in: self) }.joined(separator: " | "))"
         )
         for touch in touches {
+            noteTouchDelay(touch)
             endTracking(touch, cancelled: false)
         }
     }
@@ -188,12 +199,50 @@ final class ManicSkinTouchControlsView: UIView {
             "count=\(touches.count) touches=\(touches.map { NativeMetalDiagnostics.touch($0, in: self) }.joined(separator: " | "))"
         )
         for touch in touches {
+            noteTouchDelay(touch)
             endTracking(touch, cancelled: true)
         }
     }
 
     private func markDirectTouchDelivery() {
         lastDirectTouchDeliveryTime = CACurrentMediaTime()
+    }
+
+    /// Logs how late touches reached us, every 5 s in which there were any.
+    private func countTouchDelay(_ delay: TimeInterval, lifted: Bool, now: TimeInterval) {
+        if now - touchDelayWindowStart >= 5 {
+            if touchDelayCount > 0 {
+                NSLog(
+                    "DukeX touch: events=%d late_avg=%.1fms late_max=%.0fms over_30ms=%d lifts=%d lift_late_max=%.0fms missed_lifts=%d",
+                    touchDelayCount,
+                    touchDelaySum / Double(touchDelayCount) * 1000,
+                    touchDelayMax * 1000,
+                    touchDelayOver30,
+                    touchLiftCount,
+                    touchLiftDelayMax * 1000,
+                    touchMissedLifts
+                )
+            }
+            touchDelayWindowStart = now
+            touchDelayCount = 0
+            touchDelayOver30 = 0
+            touchDelaySum = 0
+            touchDelayMax = 0
+            touchLiftCount = 0
+            touchLiftDelayMax = 0
+            touchMissedLifts = 0
+        }
+
+        touchDelayCount += 1
+        touchDelaySum += delay
+        touchDelayMax = max(touchDelayMax, delay)
+        if delay > 0.03 {
+            touchDelayOver30 += 1
+        }
+        if lifted {
+            touchLiftCount += 1
+            touchLiftDelayMax = max(touchLiftDelayMax, delay)
+        }
     }
 
     /// Records in the log when touches reach us late, at most once a second.
@@ -206,6 +255,7 @@ final class ManicSkinTouchControlsView: UIView {
         }
         let now = ProcessInfo.processInfo.systemUptime
         let delay = now - touch.timestamp
+        countTouchDelay(delay, lifted: touch.phase == .ended || touch.phase == .cancelled, now: now)
         guard delay > 0.1, now - lastTouchDelayLogTime > 1 else {
             return
         }
@@ -834,7 +884,12 @@ final class ManicSkinTouchControlsView: UIView {
     @objc private func releaseStaleTouches() {
         let stale = activeTouches.filter { $0.value.isStale }.map { $0.key }
         for key in stale {
-            NSLog("DukeX touch: released a control whose touch had already ended")
+            touchMissedLifts += 1
+            let lifted = activeTouches[key]?.uiTouch?.timestamp
+            NSLog(
+                "DukeX touch: released a control whose touch had already ended (%.0f ms ago)",
+                lifted.map { (ProcessInfo.processInfo.systemUptime - $0) * 1000 } ?? -1
+            )
             endTracking(key: key, cancelled: true)
         }
     }
