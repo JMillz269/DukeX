@@ -35,6 +35,15 @@ bool xemu_ios_frame_lock_wait(double flip);
 void xemu_ios_frame_lock_ready(double flip, bool ready);
 
 /*
+ * Before taking a drawable for that frame: whether to leave it out, so that
+ * those after it do not wait in the queue for the screen.
+ */
+bool xemu_ios_frame_lock_leave_out(double flip);
+
+/* How long it took to get the drawable, and if the GPU was done by then */
+void xemu_ios_frame_lock_drawable(double flip, int64_t waited_us, bool ready);
+
+/*
  * A frame reached the screen (times as above; 0: unknown). ready: when iOS had
  * it and the GPU was done with it. repeat: the frame was there already, only
  * the controls are new.

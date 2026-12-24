@@ -84,6 +84,21 @@
 /* Once a 120 Hz screen was seen, expect it for this long */
 #define FAST_US (30 * 1000 * 1000LL)
 
+/*
+ * After a late frame at 60 fps every later one waits in the queue for one
+ * refresh more, for good: as many come in as go out. In Hunter (log 3c019cb5)
+ * that was 47 ms from the flip to the screen instead of 31, for 70% of the
+ * run. All drawables are in use then, so getting one takes a while. If the GPU
+ * is done with the frame by that time, it could have been shown a refresh
+ * sooner. So leave out one frame when that is so for this many in a row.
+ */
+#define QUEUED_US 4000
+#define QUEUED_FRAMES 60
+/* If the queue is back this soon, it may be needed: try less often */
+#define CALM_US (15 * 1000 * 1000LL)
+#define MIN_LEAVE_OUT_US (5 * 1000 * 1000LL)
+#define MAX_LEAVE_OUT_US (640 * 1000 * 1000LL)
+
 #define MAX_SAMPLES 1024
 
 static struct {
@@ -115,12 +130,19 @@ static struct {
     unsigned int num_latency;
     double usual_ms; /* Median */
 
+    unsigned int queued_frames;
+    int64_t left_out_us, leave_out_gap_us;
+    bool queue_judged; /* Whether that gap is up to date */
+
     /* For the log */
     double error_ms, sum_ms;
     unsigned int log_frames, log_uneven, log_waited, log_late, sweeps;
+    unsigned int log_left_out;
 } state = { .lock = PTHREAD_MUTEX_INITIALIZER,
             .sweeping = true,
-            .retry_us = MIN_RETRY_US };
+            .retry_us = MIN_RETRY_US,
+            .left_out_us = -CALM_US,
+            .leave_out_gap_us = MIN_LEAVE_OUT_US };
 
 /* The clock of CACurrentMediaTime and of the times Metal reports, in us */
 static int64_t host_time_us(void)
@@ -305,6 +327,46 @@ void xemu_ios_frame_lock_ready(double flip, bool ready)
     pthread_mutex_unlock(&state.lock);
 }
 
+bool xemu_ios_frame_lock_leave_out(double flip)
+{
+    int64_t now = g_get_monotonic_time();
+    bool leave_out;
+
+    if (flip <= 0.0) {
+        return false;
+    }
+    pthread_mutex_lock(&state.lock);
+    /* Not while measuring, as that needs the same queue all the time */
+    leave_out = state.queued_frames >= QUEUED_FRAMES && !state.sweeping &&
+                now - state.left_out_us >= state.leave_out_gap_us;
+    if (leave_out) {
+        state.queued_frames = 0;
+        state.left_out_us = now;
+        state.queue_judged = false;
+        state.log_left_out++;
+    }
+    pthread_mutex_unlock(&state.lock);
+    return leave_out;
+}
+
+void xemu_ios_frame_lock_drawable(double flip, int64_t waited_us, bool ready)
+{
+    if (flip <= 0.0) {
+        return;
+    }
+    pthread_mutex_lock(&state.lock);
+    if (waited_us < QUEUED_US || !ready || xemu_ios_frame_lock_waits()) {
+        state.queued_frames = 0;
+    } else if (++state.queued_frames >= QUEUED_FRAMES && !state.queue_judged) {
+        bool soon = g_get_monotonic_time() - state.left_out_us < CALM_US;
+        state.leave_out_gap_us =
+            soon ? MIN(state.leave_out_gap_us * 2, MAX_LEAVE_OUT_US) :
+                   MIN_LEAVE_OUT_US;
+        state.queue_judged = true;
+    }
+    pthread_mutex_unlock(&state.lock);
+}
+
 static void note_latency(double latency_ms)
 {
     float sorted[USUAL_FRAMES];
@@ -447,7 +509,7 @@ void xemu_ios_frame_lock_log(void)
             "xemu_ios: frame lock: %s: frames=%u uneven=%u "
             "%s_to_screen avg=%.1fms target=%.1fms error=%.1fms "
             "steady=%.0f%% wait=%.1fms waited=%u not_ready=%u "
-            "flip_to_screen=%.1fms "
+            "flip_to_screen=%.1fms left_out=%u "
             "sweeps=%u screen=%dHz | game "
             "flips: gaps<12ms=%u 12-20=%u 20-28=%u 28-36=%u 36-60=%u 60+=%u "
             "max=%ums\n",
@@ -458,10 +520,10 @@ void xemu_ios_frame_lock_log(void)
             state.log_frames ? state.sum_ms / state.log_frames : 0.0,
             target_ms(), state.error_ms, 100.0 * hypot(state.c, state.s),
             state.wait_ms, state.log_waited, state.log_late, state.usual_ms,
-            state.sweeps, state.fast ? 120 : 60, g[0], g[1], g[2], g[3], g[4],
-            g[5], qatomic_xchg(&flip_max_ms, 0));
+            state.log_left_out, state.sweeps, state.fast ? 120 : 60, g[0], g[1],
+            g[2], g[3], g[4], g[5], qatomic_xchg(&flip_max_ms, 0));
     state.log_frames = state.log_uneven = state.log_waited = 0;
-    state.log_late = 0;
+    state.log_late = state.log_left_out = 0;
     state.sum_ms = 0.0;
     pthread_mutex_unlock(&state.lock);
 }

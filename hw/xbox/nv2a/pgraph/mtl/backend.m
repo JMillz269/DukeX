@@ -3093,17 +3093,24 @@ static void late_present_now(MtlBackend *backend, id<MTLTexture> frame,
         double flip = repeat ? 0.0 : xemu_ios_frame_lock_take_flip();
         /* The frame is ready: before the wait was over if there was one */
         xemu_ios_frame_lock_ready(flip, xemu_ios_frame_lock_wait(flip));
+        if (xemu_ios_frame_lock_leave_out(flip)) {
+            __atomic_fetch_add(&backend->late_skipped, 1, __ATOMIC_RELAXED);
+            return;
+        }
 
         pthread_mutex_lock(&backend->drawable_lock);
         CAMetalLayer *layer = [backend->layer retain];
         pthread_mutex_unlock(&backend->drawable_lock);
         /* May wait for iOS to hand one back: this queue, not the GPU thread */
+        CFTimeInterval wait_start = CACurrentMediaTime();
         id<CAMetalDrawable> drawable = layer ? [layer nextDrawable] : nil;
+        CFTimeInterval waited = CACurrentMediaTime() - wait_start;
         [layer release];
         if (!drawable) {
             __atomic_fetch_add(&backend->late_skipped, 1, __ATOMIC_RELAXED);
             return;
         }
+        xemu_ios_frame_lock_drawable(flip, (int64_t)(waited * 1e6), true);
 
         id<MTLTexture> target = drawable.texture;
         MTLRenderPassDescriptor *pass =
