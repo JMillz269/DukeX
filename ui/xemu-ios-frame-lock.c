@@ -37,7 +37,10 @@
 #define MAX_SLEW_MS 0.05
 /* Close enough */
 #define DEADBAND_MS 0.5
-/* Aim to be ready this much sooner: some frames are late, but none early */
+/*
+ * Aim to be ready this much sooner: some frames are late, but none early. At
+ * 120 Hz half of it, as the refresh before is that much nearer too.
+ */
 #define EARLIER_MS 2.0
 /* No frames for this long: forget where they are */
 #define STALE_US (1000 * 1000)
@@ -247,7 +250,7 @@ static double period_ms(void)
 static double target_ms(void)
 {
     return state.target_ms[state.slow] - (REFRESH_MS - period_ms()) / 2 +
-           EARLIER_MS;
+           EARLIER_MS * period_ms() / REFRESH_MS;
 }
 
 double xemu_ios_frame_lock_take_flip(void)
