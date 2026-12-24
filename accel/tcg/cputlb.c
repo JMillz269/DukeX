@@ -2191,6 +2191,11 @@ static void *atomic_mmu_lookup(CPUState *cpu, vaddr addr, MemOpIdx oi,
  * We don't bother with this widened value for SOFTMMU_CODE_ACCESS.
  */
 
+#ifdef CONFIG_IOS
+void xemu_ios_note_bql_access(const MemoryRegion *mr, hwaddr offset,
+                              uint64_t value, bool write); /* cpus.c */
+#endif
+
 /**
  * do_ld_mmio_beN:
  * @cpu: generic cpu state
@@ -2210,6 +2215,9 @@ static uint64_t int_ld_mmio_beN(CPUState *cpu, CPUTLBEntryFull *full,
                                 int mmu_idx, MMUAccessType type, uintptr_t ra,
                                 MemoryRegion *mr, hwaddr mr_offset)
 {
+#ifdef CONFIG_IOS
+    xemu_ios_note_bql_access(mr, mr_offset, 0, false);
+#endif
     do {
         MemOp this_mop;
         unsigned this_size;
@@ -2751,6 +2759,9 @@ static uint64_t int_st_mmio_leN(CPUState *cpu, CPUTLBEntryFull *full,
                                 int mmu_idx, uintptr_t ra,
                                 MemoryRegion *mr, hwaddr mr_offset)
 {
+#ifdef CONFIG_IOS
+    xemu_ios_note_bql_access(mr, mr_offset, val_le, true);
+#endif
     do {
         MemOp this_mop;
         unsigned this_size;

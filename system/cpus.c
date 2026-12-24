@@ -72,34 +72,59 @@ static QemuMutex bql;
 #ifdef CONFIG_IOS
 /*
  * Who held the main lock for long, for the log line of a freeze (ui/xemu.c).
- * The first three belong to the holder, the rest to the last long hold.
+ * The first ones belong to the holder, the rest to the last long hold.
  */
 static struct {
     const char *file;
     int line;
     int64_t since;
+    /* The emulated CPU's access to a device, if it is that */
+    const MemoryRegion *mr;
+    hwaddr offset;
+    uint64_t value;
+    bool write;
     const char *long_file;
     int long_line;
     int long_ms;
+    char long_access[80];
 } ios_bql_hold;
 
-int xemu_ios_take_long_bql_hold(const char **file, int *line);
+int xemu_ios_take_long_bql_hold(const char **file, int *line,
+                                const char **access);
+void xemu_ios_note_bql_access(const MemoryRegion *mr, hwaddr offset,
+                              uint64_t value, bool write);
 
-/* Call with the main lock held. 0: none since the last call */
-int xemu_ios_take_long_bql_hold(const char **file, int *line)
+/*
+ * Call with the main lock held. 0: none since the last call. access is valid
+ * until the lock is let go.
+ */
+int xemu_ios_take_long_bql_hold(const char **file, int *line,
+                                const char **access)
 {
     int ms = ios_bql_hold.long_ms;
 
     *file = ios_bql_hold.long_file;
     *line = ios_bql_hold.long_line;
+    *access = ios_bql_hold.long_access;
     ios_bql_hold.long_ms = 0;
     return ms;
+}
+
+/* What the main lock was taken for (cputlb.c) */
+void xemu_ios_note_bql_access(const MemoryRegion *mr, hwaddr offset,
+                              uint64_t value, bool write)
+{
+    ios_bql_hold.mr = mr;
+    ios_bql_hold.offset = offset;
+    ios_bql_hold.value = value;
+    ios_bql_hold.write = write;
 }
 
 static void ios_bql_hold_begin(const char *file, int line)
 {
     ios_bql_hold.file = file;
     ios_bql_hold.line = line;
+    ios_bql_hold.mr = NULL;
     ios_bql_hold.since = get_clock();
 }
 
@@ -111,6 +136,14 @@ static void ios_bql_hold_end(void)
         ios_bql_hold.long_ms = ms;
         ios_bql_hold.long_file = ios_bql_hold.file;
         ios_bql_hold.long_line = ios_bql_hold.line;
+        ios_bql_hold.long_access[0] = '\0';
+        if (ios_bql_hold.mr) {
+            const char *name = memory_region_name(ios_bql_hold.mr);
+            snprintf(ios_bql_hold.long_access, sizeof(ios_bql_hold.long_access),
+                     "%s %s+0x%" PRIx64 " value 0x%" PRIx64,
+                     ios_bql_hold.write ? "write" : "read", name ? name : "?",
+                     (uint64_t)ios_bql_hold.offset, ios_bql_hold.value);
+        }
     }
 }
 #endif

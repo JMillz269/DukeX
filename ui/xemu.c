@@ -1437,7 +1437,9 @@ static void ios_sleep_until(int64_t deadline_ns)
 #endif
 
 #ifdef CONFIG_IOS
-int xemu_ios_take_long_bql_hold(const char **file, int *line); /* cpus.c */
+/* cpus.c */
+int xemu_ios_take_long_bql_hold(const char **file, int *line,
+                                const char **access);
 
 /*
  * Halo froze for 0.3-0.65 s five times in 14 minutes, picture, sound and touch
@@ -1449,9 +1451,9 @@ int xemu_ios_take_long_bql_hold(const char **file, int *line); /* cpus.c */
 static void ios_log_freeze(int64_t late_ns, int64_t waited_ns)
 {
     static int lines;
-    const char *file;
+    const char *file, *access;
     int line;
-    int hold_ms = xemu_ios_take_long_bql_hold(&file, &line);
+    int hold_ms = xemu_ios_take_long_bql_hold(&file, &line, &access);
 
     if ((late_ns < 50 * SCALE_MS && waited_ns < 50 * SCALE_MS) ||
         ++lines > 200) {
@@ -1472,6 +1474,9 @@ static void ios_log_freeze(int64_t late_ns, int64_t waited_ns)
     if (hold_ms) {
         const char *name = strrchr(file, '/');
         fprintf(stderr, " by %s:%d", name ? name + 1 : file, line);
+        if (access[0]) {
+            fprintf(stderr, " (%s)", access);
+        }
     }
     fputc('\n', stderr);
 }
