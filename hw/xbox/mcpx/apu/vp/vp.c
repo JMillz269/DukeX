@@ -149,10 +149,20 @@ static inline int64_t vp_stat_now(void)
 static inline int64_t vp_stat_now(void) { return 0; }
 #endif
 
+/* Looked up up to 16 times for each voice in each frame */
+static float attenuation[0x1000];
+
+static void init_attenuation(void)
+{
+    for (int vol = 0; vol < 0xFFF; vol++) {
+        attenuation[vol] = powf(10.0f, vol/(64.0 * -20.0f));
+    }
+    attenuation[0xFFF] = 0.0f;
+}
+
 static float attenuate(uint16_t vol)
 {
-    vol &= 0xFFF;
-    return (vol == 0xFFF) ? 0.0 : powf(10.0f, vol/(64.0 * -20.0f));
+    return attenuation[vol & 0xFFF];
 }
 
 static uint32_t voice_get_mask(MCPXAPUState *d, uint16_t voice_handle,
@@ -1784,6 +1794,9 @@ static void voice_process_inner(MCPXAPUState *d,
             hr = 1 << d->vp.submix_headroom[bin[b]];
         }
         g *= attenuate(vol[b])/hr;
+        if (g == 0.0f) {
+            continue;
+        }
         for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
             mixbins[bin[b]][i] += g*samples[i][b % channels];
         }
@@ -2271,6 +2284,7 @@ void mcpx_apu_vp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_P
 
 void mcpx_apu_vp_init(MCPXAPUState *d)
 {
+    init_attenuation();
     voice_work_init(d);
 }
 

@@ -21,6 +21,7 @@
 #define HW_XBOX_MCPX_HRTF_H
 
 #include <string.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <math.h>
 
@@ -32,15 +33,26 @@
 #define HRTF_BUFLEN             (HRTF_NUM_TAPS + HRTF_MAX_DELAY_SAMPLES)
 #define HRTF_PARAM_SMOOTH_ALPHA 0.01f
 
+/* The taps rounded up to whole vectors; the coefficient of the last one is 0 */
+#define HRTF_PADDED_TAPS 32
+
+typedef float HrtfVec __attribute__((vector_size(16)));
+
 typedef struct {
+    /*
+     * The newest sample is at buf_pos, older ones follow it. Each is stored a
+     * second time HRTF_BUFLEN further on, so that they never wrap around.
+     */
     int buf_pos;
     struct {
-        float buf[HRTF_BUFLEN];
-        float hrir_coeff_cur[HRTF_NUM_TAPS];
-        float hrir_coeff_tar[HRTF_NUM_TAPS];
+        float buf[2 * HRTF_BUFLEN + 4];
+        float hrir_coeff_cur[HRTF_PADDED_TAPS];
+        float hrir_coeff_tar[HRTF_PADDED_TAPS];
     } ch[2];
     float itd_cur;
     float itd_tar;
+    /* The current parameters no longer move towards the target */
+    bool settled;
 } HrtfFilter;
 
 static inline void hrtf_filter_init(HrtfFilter *f)
@@ -59,12 +71,13 @@ static inline void
 hrtf_filter_set_target_params(HrtfFilter *f, float hrir_coeff[2][HRTF_NUM_TAPS],
                               float itd)
 {
+    f->settled = false;
     f->itd_tar =
         fmaxf(-HRTF_MAX_DELAY_SAMPLES, fminf(itd, HRTF_MAX_DELAY_SAMPLES));
 
     for (int ch = 0; ch < 2; ch++) {
         float *coeff = f->ch[ch].hrir_coeff_tar;
-        memcpy(coeff, hrir_coeff[ch], sizeof(f->ch[ch].hrir_coeff_tar));
+        memcpy(coeff, hrir_coeff[ch], HRTF_NUM_TAPS * sizeof(coeff[0]));
 
         // Normalize coefficients for unity filter gain
         float s = 0.0f;
@@ -86,16 +99,61 @@ static inline float hrtf_filter_smooth_param(float cur, float tar)
     return cur + HRTF_PARAM_SMOOTH_ALPHA * (tar - cur);
 }
 
+static inline HrtfVec hrtf_load(const float *p)
+{
+    HrtfVec v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
 static inline void hrtf_filter_step_parameters(HrtfFilter *f)
 {
+    const float a = HRTF_PARAM_SMOOTH_ALPHA;
+    const HrtfVec alpha = { a, a, a, a };
+
     for (int ch = 0; ch < 2; ch++) {
         float *coeff_cur = f->ch[ch].hrir_coeff_cur;
         float *coeff_tar = f->ch[ch].hrir_coeff_tar;
-        for (int k = 0; k < HRTF_NUM_TAPS; k++) {
-            coeff_cur[k] = hrtf_filter_smooth_param(coeff_cur[k], coeff_tar[k]);
+        for (int k = 0; k < HRTF_PADDED_TAPS; k += 4) {
+            HrtfVec cur = hrtf_load(&coeff_cur[k]);
+            cur += alpha * (hrtf_load(&coeff_tar[k]) - cur);
+            memcpy(&coeff_cur[k], &cur, sizeof(cur));
         }
     }
     f->itd_cur = hrtf_filter_smooth_param(f->itd_cur, f->itd_tar);
+}
+
+/* Steps the parameters, and notes when that no longer changes them */
+static inline void hrtf_filter_check_settled(HrtfFilter *f)
+{
+    float cur[2][HRTF_PADDED_TAPS];
+    float itd = f->itd_cur;
+
+    for (int ch = 0; ch < 2; ch++) {
+        memcpy(cur[ch], f->ch[ch].hrir_coeff_cur, sizeof(cur[ch]));
+    }
+    hrtf_filter_step_parameters(f);
+    f->settled = !memcmp(&itd, &f->itd_cur, sizeof(itd)) &&
+                 !memcmp(cur[0], f->ch[0].hrir_coeff_cur, sizeof(cur[0])) &&
+                 !memcmp(cur[1], f->ch[1].hrir_coeff_cur, sizeof(cur[1]));
+}
+
+/* HRIR convolution, with linear interpolation for a delay between samples */
+static inline float hrtf_filter_convolve(const float *coeff, const float *s,
+                                         float dfrac)
+{
+    const HrtfVec frac = { dfrac, dfrac, dfrac, dfrac };
+    HrtfVec acc[2] = { { 0 }, { 0 } };
+
+    for (int k = 0; k < HRTF_PADDED_TAPS; k += 8) {
+        for (int i = 0; i < 2; i++) {
+            HrtfVec s1 = hrtf_load(&s[k + 4 * i]);
+            HrtfVec s2 = hrtf_load(&s[k + 4 * i + 1]);
+            acc[i] += hrtf_load(&coeff[k + 4 * i]) * (s1 + frac * (s2 - s1));
+        }
+    }
+    acc[0] += acc[1];
+    return (acc[0][0] + acc[0][1]) + (acc[0][2] + acc[0][3]);
 }
 
 static inline void hrtf_filter_process(HrtfFilter *f,
@@ -103,14 +161,21 @@ static inline void hrtf_filter_process(HrtfFilter *f,
                                        float out[HRTF_SAMPLES_PER_FRAME][2])
 {
     for (int n = 0; n < HRTF_SAMPLES_PER_FRAME; n++) {
-        hrtf_filter_step_parameters(f);
+        if (!f->settled) {
+            if (n == 0) {
+                hrtf_filter_check_settled(f);
+            } else {
+                hrtf_filter_step_parameters(f);
+            }
+        }
+
+        f->buf_pos = f->buf_pos ? f->buf_pos - 1 : HRTF_BUFLEN - 1;
 
         for (int ch = 0; ch < 2; ch++) {
-            float *buf = f->ch[ch].buf;
-            float *coeff = f->ch[ch].hrir_coeff_cur;
+            float *buf = &f->ch[ch].buf[f->buf_pos];
 
             // Push new sample
-            buf[f->buf_pos] = in[n][ch];
+            buf[0] = buf[HRTF_BUFLEN] = in[n][ch];
 
             // Interaural time difference (channel delay)
             float d = f->itd_cur * (ch == 0 ? +1.0f : -1.0f);
@@ -118,26 +183,10 @@ static inline void hrtf_filter_process(HrtfFilter *f,
                 d = 0.0f;
             }
             int di = d;
-            float dfrac = d - di;
 
-            // HRIR Convolution
-            float acc = 0.0f;
-            for (int k = 0; k < HRTF_NUM_TAPS; k++) {
-                int idx1 = (f->buf_pos - di - k + HRTF_BUFLEN) % HRTF_BUFLEN;
-                float s = buf[idx1];
-
-                // Linear interpolation for fractional part
-                if (dfrac > 0.0f) {
-                    int idx2 = (idx1 - 1 + HRTF_BUFLEN) % HRTF_BUFLEN;
-                    s = s * (1 - dfrac) + buf[idx2] * dfrac;
-                }
-                acc += coeff[k] * s;
-            }
-
-            out[n][ch] = acc;
+            out[n][ch] = hrtf_filter_convolve(f->ch[ch].hrir_coeff_cur,
+                                              &buf[di], d - di);
         }
-
-        f->buf_pos = (f->buf_pos + 1) % HRTF_BUFLEN;
     }
 }
 
