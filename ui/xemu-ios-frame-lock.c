@@ -57,6 +57,19 @@
 #define MIN_RETRY_US (30 * 1000 * 1000LL)
 #define MAX_RETRY_US (480 * 1000 * 1000LL)
 
+/*
+ * At 60 fps the time from the flip counts, and that has the GPU's work in it. A
+ * game's intro may need 3 ms and a level 11: then every frame is a close call,
+ * goes back and forth between two refreshes, and some are dropped (Hunter, log
+ * c9a866d6: 4 a second for 30 s, until the lock went round again). So if this
+ * many of CLOSE_FRAMES are not shown as long after the flip as the one before,
+ * aim for half a refresh later at once, as far from close as it can get. A
+ * single late frame is one or two of them. If that does not help, not again
+ * before MIN_RETRY_US: going round will.
+ */
+#define CLOSE_FRAMES 120
+#define MAX_CLOSE 8
+
 /* The wait after a flip: moves until this share of frames is ready by then */
 #define READY_SHARE 0.97
 #define WAIT_STEP_MS 1.0
@@ -132,6 +145,9 @@ static struct {
     double c, s; /* Mean direction, with one refresh as a full turn */
     unsigned int frames, uneven;
     int64_t swept_us, retry_us;
+    double last_ms, close_sum_ms;
+    unsigned int close_frames, close_calls;
+    int64_t moved_us;
 
     double wait_ms; /* From the flip to the present */
     float latency[USUAL_FRAMES]; /* From the flip to the screen */
@@ -145,10 +161,11 @@ static struct {
     /* For the log */
     double error_ms, sum_ms;
     unsigned int log_frames, log_uneven, log_waited, log_late, sweeps;
-    unsigned int log_left_out;
+    unsigned int log_left_out, moves;
 } state = { .lock = PTHREAD_MUTEX_INITIALIZER,
             .sweeping = true,
             .retry_us = MIN_RETRY_US,
+            .moved_us = -MIN_RETRY_US,
             .left_out_us = -CALM_US,
             .leave_out_gap_us = MIN_LEAVE_OUT_US };
 
@@ -230,6 +247,31 @@ static void end_sweep(int64_t now)
     state.swept_us = now;
     state.sweeping = false;
     state.sweeps++;
+}
+
+/* A frame got to the screen this long after its flip, at 60 fps and 60 Hz */
+static void check_close(double latency_ms, int64_t now)
+{
+    state.close_calls += fabs(latency_ms - state.last_ms) > REFRESH_MS / 2;
+    state.last_ms = latency_ms;
+    state.close_sum_ms += latency_ms;
+    if (++state.close_frames < CLOSE_FRAMES) {
+        return;
+    }
+    if (state.close_calls >= MAX_CLOSE &&
+        now - state.moved_us >= MIN_RETRY_US) {
+        /* Between the two times, whichever refresh the old target was at */
+        double mean_ms = state.close_sum_ms / state.close_frames;
+        double target = state.target_ms[false] + REFRESH_MS / 2;
+        target += REFRESH_MS * round((mean_ms - target) / REFRESH_MS);
+        state.target_ms[false] = target;
+        state.c = state.s = 0.0;
+        state.frames = state.uneven = state.queued_frames = 0;
+        state.moved_us = now;
+        state.moves++;
+    }
+    state.close_frames = state.close_calls = 0;
+    state.close_sum_ms = 0.0;
 }
 
 static void check_pace(void)
@@ -500,6 +542,9 @@ void xemu_ios_frame_lock_shown(double flip, double ready, double shown,
         }
         if (!state.fast) {
             check_result(now);
+            if (!state.slow && !state.sweeping) {
+                check_close(ms, now);
+            }
         }
     }
     pthread_mutex_unlock(&state.lock);
@@ -540,7 +585,7 @@ void xemu_ios_frame_lock_log(void)
             "%s_to_screen avg=%.1fms target=%.1fms error=%.1fms "
             "steady=%.0f%% wait=%.1fms waited=%u not_ready=%u "
             "flip_to_screen=%.1fms left_out=%u "
-            "sweeps=%u screen=%dHz | game "
+            "sweeps=%u moved=%u screen=%dHz | game "
             "flips: gaps<12ms=%u 12-20=%u 20-28=%u 28-36=%u 36-60=%u 60+=%u "
             "max=%ums\n",
             !xemu_ios_frame_lock_enabled() ? "off" :
@@ -550,8 +595,9 @@ void xemu_ios_frame_lock_log(void)
             state.log_frames ? state.sum_ms / state.log_frames : 0.0,
             target_ms(), state.error_ms, 100.0 * hypot(state.c, state.s),
             state.wait_ms, state.log_waited, state.log_late, state.usual_ms,
-            state.log_left_out, state.sweeps, state.fast ? 120 : 60, g[0], g[1],
-            g[2], g[3], g[4], g[5], qatomic_xchg(&flip_max_ms, 0));
+            state.log_left_out, state.sweeps, state.moves,
+            state.fast ? 120 : 60, g[0], g[1], g[2], g[3], g[4], g[5],
+            qatomic_xchg(&flip_max_ms, 0));
     state.log_frames = state.log_uneven = state.log_waited = 0;
     state.log_late = state.log_left_out = 0;
     state.sum_ms = 0.0;
