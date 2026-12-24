@@ -147,9 +147,11 @@ static void dsp_jit_reset(DSPState *dsp)
 static void dsp_jit_check_stack(DSPState *dsp)
 {
     static bool reported[2];
+    static unsigned int calls;
     Dsp56300State ss;
 
-    if (reported[dsp->is_gp]) {
+    /* This copies the whole state, so not each time */
+    if (reported[dsp->is_gp] || ++calls % 64) {
         return;
     }
     dsp56300_get_state(jit_be(dsp)->jit, &ss);
@@ -439,6 +441,39 @@ static void dsp_jit_finalize(DSPState *dsp)
     dsp->backend = NULL;
 }
 
+#ifdef CONFIG_IOS
+static void dsp_jit_log_stats(DSPState *dsp)
+{
+    static struct {
+        Dsp56300JitStats jit;
+        uint64_t cycles;
+    } last[2];
+    Dsp56300JitStats now;
+
+    dsp56300_get_jit_stats(jit_be(dsp)->jit, &now);
+    if (now.compiles < last[dsp->is_gp].jit.compiles) {
+        /* Another instance */
+        memset(&last[dsp->is_gp].jit, 0, sizeof(last[0].jit));
+    }
+
+    const Dsp56300JitStats *then = &last[dsp->is_gp].jit;
+    fprintf(stderr,
+            "xemu_ios: dsp: %s: cycles=%.2fM blocks=%.2fM compiled=%" PRIu64
+            " in %.1fms reused=%" PRIu64 " invalidations=%" PRIu64
+            " | total compiled=%" PRIu64 " worst=%.1fms code=%" PRIu64 "KiB\n",
+            dsp->is_gp ? "gp" : "ep",
+            (dsp->total_cycles - last[dsp->is_gp].cycles) / 1e6,
+            (now.block_entries - then->block_entries) / 1e6,
+            now.compiles - then->compiles,
+            (now.compile_ns - then->compile_ns) / 1e6,
+            now.cache_hits - then->cache_hits,
+            now.invalidations - then->invalidations, now.compiles,
+            now.compile_ns_worst / 1e6, now.code_bytes / 1024);
+    last[dsp->is_gp].jit = now;
+    last[dsp->is_gp].cycles = dsp->total_cycles;
+}
+#endif
+
 const DSPOps jit_dsp_ops = {
     .finalize = dsp_jit_finalize,
     .reset = dsp_jit_reset,
@@ -455,4 +490,7 @@ const DSPOps jit_dsp_ops = {
     .invalidate_opcache = dsp_jit_invalidate_opcache,
     .sync_to_vm = dsp_jit_sync_to_vm,
     .sync_from_vm = dsp_jit_sync_from_vm,
+#ifdef CONFIG_IOS
+    .log_stats = dsp_jit_log_stats,
+#endif
 };

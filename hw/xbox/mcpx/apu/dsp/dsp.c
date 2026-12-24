@@ -212,6 +212,15 @@ void dsp_invalidate_opcache(DSPState *dsp)
     dsp->ops->invalidate_opcache(dsp);
 }
 
+#ifdef CONFIG_IOS
+void dsp_log_stats(DSPState *dsp)
+{
+    if (dsp->ops->log_stats) {
+        dsp->ops->log_stats(dsp);
+    }
+}
+#endif
+
 void dsp_sync_to_vm(DSPState *dsp)
 {
     dsp->ops->sync_to_vm(dsp);

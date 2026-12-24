@@ -50,6 +50,7 @@ typedef struct DSPOps {
     void (*invalidate_opcache)(DSPState *dsp);
     void (*sync_to_vm)(DSPState *dsp);
     void (*sync_from_vm)(DSPState *dsp);
+    void (*log_stats)(DSPState *dsp); /* Optional */
 } DSPOps;
 
 /*
@@ -103,6 +104,7 @@ struct DSPState {
     uint32_t interrupts;
 
     bool is_gp;
+    uint64_t total_cycles; /* For the log */
 
     void *backend;
 };
@@ -125,6 +127,11 @@ void dsp_write_memory(DSPState *dsp, char space, uint32_t address,
 /* See dsp_dma_mem_ptr_func; NULL also if the backend has no such memory */
 uint32_t *dsp_memory_ptr(DSPState *dsp, int space, uint32_t addr,
                          uint32_t count);
+
+#ifdef CONFIG_IOS
+/* Logs what the DSP did since the last call */
+void dsp_log_stats(DSPState *dsp);
+#endif
 
 /* Accessor functions for backend-independent state access */
 bool dsp_get_halt_requested(DSPState *dsp);

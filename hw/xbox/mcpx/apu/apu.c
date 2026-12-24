@@ -294,7 +294,7 @@ static int64_t frame_time_begin(void)
  * held: a frame that takes long freezes picture, sound and touch. Log what
  * such a frame did, and where the time goes over 5 s.
  */
-static void frame_time_end(int64_t start_ns)
+static void frame_time_end(MCPXAPUState *d, int64_t start_ns)
 {
     static int slow_lines;
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
@@ -326,6 +326,8 @@ static void frame_time_end(int64_t start_ns)
             frame_time.frames, frame_time.frame_max_ns / 1e6,
             qatomic_xchg(&lock_waits, 0), qatomic_xchg(&lock_wait_ns, 0) / 1e6,
             qatomic_xchg(&lock_wait_max_ns, 0) / 1e6);
+    dsp_log_stats(d->gp.dsp);
+    dsp_log_stats(d->ep.dsp);
 
     memset(frame_time.total_ns, 0, sizeof(frame_time.total_ns));
     frame_time.frame_max_ns = 0;
@@ -375,7 +377,7 @@ static void se_frame(MCPXAPUState *d)
 
     mcpx_debug_end_frame();
 #ifdef CONFIG_IOS
-    frame_time_end(frame_start_ns);
+    frame_time_end(d, frame_start_ns);
 #endif
 }
 
