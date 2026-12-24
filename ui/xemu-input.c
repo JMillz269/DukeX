@@ -433,10 +433,20 @@ void xemu_ios_set_touch_controller_state(int active,
         s_ios_last_logged_axis[CONTROLLER_AXIS_RSTICK_X] != right_x ||
         s_ios_last_logged_axis[CONTROLLER_AXIS_RSTICK_Y] != right_y;
 
-    /* A moving stick changes up to 60 times a second: log only the rest */
+    /*
+     * A moving stick changes up to 60 times a second: log only when one is let
+     * go or taken, and the rest
+     */
     if (changed && !xemu_ios_input_log_all()) {
+        const int *last = s_ios_last_logged_axis;
         changed = s_ios_last_logged_active != (active ? 1 : 0) ||
-                  s_ios_last_logged_buttons != buttons;
+                  s_ios_last_logged_buttons != buttons ||
+                  !last[CONTROLLER_AXIS_LTRIG] != !left_trigger ||
+                  !last[CONTROLLER_AXIS_RTRIG] != !right_trigger ||
+                  !(last[CONTROLLER_AXIS_LSTICK_X] ||
+                    last[CONTROLLER_AXIS_LSTICK_Y]) != !(left_x || left_y) ||
+                  !(last[CONTROLLER_AXIS_RSTICK_X] ||
+                    last[CONTROLLER_AXIS_RSTICK_Y]) != !(right_x || right_y);
     }
 
     if (changed) {
@@ -449,14 +459,10 @@ void xemu_ios_set_touch_controller_state(int active,
         s_ios_last_logged_axis[CONTROLLER_AXIS_RSTICK_X] = right_x;
         s_ios_last_logged_axis[CONTROLLER_AXIS_RSTICK_Y] = right_y;
         xemu_ios_input_diagnostic_log(
-            "touch_set active=%d buttons=0x%x lt=%d rt=%d lx=%d ly=%d rx=%d ry=%d",
-            active ? 1 : 0,
-            buttons,
-            left_trigger,
-            right_trigger,
-            left_x,
-            left_y,
-            right_x,
+            "touch_set t=%.3f active=%d buttons=0x%x lt=%d rt=%d lx=%d ly=%d "
+            "rx=%d ry=%d",
+            qemu_clock_get_us(QEMU_CLOCK_REALTIME) / 1e6, active ? 1 : 0,
+            buttons, left_trigger, right_trigger, left_x, left_y, right_x,
             right_y);
     }
 }

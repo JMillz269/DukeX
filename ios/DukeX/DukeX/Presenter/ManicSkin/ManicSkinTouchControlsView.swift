@@ -260,7 +260,16 @@ final class ManicSkinTouchControlsView: UIView {
             return
         }
         lastTouchDelayLogTime = now
-        NSLog("DukeX touch: delivered %.0f ms late", delay * 1000)
+        let point = touch.location(in: self)
+        NSLog(
+            "DukeX touch: delivered %.0f ms late, at %.0f,%.0f of %.0fx%.0f, %@",
+            delay * 1000,
+            point.x,
+            point.y,
+            bounds.width,
+            bounds.height,
+            touch.phase == .began ? "press" : touch.phase == .moved ? "move" : "lift"
+        )
     }
 
     func refreshLayoutForGeometryChange(forceRebuild: Bool = false) {
