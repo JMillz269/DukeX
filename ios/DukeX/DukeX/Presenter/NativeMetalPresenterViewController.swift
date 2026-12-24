@@ -7,8 +7,28 @@ final class NativeMetalPresenterViewController: UIViewController {
         true
     }
 
+    /*
+     * iOS holds back touches at the edges of the screen until it knows that they
+     * are none of its own swipes, and the triggers are right there. With this
+     * the first swipe is the app's and only a second one is the system's.
+     */
+    var touchControlsShown = false {
+        didSet {
+            guard touchControlsShown != oldValue else {
+                return
+            }
+            setNeedsUpdateOfScreenEdgesDeferringSystemGestures()
+            setNeedsUpdateOfHomeIndicatorAutoHidden()
+        }
+    }
+
+    override var preferredScreenEdgesDeferringSystemGestures: UIRectEdge {
+        touchControlsShown ? .all : []
+    }
+
+    /* iOS does not defer its gestures while the home indicator hides itself */
     override var prefersHomeIndicatorAutoHidden: Bool {
-        true
+        !touchControlsShown
     }
 
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask {

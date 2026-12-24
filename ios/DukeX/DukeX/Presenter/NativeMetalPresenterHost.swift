@@ -262,6 +262,7 @@ final class NativeMetalPresenterHost {
         }
         startGeometryDisplayLink()
         startRefreshRateDisplayLink()
+        rootController.touchControlsShown = manicSkinControlsView?.isTouchSkinActive == true
         forcePresenterLayout(reason: "start")
 
         let layer = presenterView.metalLayer
@@ -2007,6 +2008,7 @@ final class NativeMetalPresenterHost {
     private func refreshPresenterViewportForManicSkin(reason: String) {
         let touchSkinActive = manicSkinControlsView?.isTouchSkinActive == true
         exitMenuTapGesture?.isEnabled = !touchSkinActive
+        rootController?.touchControlsShown = touchSkinActive
         NativeMetalDiagnostics.log(
             "VIEWPORT_REFRESH",
             "reason=\(reason) skinActive=\(touchSkinActive ? 1 : 0) skinViewport=\(NativeMetalDiagnostics.rect(manicSkinControlsView?.activeGameViewportFrame ?? .zero))"
