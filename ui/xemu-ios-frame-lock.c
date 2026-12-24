@@ -15,9 +15,12 @@
  * frames past the screen's refreshes once: the median time on the way round is
  * the one half a refresh before the last moment.
  *
- * Some frames are ready so much sooner than most that they make the refresh
- * before (1 of 19 in log 7db90d87), and leave a long gap behind them. So each
- * frame also gets a time before which iOS must not show it.
+ * That is not enough when the GPU is done with some frames right after the flip
+ * and with others nearly a refresh later, as in Halo (2 and 17 ms, log
+ * e2f7ebdf): whatever the vblanks, those are not shown at the same refresh. So
+ * wait after each flip until most frames are ready, and only then present.
+ * Not with presentDrawable:atTime:, as iOS seems to start on a frame only at
+ * that time, and the drawable is not free in the meantime.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -32,8 +35,7 @@
 #define MAX_SLEW_MS 0.05
 /* Close enough */
 #define DEADBAND_MS 0.5
-/* Aim to be ready this much sooner: early frames are held back, late ones not
- */
+/* Aim to be ready this much sooner: some frames are late, but none early */
 #define EARLIER_MS 2.0
 /* No frames for this long: forget where they are */
 #define STALE_US (1000 * 1000)
@@ -50,12 +52,18 @@
 #define MIN_RETRY_US (30 * 1000 * 1000LL)
 #define MAX_RETRY_US (480 * 1000 * 1000LL)
 
-/* Frames that tell how long one usually takes from the flip */
-#define USUAL_FRAMES 64
-/* One in this many is not held back, to see whether that is still needed */
-#define PROBE_FRAMES 256
+/* The wait after a flip: moves until this share of frames is ready by then */
+#define READY_SHARE 0.97
+#define WAIT_STEP_MS 1.0
+#define MAX_WAIT_MS 18.0
+/*
+ * Only for games that flip at most this often: at 60 fps frames queue up for
+ * the screen anyway, and there is no time to wait.
+ */
+#define MIN_WAIT_GAP_US 28000
 
-#define MAX_HOLD_US 60000
+/* Frames that tell how long one usually takes from the flip to the screen */
+#define USUAL_FRAMES 64
 
 /* Once a 120 Hz screen was seen, expect it for this long */
 #define FAST_US (30 * 1000 * 1000LL)
@@ -82,18 +90,14 @@ static struct {
     unsigned int frames, uneven;
     int64_t swept_us, retry_us;
 
-    /* From the flip to the end of the GPU's work and to the screen */
-    float ready[USUAL_FRAMES], latency[USUAL_FRAMES];
-    unsigned int num_usual;
-    double ready_ms; /* Median */
-    bool placed; /* refreshes is known */
-    int refreshes; /* On top of ready_ms and target_ms() */
-    double probe; /* Flip of the frame that was not held back */
-    unsigned int since_probe, probes_sooner;
+    double wait_ms; /* From the flip to the present */
+    float latency[USUAL_FRAMES]; /* From the flip to the screen */
+    unsigned int num_latency;
+    double usual_ms; /* Median */
 
     /* For the log */
     double error_ms, sum_ms;
-    unsigned int log_frames, log_uneven, log_held, sweeps;
+    unsigned int log_frames, log_uneven, log_waited, log_late, sweeps;
 } state = { .lock = PTHREAD_MUTEX_INITIALIZER,
             .sweeping = true,
             .retry_us = MIN_RETRY_US };
@@ -110,8 +114,8 @@ static int64_t host_time_us(void)
 
 /* Between flips, as in the renderer's on-screen line; the last: longest */
 static unsigned int flip_gaps[6], flip_max_ms;
-/* The last flip, until a present takes it */
-static int64_t flip_us;
+/* The last flip, until a present takes it, and the usual time between two */
+static int64_t flip_us, flip_gap_us;
 
 bool xemu_ios_frame_lock_enabled(void)
 {
@@ -142,6 +146,8 @@ void xemu_ios_frame_lock_flip(void)
         if (gap / 1000 > qatomic_read(&flip_max_ms)) {
             qatomic_set(&flip_max_ms, (unsigned int)(gap / 1000));
         }
+        int64_t usual = qatomic_read(&flip_gap_us);
+        qatomic_set(&flip_gap_us, usual + (MIN(gap, 100000) - usual) / 8);
     }
     last_us = now;
     qatomic_set(&flip_us, now);
@@ -205,89 +211,67 @@ static double target_ms(void)
     return state.target_ms - (REFRESH_MS - period_ms()) / 2 + EARLIER_MS;
 }
 
-static bool is_steady(void)
-{
-    return !state.sweeping && hypot(state.c, state.s) >= 0.5 &&
-           fabs(state.error_ms) <= period_ms() / 4;
-}
-
-/* Time from the flip to the screen of most frames */
-static double usual_ms(void)
-{
-    return state.ready_ms + target_ms() + state.refreshes * period_ms();
-}
-
-double xemu_ios_frame_lock_present(double *flip)
+double xemu_ios_frame_lock_take_flip(void)
 {
     int64_t us = qatomic_xchg(&flip_us, 0);
-    int64_t now = host_time_us();
-    double hold = 0.0;
 
-    *flip = 0.0;
-    if (!us || now - us > 25000 || !xemu_ios_frame_lock_enabled()) {
+    if (!us || host_time_us() - us > 25000 || !xemu_ios_frame_lock_enabled()) {
         return 0.0;
     }
-    *flip = us / 1e6;
-    pthread_mutex_lock(&state.lock);
-    if (g_get_monotonic_time() - state.last_us < STALE_US && state.placed &&
-        is_steady()) {
-        if (++state.since_probe >= (state.probes_sooner ? 8 : PROBE_FRAMES)) {
-            state.since_probe = 0;
-            state.probe = *flip;
-        } else {
-            /* After the refresh before its own */
-            hold = *flip + (usual_ms() - period_ms() / 2) / 1000.0;
-        }
-    }
-    pthread_mutex_unlock(&state.lock);
-    /* Whatever went wrong, never hold a frame back for long */
-    return hold < (now + MAX_HOLD_US) / 1e6 ? hold : 0.0;
+    return us / 1e6;
 }
 
-static double median(const float *values, unsigned int n)
+bool xemu_ios_frame_lock_wait(double flip)
+{
+    int64_t left_us;
+
+    if (flip <= 0.0) {
+        return false;
+    }
+    pthread_mutex_lock(&state.lock);
+    left_us = (int64_t)(flip * 1e6 + state.wait_ms * 1000.0) - host_time_us();
+    state.log_waited += left_us > 0;
+    pthread_mutex_unlock(&state.lock);
+    if (left_us <= 0) {
+        return false;
+    }
+    /* Whatever went wrong, never for long */
+    g_usleep(MIN(left_us, (int64_t)(MAX_WAIT_MS * 1000)));
+    return true;
+}
+
+void xemu_ios_frame_lock_ready(double flip, bool ready)
+{
+    if (flip <= 0.0) {
+        return;
+    }
+    pthread_mutex_lock(&state.lock);
+    state.log_late += !ready;
+    if (qatomic_read(&flip_gap_us) < MIN_WAIT_GAP_US) {
+        state.wait_ms -= WAIT_STEP_MS;
+    } else {
+        state.wait_ms +=
+            WAIT_STEP_MS * (ready ? READY_SHARE - 1.0 : READY_SHARE);
+    }
+    state.wait_ms = MIN(MAX(state.wait_ms, 0.0), MAX_WAIT_MS);
+    pthread_mutex_unlock(&state.lock);
+}
+
+static void note_latency(double latency_ms)
 {
     float sorted[USUAL_FRAMES];
+    unsigned int n = MIN(state.num_latency, USUAL_FRAMES);
 
-    memcpy(sorted, values, n * sizeof(sorted[0]));
+    if (n == USUAL_FRAMES && !state.sweeping &&
+        fabs(latency_ms - state.usual_ms) > period_ms() / 2) {
+        state.uneven += state.frames > SETTLE_FRAMES;
+        state.log_uneven++;
+    }
+    state.latency[state.num_latency++ % USUAL_FRAMES] = latency_ms;
+    n = MIN(state.num_latency, USUAL_FRAMES);
+    memcpy(sorted, state.latency, n * sizeof(sorted[0]));
     qsort(sorted, n, sizeof(sorted[0]), compare_float);
-    return sorted[n / 2];
-}
-
-/* A frame was ready and shown this long after its flip */
-static void note_latency(double flip, double ready_ms, double latency_ms)
-{
-    if (state.placed && is_steady()) {
-        double off_ms = latency_ms - usual_ms();
-        bool uneven = fabs(off_ms) > period_ms() / 2;
-
-        state.uneven += state.frames > SETTLE_FRAMES && uneven;
-        state.log_uneven += uneven;
-        state.log_held +=
-            ready_ms - state.ready_ms < EARLIER_MS - period_ms() / 2;
-        if (flip == state.probe && fabs(ready_ms - state.ready_ms) < 3.0) {
-            /* Twice in a row, as a few frames get to the screen sooner */
-            bool sooner = off_ms < -period_ms() / 2;
-            state.probes_sooner = sooner ? state.probes_sooner + 1 : 0;
-            if (state.probes_sooner == 2) {
-                state.probes_sooner = 0;
-                state.refreshes--;
-            }
-        }
-    }
-
-    unsigned int i = state.num_usual++ % USUAL_FRAMES;
-    state.ready[i] = ready_ms;
-    state.latency[i] = latency_ms;
-    unsigned int n = MIN(state.num_usual, USUAL_FRAMES);
-    state.ready_ms = median(state.ready, n);
-    if (state.num_usual % (USUAL_FRAMES / 2) == 0 && is_steady()) {
-        if (!state.placed) {
-            state.refreshes = 0;
-        }
-        state.refreshes +=
-            lrint((median(state.latency, n) - usual_ms()) / period_ms());
-        state.placed = true;
-    }
+    state.usual_ms = sorted[n / 2];
 }
 
 void xemu_ios_frame_lock_shown(double flip, double gpu_end, double shown,
@@ -303,8 +287,7 @@ void xemu_ios_frame_lock_shown(double flip, double gpu_end, double shown,
     if (now - state.last_us > STALE_US) {
         state.last_shown = 0.0;
         state.c = state.s = 0.0;
-        state.frames = state.uneven = state.num_usual = 0;
-        state.placed = false;
+        state.frames = state.uneven = state.num_latency = 0;
         if (state.sweeping) {
             start_sweep();
         }
@@ -325,8 +308,7 @@ void xemu_ios_frame_lock_shown(double flip, double gpu_end, double shown,
     if (state.fast != (now < state.fast_until_us)) {
         state.fast = !state.fast;
         state.c = state.s = 0.0;
-        state.frames = state.uneven = state.num_usual = 0;
-        state.placed = false;
+        state.frames = state.uneven = state.num_latency = 0;
     }
 
     if (repeat || gpu_end <= 0.0 || ms <= 0.0 || ms >= 200.0) {
@@ -337,7 +319,7 @@ void xemu_ios_frame_lock_shown(double flip, double gpu_end, double shown,
     state.sum_ms += ms;
 
     if (flip > 0.0) {
-        note_latency(flip, (gpu_end - flip) * 1000.0, (shown - flip) * 1000.0);
+        note_latency((shown - flip) * 1000.0);
     }
 
     if (state.sweeping) {
@@ -395,22 +377,24 @@ void xemu_ios_frame_lock_log(void)
     }
     pthread_mutex_lock(&state.lock);
     fprintf(stderr,
-            "xemu_ios: frame lock: %s: frames=%u uneven=%u held=%u "
+            "xemu_ios: frame lock: %s: frames=%u uneven=%u "
             "gpu_end_to_screen avg=%.1fms target=%.1fms error=%.1fms "
-            "steady=%.0f%% flip_to_ready=%.1fms flip_to_screen=%.1fms "
+            "steady=%.0f%% wait=%.1fms waited=%u not_ready=%u "
+            "flip_to_screen=%.1fms "
             "sweeps=%u screen=%dHz | game "
             "flips: gaps<12ms=%u 12-20=%u 20-28=%u 28-36=%u 36-60=%u 60+=%u "
             "max=%ums\n",
             !xemu_ios_frame_lock_enabled() ? "off" :
             state.sweeping                 ? "measuring" :
                                              "on",
-            state.log_frames, state.log_uneven, state.log_held,
+            state.log_frames, state.log_uneven,
             state.log_frames ? state.sum_ms / state.log_frames : 0.0,
             target_ms(), state.error_ms, 100.0 * hypot(state.c, state.s),
-            state.ready_ms, state.placed ? usual_ms() : 0.0, state.sweeps,
-            state.fast ? 120 : 60, g[0], g[1], g[2], g[3], g[4], g[5],
-            qatomic_xchg(&flip_max_ms, 0));
-    state.log_frames = state.log_uneven = state.log_held = 0;
+            state.wait_ms, state.log_waited, state.log_late, state.usual_ms,
+            state.sweeps, state.fast ? 120 : 60, g[0], g[1], g[2], g[3], g[4],
+            g[5], qatomic_xchg(&flip_max_ms, 0));
+    state.log_frames = state.log_uneven = state.log_waited = 0;
+    state.log_late = 0;
     state.sum_ms = 0.0;
     pthread_mutex_unlock(&state.lock);
 }

@@ -16,12 +16,19 @@ bool xemu_ios_frame_lock_enabled(void);
 void xemu_ios_frame_lock_flip(void);
 
 /*
- * A frame that follows a flip is about to be presented: returns the time
- * before which it must not be shown (of CACurrentMediaTime, in seconds; 0: show
- * it at once), and the time of the flip for xemu_ios_frame_lock_shown (0:
- * unknown).
+ * The time of the flip that the frame about to be presented follows (of
+ * CACurrentMediaTime, in seconds; 0: unknown). Only the first call gets it.
  */
-double xemu_ios_frame_lock_present(double *flip);
+double xemu_ios_frame_lock_take_flip(void);
+
+/*
+ * Before taking a drawable for that frame: waits until most frames are ready.
+ * Returns whether there was still time to wait.
+ */
+bool xemu_ios_frame_lock_wait(double flip);
+
+/* Whether the GPU had finished the frame when that wait was over */
+void xemu_ios_frame_lock_ready(double flip, bool ready);
 
 /*
  * A frame reached the screen (times as above; 0: unknown). repeat: the frame

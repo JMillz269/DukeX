@@ -3670,13 +3670,12 @@ begin_legacy_present(id<MTLCommandBuffer> commands, id<MTLTexture> target)
 }
 
 /*
- * Present and commit it, not to be shown before not_before (0: at once); done
- * runs once the GPU has finished
+ * Present and commit it; done runs once the GPU has finished
  */
 static void commit_legacy_present(MtlBackend *backend,
                                   id<MTLCommandBuffer> commands,
                                   id<CAMetalDrawable> drawable, uint64_t ready,
-                                  double not_before, double flip, bool repeat,
+                                  double flip, bool repeat,
                                   void (^done)(void))
 {
     uint64_t screen_seq = begin_screen_time(backend, flip, repeat);
@@ -3686,11 +3685,7 @@ static void commit_legacy_present(MtlBackend *backend,
         note_screen_time(backend, screen_seq, 0.0, shown.presentedTime);
         handler_leave(backend);
     }];
-    if (not_before > 0.0) {
-        [commands presentDrawable:drawable atTime:not_before];
-    } else {
-        [commands presentDrawable:drawable];
-    }
+    [commands presentDrawable:drawable];
     bool copy_done = main_done(backend, ready);
     double committed = CACurrentMediaTime();
     MtlBackend *owner = backend;
@@ -3755,7 +3750,7 @@ static void direct_present_legacy(MtlBackend *backend,
     id<MTLSharedEvent> event = backend->legacy_event;
     uint64_t value = ++backend->legacy_value;
     [commands encodeSignalEvent:event value:value];
-    commit_legacy_present(backend, commands, drawable, ready, 0.0, 0.0, false,
+    commit_legacy_present(backend, commands, drawable, ready, 0.0, false,
                           ^{
         /* A failed command buffer may not signal: never hang the main lane */
         if (event.signaledValue < value) {
@@ -3907,8 +3902,7 @@ static void late_present_legacy(MtlBackend *backend,
                                 id<CAMetalDrawable> drawable,
                                 id<MTLTexture> frame, int slot,
                                 uint64_t ready, float aspect,
-                                const double *region, double not_before,
-                                double flip, bool repeat)
+                                const double *region, double flip, bool repeat)
 {
     id<MTLCommandBuffer> commands = [backend->legacy_present commandBuffer];
     [commands encodeWaitForEvent:backend->main.event value:ready];
@@ -3928,8 +3922,7 @@ static void late_present_legacy(MtlBackend *backend,
     draw_skin_legacy(backend, encoder, target.width, target.height);
     [encoder endEncoding];
 
-    commit_legacy_present(backend, commands, drawable, ready, not_before, flip,
-                          repeat, ^{
+    commit_legacy_present(backend, commands, drawable, ready, flip, repeat, ^{
         late_release_slot(backend, slot);
         [frame release];
     });
@@ -3945,11 +3938,17 @@ static void late_present_now(MtlBackend *backend)
     @autoreleasepool {
         pthread_mutex_lock(&backend->late_lock);
         bool fresh = backend->late_latest.seq != backend->late_shown_seq;
+        bool repeat = backend->late_latest.repeat;
+        uint64_t ready = backend->late_latest.ready_value;
         pthread_mutex_unlock(&backend->late_lock);
         if (!fresh) {
             __atomic_fetch_add(&backend->late_skipped, 1, __ATOMIC_RELAXED);
             return;
         }
+
+        double flip = repeat ? 0.0 : xemu_ios_frame_lock_take_flip();
+        xemu_ios_frame_lock_wait(flip);
+        xemu_ios_frame_lock_ready(flip, main_done(backend, ready));
 
         pthread_mutex_lock(&backend->drawable_lock);
         CAMetalLayer *layer = [backend->layer retain];
@@ -3975,13 +3974,13 @@ static void late_present_now(MtlBackend *backend)
         }
         id<MTLTexture> frame = [backend->late_latest.frame retain];
         int slot = backend->late_latest.slot;
-        uint64_t ready = backend->late_latest.ready_value;
+        ready = backend->late_latest.ready_value;
         uint64_t requested = backend->late_latest.requested_ns;
         float aspect = backend->late_latest.aspect;
         double region[4];
         memcpy(region, backend->late_latest.region, sizeof(region));
         bool has_region = backend->late_latest.has_region;
-        bool repeat = backend->late_latest.repeat;
+        repeat = backend->late_latest.repeat;
         backend->late_shown_seq = backend->late_latest.seq;
         if (slot >= 0) {
             __atomic_add_fetch(&backend->late_users[slot], 1,
@@ -3989,13 +3988,9 @@ static void late_present_now(MtlBackend *backend)
         }
         pthread_mutex_unlock(&backend->late_lock);
 
-        double flip = 0.0;
-        double not_before = repeat ? 0.0 : xemu_ios_frame_lock_present(&flip);
-
         if (backend->present_legacy) {
             late_present_legacy(backend, drawable, frame, slot, ready, aspect,
-                                has_region ? region : NULL, not_before, flip,
-                                repeat);
+                                has_region ? region : NULL, flip, repeat);
             __atomic_fetch_add(&backend->late_presented, 1,
                                __ATOMIC_RELAXED);
             uint64_t latency = now_ns() - requested;
@@ -4049,11 +4044,7 @@ static void late_present_now(MtlBackend *backend)
                           main_done(backend, ready));
         bool when_done = backend->present_when_done;
         if (!when_done) {
-            if (not_before > 0.0) {
-                [drawable presentAtTime:not_before];
-            } else {
-                [drawable present];
-            }
+            [drawable present];
         }
         __atomic_fetch_add(&backend->late_presented, 1, __ATOMIC_RELAXED);
 
@@ -4072,11 +4063,7 @@ static void late_present_now(MtlBackend *backend)
                                       uint64_t value) {
             if (when_done) {
                 /* The block keeps the drawable until here */
-                if (not_before > 0.0) {
-                    [drawable presentAtTime:not_before];
-                } else {
-                    [drawable present];
-                }
+                [drawable present];
             }
             late_release_slot(owner, slot);
             retire(owner, frame, false);

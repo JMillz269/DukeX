@@ -3090,6 +3090,10 @@ static void late_present_now(MtlBackend *backend, id<MTLTexture> frame,
             return;
         }
 
+        double flip = repeat ? 0.0 : xemu_ios_frame_lock_take_flip();
+        /* The frame is ready: before the wait was over if there was one */
+        xemu_ios_frame_lock_ready(flip, xemu_ios_frame_lock_wait(flip));
+
         pthread_mutex_lock(&backend->drawable_lock);
         CAMetalLayer *layer = [backend->layer retain];
         pthread_mutex_unlock(&backend->drawable_lock);
@@ -3100,9 +3104,6 @@ static void late_present_now(MtlBackend *backend, id<MTLTexture> frame,
             __atomic_fetch_add(&backend->late_skipped, 1, __ATOMIC_RELAXED);
             return;
         }
-
-        double flip = 0.0;
-        double not_before = repeat ? 0.0 : xemu_ios_frame_lock_present(&flip);
 
         id<MTLTexture> target = drawable.texture;
         MTLRenderPassDescriptor *pass =
@@ -3135,11 +3136,7 @@ static void late_present_now(MtlBackend *backend, id<MTLTexture> frame,
             xemu_ios_frame_lock_shown(flip, commands.GPUEndTime,
                                       shown.presentedTime, repeat);
         }];
-        if (not_before > 0.0) {
-            [commands presentDrawable:drawable atTime:not_before];
-        } else {
-            [commands presentDrawable:drawable];
-        }
+        [commands presentDrawable:drawable];
         MtlBackend *owner = backend;
         [commands addCompletedHandler:^(id<MTLCommandBuffer> cb) {
             count_gpu_time(owner, cb);
