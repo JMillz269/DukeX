@@ -18,9 +18,11 @@
  * That is not enough when the GPU is done with some frames right after the flip
  * and with others nearly a refresh later, as in Halo (2 and 17 ms, log
  * e2f7ebdf): whatever the vblanks, those are not shown at the same refresh. So
- * wait after each flip until most frames are ready, and only then present.
- * Not with presentDrawable:atTime:, as iOS seems to start on a frame only at
- * that time, and the drawable is not free in the meantime.
+ * wait after each flip until most frames are ready, and only then present (the
+ * Metal 4 backend draws them to the screen's buffer before that, right after
+ * their copy, as the next frame's work would hold that up too). Not with
+ * presentDrawable:atTime:, as iOS seems to start on a frame only at that time,
+ * and the drawable is not free in the meantime.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -221,6 +223,12 @@ double xemu_ios_frame_lock_take_flip(void)
     return us / 1e6;
 }
 
+bool xemu_ios_frame_lock_waits(void)
+{
+    return xemu_ios_frame_lock_enabled() &&
+           qatomic_read(&flip_gap_us) >= MIN_WAIT_GAP_US;
+}
+
 bool xemu_ios_frame_lock_wait(double flip)
 {
     int64_t left_us;
@@ -247,7 +255,7 @@ void xemu_ios_frame_lock_ready(double flip, bool ready)
     }
     pthread_mutex_lock(&state.lock);
     state.log_late += !ready;
-    if (qatomic_read(&flip_gap_us) < MIN_WAIT_GAP_US) {
+    if (!xemu_ios_frame_lock_waits()) {
         state.wait_ms -= WAIT_STEP_MS;
     } else {
         state.wait_ms +=
@@ -274,11 +282,11 @@ static void note_latency(double latency_ms)
     state.usual_ms = sorted[n / 2];
 }
 
-void xemu_ios_frame_lock_shown(double flip, double gpu_end, double shown,
+void xemu_ios_frame_lock_shown(double flip, double ready, double shown,
                                bool repeat)
 {
     int64_t now = g_get_monotonic_time();
-    double ms = (shown - gpu_end) * 1000.0;
+    double ms = (shown - ready) * 1000.0;
 
     if (shown <= 0.0) {
         return;
@@ -311,7 +319,7 @@ void xemu_ios_frame_lock_shown(double flip, double gpu_end, double shown,
         state.frames = state.uneven = state.num_latency = 0;
     }
 
-    if (repeat || gpu_end <= 0.0 || ms <= 0.0 || ms >= 200.0) {
+    if (repeat || ready <= 0.0 || ms <= 0.0 || ms >= 200.0) {
         pthread_mutex_unlock(&state.lock);
         return;
     }
@@ -378,7 +386,7 @@ void xemu_ios_frame_lock_log(void)
     pthread_mutex_lock(&state.lock);
     fprintf(stderr,
             "xemu_ios: frame lock: %s: frames=%u uneven=%u "
-            "gpu_end_to_screen avg=%.1fms target=%.1fms error=%.1fms "
+            "ready_to_screen avg=%.1fms target=%.1fms error=%.1fms "
             "steady=%.0f%% wait=%.1fms waited=%u not_ready=%u "
             "flip_to_screen=%.1fms "
             "sweeps=%u screen=%dHz | game "

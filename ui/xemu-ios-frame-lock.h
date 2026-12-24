@@ -21,20 +21,25 @@ void xemu_ios_frame_lock_flip(void);
  */
 double xemu_ios_frame_lock_take_flip(void);
 
+/* Whether frames are given to iOS a set time after the flip (at 30 fps) */
+bool xemu_ios_frame_lock_waits(void);
+
 /*
- * Before taking a drawable for that frame: waits until most frames are ready.
- * Returns whether there was still time to wait.
+ * Before giving that frame to iOS (or before drawing it, where both go
+ * together): waits until most frames are ready. Returns whether there was still
+ * time to wait.
  */
 bool xemu_ios_frame_lock_wait(double flip);
 
-/* Whether the GPU had finished the frame when that wait was over */
+/* Whether the GPU had finished with it when that wait was over */
 void xemu_ios_frame_lock_ready(double flip, bool ready);
 
 /*
- * A frame reached the screen (times as above; 0: unknown). repeat: the frame
- * was there already, only the controls are new.
+ * A frame reached the screen (times as above; 0: unknown). ready: when iOS had
+ * it and the GPU was done with it. repeat: the frame was there already, only
+ * the controls are new.
  */
-void xemu_ios_frame_lock_shown(double flip, double gpu_end, double shown,
+void xemu_ios_frame_lock_shown(double flip, double ready, double shown,
                                bool repeat);
 
 /* What to add to the time until the next guest vblank */

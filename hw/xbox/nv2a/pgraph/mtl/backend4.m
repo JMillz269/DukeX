@@ -77,6 +77,8 @@
  */
 #define LATE_SLOTS 6
 #define SCREEN_TIMES 32 /* Late presents being timed to the screen */
+/* The next frame's work waits this long for a present pass to be committed */
+#define GATE_NS (4 * NSEC_PER_MSEC)
 
 static NSString *const shader_source =
     @"#include <metal_stdlib>\n"
@@ -421,6 +423,7 @@ struct MtlBackend {
         id<MTLTexture> frame; /* Retained; nil: blank */
         int slot;             /* -1 without a frame */
         uint64_t ready_value, seq, requested_ns;
+        uint64_t gate; /* To open once it is drawn (0: none) */
         float aspect;
         double region[4];
         bool has_region;
@@ -443,6 +446,18 @@ struct MtlBackend {
     id<MTLSharedEvent> legacy_event;
     uint64_t legacy_value;
     bool present_legacy, present_when_done;
+    /*
+     * With the frame lock, the present pass of a frame goes right after its
+     * copy: what the main lane is given next waits at a gate (a value of
+     * gate_event) until the pass is done. Behind that work it started up to 12
+     * ms late and took 3 ms, not 0.7 (log 27c2536f). gate_open: up to here the
+     * CPU has opened them, under gate_lock.
+     */
+    pthread_mutex_t gate_lock;
+    id<MTLSharedEvent> gate_event;
+    uint64_t gate_value; /* The last one closed (PFIFO thread) */
+    uint64_t gate_open;
+    uint64_t gate_drawn; /* The last whose present pass is committed (atomic) */
     unsigned int late_skipped, late_presented; /* atomic */
     unsigned int submit_draws, draws_since_submit, submits;
     bool defer_submit;
@@ -582,6 +597,7 @@ struct MtlBackend {
          * free copy */
         uint64_t late_runs, late_start_ns, late_start_max;
         uint64_t late_drawable_ns, late_drawable_max, late_full;
+        uint64_t gates_forced;
         /* Present command buffers: commit to GPU start, and GPU span; also
          * split by whether the frame's copy was already done at commit */
         uint64_t present_cbs, present_queue_ns, present_queue_max;
@@ -600,7 +616,7 @@ struct MtlBackend {
     struct {
         uint64_t seq;
         double flip; /* Of the guest, 0: not known */
-        double gpu_end, shown;
+        double gpu_end, handed_over, shown;
         bool repeat; /* The frame was shown before */
     } screen_times[SCREEN_TIMES];
     uint64_t screen_seq;
@@ -640,6 +656,21 @@ static void handler_enter(MtlBackend *backend)
 static void handler_leave(MtlBackend *backend)
 {
     __atomic_sub_fetch(&backend->handlers, 1, __ATOMIC_RELEASE);
+}
+
+/*
+ * Let the main lane past this gate and all before it. The GPU may signal an
+ * older one after this; its completed handler then calls this again, so the
+ * main lane is never left waiting.
+ */
+static void open_gate(MtlBackend *backend, uint64_t gate)
+{
+    pthread_mutex_lock(&backend->gate_lock);
+    backend->gate_open = MAX(backend->gate_open, gate);
+    if (backend->gate_event.signaledValue < backend->gate_open) {
+        backend->gate_event.signaledValue = backend->gate_open;
+    }
+    pthread_mutex_unlock(&backend->gate_lock);
 }
 
 static MTLPixelFormat pixel_format(MtlImageFormat format)
@@ -1015,10 +1046,23 @@ static uint64_t begin_screen_time(MtlBackend *backend, double flip,
     backend->screen_times[i].seq = seq;
     backend->screen_times[i].flip = flip;
     backend->screen_times[i].gpu_end = 0.0;
+    backend->screen_times[i].handed_over = 0.0;
     backend->screen_times[i].shown = 0.0;
     backend->screen_times[i].repeat = repeat;
     pthread_mutex_unlock(&backend->shown_lock);
     return seq;
+}
+
+/* Late present seq is given to iOS now, by the CPU and not with its commands */
+static void note_handed_over(MtlBackend *backend, uint64_t seq)
+{
+    unsigned int i = seq % SCREEN_TIMES;
+
+    pthread_mutex_lock(&backend->shown_lock);
+    if (backend->screen_times[i].seq == seq) {
+        backend->screen_times[i].handed_over = CACurrentMediaTime();
+    }
+    pthread_mutex_unlock(&backend->shown_lock);
 }
 
 /*
@@ -1029,7 +1073,7 @@ static void note_screen_time(MtlBackend *backend, uint64_t seq, double gpu_end,
                              double shown)
 {
     unsigned int i = seq % SCREEN_TIMES;
-    double delay = 0.0, flip = 0.0;
+    double delay = 0.0, flip = 0.0, ready = 0.0;
     bool repeat = false;
 
     pthread_mutex_lock(&backend->shown_lock);
@@ -1044,8 +1088,9 @@ static void note_screen_time(MtlBackend *backend, uint64_t seq, double gpu_end,
             backend->screen_times[i].shown > 0.0) {
             delay = backend->screen_times[i].shown -
                     backend->screen_times[i].gpu_end;
-            gpu_end = backend->screen_times[i].gpu_end;
             shown = backend->screen_times[i].shown;
+            ready = MAX(backend->screen_times[i].gpu_end,
+                        backend->screen_times[i].handed_over);
             flip = backend->screen_times[i].flip;
             repeat = backend->screen_times[i].repeat;
             backend->screen_times[i].seq = 0;
@@ -1055,7 +1100,7 @@ static void note_screen_time(MtlBackend *backend, uint64_t seq, double gpu_end,
 
     if (delay > 0.0) {
         uint64_t ns = (uint64_t)(delay * 1e9);
-        xemu_ios_frame_lock_shown(flip, gpu_end, shown, repeat);
+        xemu_ios_frame_lock_shown(flip, ready, shown, repeat);
         STAT_ADD(backend, to_screen_ns, ns);
         STAT_ADD(backend, to_screen_count, 1);
         stat_max(&backend->stats.to_screen_max, ns);
@@ -1351,6 +1396,7 @@ static void report_stats(MtlBackend *backend)
     uint64_t late_drawable = TAKE(late_drawable_ns);
     uint64_t late_drawable_max = TAKE(late_drawable_max);
     uint64_t late_full = TAKE(late_full);
+    uint64_t gates_forced = TAKE(gates_forced);
     /* The parts before the totals: they are added after them */
     uint64_t done_cbs = TAKE(present_done_cbs);
     uint64_t done_queue = TAKE(present_done_ns);
@@ -1379,12 +1425,13 @@ static void report_stats(MtlBackend *backend)
     fprintf(stderr,
             "xemu_ios: metal4: late presents: shown=%llu request_to_commit "
             "avg=%.1fms max=%.1fms drawable_wait avg=%.1fms max=%.1fms "
-            "no_free_copy=%llu\n",
+            "no_free_copy=%llu forced_gates=%llu\n",
             (unsigned long long)late_runs,
             late_runs ? late_start / 1e6 / late_runs : 0.0,
             late_start_max / 1e6,
             late_runs ? late_drawable / 1e6 / late_runs : 0.0,
-            late_drawable_max / 1e6, (unsigned long long)late_full);
+            late_drawable_max / 1e6, (unsigned long long)late_full,
+            (unsigned long long)gates_forced);
     if (present_cbs) {
         /* Relaxed counters: keep a part from passing its total */
         done_cbs = MIN(done_cbs, present_cbs);
@@ -1703,6 +1750,7 @@ MtlBackend *mtl_backend_create(void *metal_layer, void *vram, size_t vram_size,
         pthread_mutex_init(&backend->res_lock, NULL);
         pthread_mutex_init(&backend->dead_lock, NULL);
         pthread_mutex_init(&backend->late_lock, NULL);
+        pthread_mutex_init(&backend->gate_lock, NULL);
         backend->late_latest.slot = -1; /* No frame held yet */
         backend->drawable_queue = dispatch_queue_create(
             "xemu.metal.drawables",
@@ -1744,6 +1792,7 @@ MtlBackend *mtl_backend_create(void *metal_layer, void *vram, size_t vram_size,
         const char *present_queue = getenv("XEMU_IOS_METAL4_PRESENT_QUEUE");
         backend->legacy_present = [backend->device newCommandQueue];
         backend->legacy_event = [backend->device newSharedEvent];
+        backend->gate_event = [backend->device newSharedEvent];
         backend->present_when_done =
             present_queue && !strcmp(present_queue, "metal4-done");
         backend->present_legacy = backend->legacy_present &&
@@ -1947,6 +1996,7 @@ void mtl_backend_destroy(MtlBackend *backend)
     [backend->listener release];
     [backend->legacy_present release];
     [backend->legacy_event release];
+    [backend->gate_event release];
     lane_destroy(&backend->main);
     lane_destroy(&backend->present);
     [backend->resident release];
@@ -3670,13 +3720,15 @@ begin_legacy_present(id<MTLCommandBuffer> commands, id<MTLTexture> target)
 }
 
 /*
- * Present and commit it; done runs once the GPU has finished
+ * Commit it, and present unless the caller does; done runs once the GPU has
+ * finished. Returns the id for note_handed_over.
  */
-static void commit_legacy_present(MtlBackend *backend,
-                                  id<MTLCommandBuffer> commands,
-                                  id<CAMetalDrawable> drawable, uint64_t ready,
-                                  double flip, bool repeat,
-                                  void (^done)(void))
+static uint64_t commit_legacy_present(MtlBackend *backend,
+                                      id<MTLCommandBuffer> commands,
+                                      id<CAMetalDrawable> drawable,
+                                      uint64_t ready, bool present,
+                                      double flip, bool repeat,
+                                      void (^done)(void))
 {
     uint64_t screen_seq = begin_screen_time(backend, flip, repeat);
     handler_enter(backend);
@@ -3685,7 +3737,9 @@ static void commit_legacy_present(MtlBackend *backend,
         note_screen_time(backend, screen_seq, 0.0, shown.presentedTime);
         handler_leave(backend);
     }];
-    [commands presentDrawable:drawable];
+    if (present) {
+        [commands presentDrawable:drawable];
+    }
     bool copy_done = main_done(backend, ready);
     double committed = CACurrentMediaTime();
     MtlBackend *owner = backend;
@@ -3708,6 +3762,7 @@ static void commit_legacy_present(MtlBackend *backend,
         handler_leave(owner);
     }];
     [commands commit];
+    return screen_seq;
 }
 
 /*
@@ -3750,8 +3805,8 @@ static void direct_present_legacy(MtlBackend *backend,
     id<MTLSharedEvent> event = backend->legacy_event;
     uint64_t value = ++backend->legacy_value;
     [commands encodeSignalEvent:event value:value];
-    commit_legacy_present(backend, commands, drawable, ready, 0.0, false,
-                          ^{
+    commit_legacy_present(backend, commands, drawable, ready, true, 0.0,
+                          false, ^{
         /* A failed command buffer may not signal: never hang the main lane */
         if (event.signaledValue < value) {
             event.signaledValue = value;
@@ -3896,13 +3951,16 @@ static void late_release_slot(MtlBackend *backend, int slot)
 
 /*
  * A late present on the plain command queue; it waits on the GPU for the
- * frame's copy. Takes over the reference to frame and the hold on slot.
+ * frame's copy. Takes over the reference to frame and the hold on slot. With a
+ * gate it opens that after drawing, and gives the frame to iOS a set time after
+ * the flip.
  */
 static void late_present_legacy(MtlBackend *backend,
                                 id<CAMetalDrawable> drawable,
                                 id<MTLTexture> frame, int slot,
                                 uint64_t ready, float aspect,
-                                const double *region, double flip, bool repeat)
+                                const double *region, uint64_t gate,
+                                double flip, bool repeat)
 {
     id<MTLCommandBuffer> commands = [backend->legacy_present commandBuffer];
     [commands encodeWaitForEvent:backend->main.event value:ready];
@@ -3922,10 +3980,31 @@ static void late_present_legacy(MtlBackend *backend,
     draw_skin_legacy(backend, encoder, target.width, target.height);
     [encoder endEncoding];
 
-    commit_legacy_present(backend, commands, drawable, ready, flip, repeat, ^{
+    if (gate) {
+        [commands encodeSignalEvent:backend->gate_event value:gate];
+    }
+    uint64_t screen_seq = commit_legacy_present(
+        backend, commands, drawable, ready, !gate, flip, repeat, ^{
+        if (gate) {
+            open_gate(backend, gate);
+        }
         late_release_slot(backend, slot);
         [frame release];
     });
+    if (!gate) {
+        return;
+    }
+    __atomic_store_n(&backend->gate_drawn, gate, __ATOMIC_RELEASE);
+
+    xemu_ios_frame_lock_wait(flip);
+    bool drawn = commands.status >= MTLCommandBufferStatusCompleted;
+    xemu_ios_frame_lock_ready(flip, drawn);
+    if (!drawn) {
+        /* From then on, iOS waits for the drawing to finish */
+        [commands waitUntilScheduled];
+    }
+    note_handed_over(backend, screen_seq);
+    [drawable present];
 }
 
 /*
@@ -3940,6 +4019,7 @@ static void late_present_now(MtlBackend *backend)
         bool fresh = backend->late_latest.seq != backend->late_shown_seq;
         bool repeat = backend->late_latest.repeat;
         uint64_t ready = backend->late_latest.ready_value;
+        uint64_t gate = backend->late_latest.gate;
         pthread_mutex_unlock(&backend->late_lock);
         if (!fresh) {
             __atomic_fetch_add(&backend->late_skipped, 1, __ATOMIC_RELAXED);
@@ -3947,8 +4027,10 @@ static void late_present_now(MtlBackend *backend)
         }
 
         double flip = repeat ? 0.0 : xemu_ios_frame_lock_take_flip();
-        xemu_ios_frame_lock_wait(flip);
-        xemu_ios_frame_lock_ready(flip, main_done(backend, ready));
+        if (!gate) {
+            xemu_ios_frame_lock_wait(flip);
+            xemu_ios_frame_lock_ready(flip, main_done(backend, ready));
+        }
 
         pthread_mutex_lock(&backend->drawable_lock);
         CAMetalLayer *layer = [backend->layer retain];
@@ -3961,6 +4043,9 @@ static void late_present_now(MtlBackend *backend)
         stat_max(&backend->stats.late_drawable_max, waited);
         [layer release];
         if (!drawable) {
+            if (gate) {
+                open_gate(backend, gate);
+            }
             __atomic_fetch_add(&backend->late_skipped, 1, __ATOMIC_RELAXED);
             return;
         }
@@ -3975,6 +4060,11 @@ static void late_present_now(MtlBackend *backend)
         id<MTLTexture> frame = [backend->late_latest.frame retain];
         int slot = backend->late_latest.slot;
         ready = backend->late_latest.ready_value;
+        if (backend->late_latest.gate != gate) {
+            /* A newer copy, behind the gate of the first */
+            open_gate(backend, gate);
+            gate = backend->late_latest.gate;
+        }
         uint64_t requested = backend->late_latest.requested_ns;
         float aspect = backend->late_latest.aspect;
         double region[4];
@@ -3990,7 +4080,8 @@ static void late_present_now(MtlBackend *backend)
 
         if (backend->present_legacy) {
             late_present_legacy(backend, drawable, frame, slot, ready, aspect,
-                                has_region ? region : NULL, flip, repeat);
+                                has_region ? region : NULL, gate, flip,
+                                repeat);
             __atomic_fetch_add(&backend->late_presented, 1,
                                __ATOMIC_RELAXED);
             uint64_t latency = now_ns() - requested;
@@ -4134,6 +4225,17 @@ bool mtl_backend_present_late(MtlBackend *backend, MtlImage *image,
         mtl_backend_flush(backend);
         *wait_for_gpu = !backend->frame_ahead;
 
+        /*
+         * The next frame's work waits for this one's present pass, but not
+         * long for its commit, which may have to wait for a drawable.
+         */
+        uint64_t gate = 0;
+        if (backend->present_legacy && backend->gate_event &&
+            xemu_ios_frame_lock_waits()) {
+            gate = ++backend->gate_value;
+            [backend->main.queue waitForEvent:backend->gate_event value:gate];
+        }
+
         /* This frame is now the newest; the one it replaces lets go */
         pthread_mutex_lock(&backend->late_lock);
         id<MTLTexture> old_frame = backend->late_latest.frame;
@@ -4145,6 +4247,7 @@ bool mtl_backend_present_late(MtlBackend *backend, MtlImage *image,
         backend->late_latest.frame = [frame retain];
         backend->late_latest.slot = slot;
         backend->late_latest.ready_value = backend->main.submitted;
+        backend->late_latest.gate = gate;
         backend->late_latest.seq =
             __atomic_add_fetch(&backend->late_seq, 1, __ATOMIC_RELAXED);
         backend->late_latest.requested_ns = now_ns();
@@ -4165,6 +4268,19 @@ bool mtl_backend_present_late(MtlBackend *backend, MtlImage *image,
         dispatch_async(backend->drawable_queue, ^{
             late_present_now(owner);
         });
+        if (gate) {
+            handler_enter(backend);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, GATE_NS),
+                           backend->event_queue, ^{
+                /* Once it is committed, the GPU opens the gate itself */
+                if (__atomic_load_n(&owner->gate_drawn, __ATOMIC_ACQUIRE) <
+                    gate) {
+                    open_gate(owner, gate);
+                    STAT_ADD(owner, gates_forced, 1);
+                }
+                handler_leave(owner);
+            });
+        }
         return true;
     }
 }
