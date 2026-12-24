@@ -1,0 +1,21 @@
+diff --git a/crates/emu/src/jit.rs b/crates/emu/src/jit.rs
+index 5bd4356..67bc715 100644
+--- a/crates/emu/src/jit.rs
++++ b/crates/emu/src/jit.rs
+@@ -381,12 +381,12 @@ impl JitEngine {
+     /// bill is paid during warm-up. A program that reloads overlays
+     /// continuously would see the trade go the other way.
+     ///
+-    /// `opt_level` stays at `none`: `speed` measures inside the noise while
+-    /// costing 2.5x the translation time and a worst-case compile over a
+-    /// millisecond.
++    /// `opt_level` is `speed` for the same reason: on AArch64 the example
++    /// effects execute about 9% fewer instructions, for 1.3-1.7x the
++    /// translation time.
+     fn new_module() -> JITModule {
+         let mut flag_builder = settings::builder();
+-        let _ = flag_builder.set("opt_level", "none");
++        let _ = flag_builder.set("opt_level", "speed");
+         // Cranelift's verifier is what proves a promoted-register or
+         // deferred-flag SSA value still dominates its uses after an emitter
+         // change. It roughly doubles translation time, so debug builds pay
