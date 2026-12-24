@@ -802,6 +802,10 @@ final class NativeMetalPresenterHost {
      * Games flip at 60 fps at most, so ask a ProMotion screen for 60 Hz. There
      * is no setting for the refresh rate itself: the system picks one from what
      * its display links and animations ask for, and may still go higher.
+     *
+     * Not while the touch controls are in use: since this was added, a stick
+     * kept its direction for a moment after the finger had lifted or turned,
+     * and it did not make 120 Hz any rarer there.
      */
     private func startRefreshRateDisplayLink() {
         guard refreshRateDisplayLink == nil, UIScreen.main.maximumFramesPerSecond > 60 else {
@@ -810,6 +814,7 @@ final class NativeMetalPresenterHost {
 
         let displayLink = CADisplayLink(target: self, selector: #selector(handleRefreshRateDisplayLink(_:)))
         displayLink.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 60, preferred: 60)
+        displayLink.isPaused = manicSkinControlsView?.isTouchSkinActive == true
         displayLink.add(to: .main, forMode: .common)
         refreshRateDisplayLink = displayLink
     }
@@ -2007,6 +2012,7 @@ final class NativeMetalPresenterHost {
     private func refreshPresenterViewportForManicSkin(reason: String) {
         let touchSkinActive = manicSkinControlsView?.isTouchSkinActive == true
         exitMenuTapGesture?.isEnabled = !touchSkinActive
+        refreshRateDisplayLink?.isPaused = touchSkinActive
         NativeMetalDiagnostics.log(
             "VIEWPORT_REFRESH",
             "reason=\(reason) skinActive=\(touchSkinActive ? 1 : 0) skinViewport=\(NativeMetalDiagnostics.rect(manicSkinControlsView?.activeGameViewportFrame ?? .zero))"
