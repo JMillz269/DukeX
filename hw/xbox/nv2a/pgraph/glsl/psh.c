@@ -1231,11 +1231,21 @@ static MString* psh_convert(struct PixelShader *ps)
                              "}\n");
     }
 
+    /*
+     * Where depth comes from the rasterizer and is clamped, nothing would read
+     * it. The compiler may not notice: the MSL functions that stand in for
+     * "precise" are kept from being optimized.
+     */
+    bool use_depth =
+        !pgraph_glsl_ios_disable_shader_depth_enabled() ||
+        (ps->state->depth_clipping && !pgraph_glsl_ios_depth_clamp_enabled());
     bool use_host_depth =
         ps->state->z_perspective ? ps->opts.use_host_depth_for_perspective :
                                    ps->opts.use_host_depth_interpolation;
 
-    if (use_host_depth) {
+    if (!use_depth) {
+        mstring_append(clip, "/* Depth is left to the rasterizer */\n");
+    } else if (use_host_depth) {
         mstring_append(
             clip,
             "precise float zvalue = gl_FragCoord.z * clipRange.y;\n");
@@ -1327,7 +1337,9 @@ static MString* psh_convert(struct PixelShader *ps)
     }
 
     /* Depth clipping */
-    if (ps->state->depth_clipping) {
+    if (!use_depth) {
+        /* The rasterizer clamps it */
+    } else if (ps->state->depth_clipping) {
         if (pgraph_glsl_ios_depth_clamp_enabled()) {
             mstring_append(
                 clip, "zvalue = clamp(zvalue, clipRange.z, clipRange.w);\n");
