@@ -34,6 +34,9 @@
  * the registers to env first. An instruction changes guest state only after
  * its last access that can fault, so the state is that of its start.
  *
+ * REP MOVS and STOS do all of their work in shared code. Within one page that
+ * is a plain copy; the rest goes to C, page by page (direct_rep).
+ *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "qemu/osdep.h"
@@ -47,6 +50,7 @@
 #include "cpu.h"
 #include "helper-tcg.h"
 #include "exec/helper-proto.h"
+#include "accel/tcg/cpu-ldst.h"
 #include "exec/target_page.h"
 #include "exec/translation-block.h"
 #include "tcg/tcg.h"
@@ -97,6 +101,8 @@ enum {
     K_FWAIT,
     K_FNSTSW,
     K_FP,
+    K_STR,
+    K_REP,
     /* The rest end the block */
     K_JCC,
     K_JMP,
@@ -110,6 +116,8 @@ enum {
 enum { ALU_ADD, ALU_OR, ALU_ADC, ALU_SBB, ALU_AND, ALU_SUB, ALU_XOR, ALU_CMP };
 enum { SH_SHL = 4, SH_SHR = 5, SH_SAR = 7 };
 enum { O_NONE, O_REG, O_MEM, O_IMM };
+/* K_STR, and the first two K_REP */
+enum { STR_MOVS, STR_STOS, STR_LODS };
 /* K_FP */
 enum {
     F_LD, /* push memory */
@@ -462,6 +470,7 @@ static bool decode_0f(Reader *r, Insn *i, int osz)
 static bool decode_one(Reader *r, Insn *i)
 {
     int osz = 2, op, x;
+    bool rep = false;
 
     i->m.base = i->m.index = -1;
     for (;;) {
@@ -470,6 +479,8 @@ static bool decode_one(Reader *r, Insn *i)
             osz = 1;
         } else if (op == 0x64) {
             i->m.fs = true;
+        } else if (op == 0xf3) {
+            rep = true;
         } else if (op != 0x26 && op != 0x2e && op != 0x36 && op != 0x3e) {
             break; /* those segments are flat here */
         }
@@ -478,6 +489,9 @@ static bool decode_one(Reader *r, Insn *i)
         }
     }
     i->sz = op & 1 ? osz : 0;
+    if (rep && (op & 0xfe) != 0xa4 && (op & 0xfe) != 0xaa) {
+        return false;
+    }
 
     switch (op) {
     case 0x0f:
@@ -609,6 +623,15 @@ static bool decode_one(Reader *r, Insn *i)
         i->d = op < 0xa2 ? O_REG : O_MEM;
         i->s = op < 0xa2 ? O_MEM : O_REG;
         return true;
+    case 0xa4:
+    case 0xa5:
+    case 0xaa:
+    case 0xab:
+    case 0xac:
+    case 0xad:
+        i->kind = rep ? K_REP : K_STR;
+        i->op = op < 0xa8 ? STR_MOVS : op < 0xac ? STR_STOS : STR_LODS;
+        return !i->m.fs;
     case 0xa8:
     case 0xa9:
         i->kind = K_TEST;
@@ -929,6 +952,11 @@ static uint8_t regs_written(const Insn *i)
         return 1 << R_EAX;
     case K_LEAVE:
         return 1 << R_ESP | 1 << R_EBP;
+    case K_STR:
+    case K_REP:
+        return (i->op != STR_LODS ? 1 << R_EDI : 1 << R_EAX) |
+               (i->op != STR_STOS ? 1 << R_ESI : 0) |
+               (i->kind == K_REP ? 1 << R_ECX : 0);
     }
     return d;
 }
@@ -948,7 +976,7 @@ typedef struct Region {
     int uses;
 } Region;
 
-enum { SLOW_LD, SLOW_ST, SLOW_RMW, SLOW_DIV, SLOW_FWAIT };
+enum { SLOW_LD, SLOW_ST, SLOW_RMW, SLOW_DIV, SLOW_FWAIT, SLOW_REP };
 
 typedef struct Slow {
     uint8_t what, sz, rt, ra;
@@ -982,7 +1010,7 @@ typedef struct DC {
     int cc; /* cc_op in w11, if known */
     int cur; /* instruction being written */
     uint32_t *start[MAX_INSNS]; /* of the only copy, or the first */
-    uint32_t *again[MAX_INSNS]; /* of the copy that checks everything */
+    uint32_t *again[MAX_INSNS + 1]; /* of the copy that checks everything */
 
     Slow slow[MAX_SLOW];
     int nslow;
@@ -1017,8 +1045,8 @@ static bool lookup_cache_used;
 
 /* Shared code, as addresses to run */
 static struct {
-    const void *ld[4], *st[4], *cc, *spin, *miss, *div, *fp_regs, *fldcw,
-        *fwait, *sin, *cos;
+    const void *ld[4], *st[4], *rep[2][3], *cc, *spin, *miss, *div, *fp_regs,
+        *fldcw, *fwait, *sin, *cos;
 } thunk;
 static bool have_thunks;
 
@@ -1430,6 +1458,8 @@ static void bti_j(DC *c)
 static const void *direct_lookup(CPUX86State *env);
 static uint64_t direct_fldcw(CPUX86State *env, uint32_t value);
 static G_NORETURN void direct_div_error(CPUX86State *env, uintptr_t ra);
+static void direct_rep(CPUX86State *env, uint32_t op, uint32_t sz,
+                       uintptr_t ra);
 
 #define ENV(f) offsetof(CPUX86State, f)
 #define CPUOFF(f) ((int)offsetof(CPUState, f) - (int)sizeof(CPUState))
@@ -1531,6 +1561,111 @@ static const void *thunk_mem(DC *c, bool store, int sz, const void *fn)
     reload_cc(c);
     reload_constants(c);
     restore_temps(c);
+    ret(c);
+    return start;
+}
+
+/* What to add to the guest address @addr; to the slow path if that is not known
+ * or @bytes from there are not all in its page */
+static void rep_page(DC *c, int xd, int map, int addr, int bytes,
+                     uint32_t **slow, int *n)
+{
+    lsri(c, xd, addr, TARGET_PAGE_BITS);
+    w(c, 0xf8607800 | xd << 16 | map << 5 | xd);
+    slow[(*n)++] = br_later(c, CBZX | xd);
+    ubfx(c, T_X, addr, 0, TARGET_PAGE_BITS);
+    rrr(c, ADD, T_X, T_X, bytes, 0);
+    subsi(c, WZR, T_X, TARGET_PAGE_SIZE);
+    slow[(*n)++] = br_later(c, BCOND | HI);
+    rrr(c, ADD | X, xd, xd, addr, 0);
+}
+
+/*
+ * REP MOVS or STOS. x0 = host pc for the fault handler; w0 = 0 if everything is
+ * as before the call, 1 if other code has run (and so env is up to date).
+ */
+static const void *thunk_rep(DC *c, bool stos, int sz)
+{
+    const void *start = rx(c->p);
+    const int from = T_A, to = T_V, bytes = T_B, rest = T_R;
+    uint32_t *slow[8], *loop, *small, *none;
+    int n = 0;
+
+    none = br_later(c, CBZX & ~X | G(R_ECX));
+    subsi(c, WZR, G(R_ECX), TARGET_PAGE_SIZE >> sz);
+    slow[n++] = br_later(c, BCOND | HI);
+    ldenv(c, T_X, ENV(df));
+    subsi(c, WZR, T_X, 1);
+    slow[n++] = br_later(c, BCOND | NE);
+    lsli(c, bytes, G(R_ECX), sz);
+    rep_page(c, to, W_WMAP, G(R_EDI), bytes, slow, &n);
+    if (!stos) {
+        rep_page(c, from, W_RMAP, G(R_ESI), bytes, slow, &n);
+        /* Into what it still has to read: this repeats a pattern */
+        rrr(c, SUB | X, T_X, to, from, 0);
+        rrr(c, SUBS | X, WZR, T_X, bytes, 0);
+        slow[n++] = br_later(c, BCOND | LO);
+    }
+    /* As before other loads and stores, but once: dmb ishst or ish */
+    w(c, tcg_ios_light_barriers ? 0xd5033abf : 0xd5033bbf);
+    if (stos) {
+        /* dup v0, w; v1 = v0 */
+        w(c, 0x4e000c00 | (1 << sz) << 16 | G(R_EAX) << 5 | 0);
+        w(c, 0x4ea01c00 | 0 << 16 | 0 << 5 | 1);
+    }
+    subsi(c, rest, bytes, 32);
+    small = br_later(c, BCOND | LO);
+    loop = c->p;
+    if (!stos) {
+        w(c, 0xacc10400 | from << 5 | 0); /* ldp q0, q1, [from], #32 */
+    }
+    w(c, 0xac810400 | to << 5 | 0); /* stp q0, q1, [to], #32 */
+    subsi(c, rest, rest, 32);
+    br_to(c, BCOND | HS, loop);
+    patch(small, c->p);
+    /* The lower bits of the rest are right although it is negative */
+    for (int k = 4; k >= sz; k--) {
+        /* tbz rest, #k; ldr and str with post-index */
+        uint32_t *skip = br_later(c, 0x36000000 | k << 19 | rest);
+        uint32_t op = 0x3c000400 | (k == 4 ? 1 << 23 : (uint32_t)k << 30) |
+                      (1 << k) << 12;
+
+        if (!stos) {
+            w(c, op | 1 << 22 | from << 5 | 0);
+        }
+        w(c, op | to << 5 | 0);
+        patch(skip, c->p);
+    }
+    rrr(c, ADD, G(R_EDI), G(R_EDI), bytes, 0);
+    if (!stos) {
+        rrr(c, ADD, G(R_ESI), G(R_ESI), bytes, 0);
+    }
+    movi(c, G(R_ECX), 0);
+    patch(none, c->p);
+    movi(c, 0, 0);
+    ret(c);
+
+    while (n) {
+        patch(slow[--n], c->p);
+    }
+    ldst(c, true, 3, false, 30, SP, FRAME + 80);
+    spill(c);
+    ldst_fpd(c, true); /* the call may not return */
+    /* As after a helper that may do I/O in TCG's code */
+    movi(c, 1, 1);
+    ldst(c, true, 0, false, 1, W_ENV, CPUOFF(neg.can_do_io));
+    rrr(c, ORR | X, 3, WZR, 0, 0);
+    movi(c, 2, sz);
+    movi(c, 1, stos ? STR_STOS : STR_MOVS);
+    rrr(c, ORR | X, 0, WZR, W_ENV, 0);
+    call(c, direct_rep);
+    for (int i = 0; i < 8; i += 2) {
+        ldp(c, false, G(i), G(i + 1), W_ENV, i * 4);
+    }
+    reload_cc(c);
+    reload_constants(c);
+    ldst(c, false, 3, false, 30, SP, FRAME + 80);
+    movi(c, 0, 1);
     ret(c);
     return start;
 }
@@ -1741,6 +1876,10 @@ void ios_direct_prepare(CPUState *cs)
     thunk.st[1] = thunk_mem(c, true, 1, helper_stw_mmu);
     thunk.st[2] = thunk_mem(c, true, 2, helper_stl_mmu);
     thunk.st[3] = thunk_mem(c, true, 3, helper_stq_mmu);
+    for (int sz = 0; sz < 3; sz++) {
+        thunk.rep[STR_MOVS][sz] = thunk_rep(c, false, sz);
+        thunk.rep[STR_STOS][sz] = thunk_rep(c, true, sz);
+    }
     thunk.cc = thunk_cc(c);
     thunk.spin = thunk_spin(c);
     thunk.miss = thunk_miss(c);
@@ -1816,6 +1955,81 @@ static uint64_t direct_fldcw(CPUX86State *env, uint32_t value)
 static void direct_div_error(CPUX86State *env, uintptr_t ra)
 {
     raise_exception_ra(env, EXCP00_DIVZ, ra);
+}
+
+/* All of REP MOVS or STOS, with the registers in env */
+static void direct_rep(CPUX86State *env, uint32_t op, uint32_t sz, uintptr_t ra)
+{
+    const uintptr_t *rmap = tcg_ios_page_map;
+    const uintptr_t *wmap = rmap + TCG_IOS_PAGE_MAP_PAGES;
+    const MemOpIdx oi = make_memop_idx(sz | MO_LE, TCG_IOS_PAGE_MAP_MMU_IDX);
+    const bool stos = op == STR_STOS;
+    CPUState *cs = env_cpu(env);
+
+    while ((uint32_t)env->regs[R_ECX]) {
+        uint32_t ecx = env->regs[R_ECX], n = 0, bytes;
+        uint32_t di = env->regs[R_EDI], si = env->regs[R_ESI];
+        uintptr_t to = wmap[di >> TARGET_PAGE_BITS];
+        uintptr_t from = stos ? 0 : rmap[si >> TARGET_PAGE_BITS];
+
+        if (env->df == 1 && to && (stos || from)) {
+            /* As many as both pages have */
+            n = MIN(ecx, -(di | TARGET_PAGE_MASK) >> sz);
+            if (!stos) {
+                n = MIN(n, -(si | TARGET_PAGE_MASK) >> sz);
+            }
+        }
+        if (n) {
+            uint8_t *d = (uint8_t *)(to + di), *s = (uint8_t *)(from + si);
+
+            bytes = n << sz;
+            if (tcg_ios_light_barriers) {
+                smp_wmb();
+            } else {
+                smp_mb();
+            }
+            if (!stos && (uintptr_t)(d - s) >= bytes) {
+                memmove(d, s, bytes);
+            } else {
+                for (uint32_t k = 0; k < bytes; k += 1 << sz) {
+                    uint32_t v = env->regs[R_EAX];
+
+                    if (!stos) {
+                        memcpy(&v, s + k, 1 << sz);
+                    }
+                    memcpy(d + k, &v, 1 << sz);
+                }
+            }
+        } else {
+            uint32_t v = env->regs[R_EAX];
+
+            n = 1;
+            bytes = (uint32_t)env->df << sz;
+            if (!stos) {
+                v = sz == 0 ? cpu_ldb_mmu(env, si, oi, ra) :
+                    sz == 1 ? cpu_ldw_mmu(env, si, oi, ra) :
+                              cpu_ldl_mmu(env, si, oi, ra);
+            }
+            if (sz == 0) {
+                cpu_stb_mmu(env, di, v, oi, ra);
+            } else if (sz == 1) {
+                cpu_stw_mmu(env, di, v, oi, ra);
+            } else {
+                cpu_stl_mmu(env, di, v, oi, ra);
+            }
+        }
+        env->regs[R_EDI] = di + bytes;
+        if (!stos) {
+            env->regs[R_ESI] = si + bytes;
+        }
+        env->regs[R_ECX] = ecx - n;
+        if (ecx != n &&
+            unlikely((int32_t)qatomic_read(&cs->neg.icount_decr.u32) < 0)) {
+            /* Something else first. RF as in do_gen_rep(). */
+            env->eflags |= RF_MASK;
+            cpu_loop_exit_restore(cs, ra);
+        }
+    }
 }
 
 static const void *direct_lookup(CPUX86State *env)
@@ -2077,12 +2291,20 @@ static void fp_commit(DC *c, FpState *fp)
     fp->tags = 0;
 }
 
+/* The host pc for the fault handler: just after the start of the instruction */
+static void insn_pc(DC *c, int rd, int insn)
+{
+    intptr_t d = c->start[insn] + 1 - c->p;
+
+    /* adr */
+    w(c, 0x10000000 | (d & 0x7ffff) << 5 | rd);
+}
+
 static void slow_paths(DC *c, int first)
 {
     for (int i = first; i < c->nslow; i++) {
         Slow *s = &c->slow[i];
         int sz = s->sz;
-        intptr_t d;
 
         patch(s->from, c->p);
         if (sz && !s->checked) {
@@ -2110,9 +2332,7 @@ static void slow_paths(DC *c, int first)
                 rrr(c, ORR | X, 17, WZR, s->rt, 0);
             }
         }
-        /* adr x0, just after the start of the instruction's code */
-        d = c->start[s->insn] + 1 - c->p;
-        w(c, 0x10000000 | (d & 0x7ffff) << 5 | 0);
+        insn_pc(c, 0, s->insn);
         if (s->what == SLOW_DIV) {
             far_branch(c, thunk.div, false);
             continue;
@@ -2144,6 +2364,11 @@ static void slow_paths_again(DC *c, int n)
     for (int i = 0; i < n; i++) {
         int k = c->slow[i].insn;
 
+        if (c->slow[i].what == SLOW_REP) {
+            /* That instruction is done. See body() for the x87 state. */
+            patch(c->slow[i].from, c->again[k + 1]);
+            continue;
+        }
         if (!fp_pending(&c->fp_at[k])) {
             patch(c->slow[i].from, c->again[k]);
             continue;
@@ -3186,6 +3411,48 @@ static void emit_fwait(DC *c, const Insn *i)
     s->insn = c->cur;
 }
 
+/* One MOVS, STOS or LODS. Which way it goes is only known when it runs. */
+static void emit_str(DC *c, const Insn *i)
+{
+    const Mem from = { .base = R_ESI, .index = -1 };
+    const Mem to = { .base = R_EDI, .index = -1 };
+    int v = i->op == STR_STOS ? G(R_EAX) : T_R;
+
+    if (i->op != STR_STOS) {
+        load(c, v, &from, i->sz, false);
+    }
+    if (i->op != STR_LODS) {
+        store(c, v, &to, i->sz);
+    } else {
+        set_reg(c, R_EAX, i->sz, v);
+    }
+    ldenv(c, T_V, ENV(df));
+    if (i->op != STR_STOS) {
+        rrr(c, ADD, G(R_ESI), G(R_ESI), T_V, i->sz);
+    }
+    if (i->op != STR_LODS) {
+        rrr(c, ADD, G(R_EDI), G(R_EDI), T_V, i->sz);
+    }
+}
+
+static void emit_rep(DC *c, const Insn *i)
+{
+    insn_pc(c, 0, c->cur);
+    far_branch(c, thunk.rep[i->op][i->sz], true);
+    if (c->hot) {
+        /*
+         * If it was not only a copy, the shared checks may be out of date: go
+         * on in the other copy.
+         */
+        Slow *s = &c->slow[c->nslow++];
+
+        memset(s, 0, sizeof(*s));
+        s->what = SLOW_REP;
+        s->insn = c->cur;
+        s->from = br_later(c, CBZX | 1 << 24 | 0); /* cbnz x0 */
+    }
+}
+
 /* EDX:EAX by a 32-bit number */
 static void emit_div(DC *c, const Insn *i)
 {
@@ -3464,6 +3731,17 @@ static void find_regions(DC *c)
             region_use(c, by_base, &i->m, i->kind == K_MOVX ? i->ssz : i->sz,
                        false);
         }
+        if (i->kind == K_STR) {
+            Mem from = { .base = R_ESI, .index = -1 };
+            Mem to = { .base = R_EDI, .index = -1 };
+
+            if (i->op != STR_STOS) {
+                region_use(c, by_base, &from, i->sz, false);
+            }
+            if (i->op != STR_LODS) {
+                region_use(c, by_base, &to, i->sz, true);
+            }
+        }
         if (i->d == O_MEM) {
             bool wr =
                 !(i->kind == K_TEST || (i->kind == K_ALU && i->op == ALU_CMP));
@@ -3598,6 +3876,12 @@ static void emit_insn(DC *c, const Insn *i)
     case K_FP:
         emit_fp(c, i);
         break;
+    case K_STR:
+        emit_str(c, i);
+        break;
+    case K_REP:
+        emit_rep(c, i);
+        break;
     case K_MOVX:
         if (i->s == O_MEM) {
             load(c, G(i->dr), &i->m, i->ssz, i->sign);
@@ -3695,7 +3979,7 @@ static bool may_leave(const Insn *i)
 {
     return i->s == O_MEM || i->d == O_MEM || i->kind == K_PUSH ||
            i->kind == K_POP || i->kind == K_LEAVE || i->kind == K_DIV ||
-           i->kind == K_FWAIT;
+           i->kind == K_FWAIT || i->kind == K_STR || i->kind == K_REP;
 }
 
 static void body(DC *c, bool first)
@@ -3707,7 +3991,8 @@ static void body(DC *c, bool first)
     for (c->cur = 0; c->cur < c->n; c->cur++) {
         const Insn *i = &c->in[c->cur];
 
-        if (i->kind >= K_JCC || (!c->hot && may_leave(i))) {
+        /* K_REP goes to C and back in both copies, and then changes over */
+        if (i->kind >= K_JCC || i->kind == K_REP || (!c->hot && may_leave(i))) {
             fp_commit(c, &c->fp);
         }
         if (first) {
@@ -3724,6 +4009,7 @@ static void body(DC *c, bool first)
                 (char *)c->p - (char *)c->start[0];
         }
     }
+    c->again[c->n] = c->p;
     if (c->in[c->n - 1].kind < K_JCC) {
         fp_commit(c, &c->fp);
         go_direct(c, 0, c->next_pc);
