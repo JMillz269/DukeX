@@ -32,7 +32,7 @@
 #define TOP_GUEST 8
 #define TOP_EIP 6
 #define MAX_EIP 2048
-#define MAX_DUMPED 8
+#define MAX_DUMPED 24
 
 typedef struct HostEntry {
     const void *key; /* symbol name pointer, or image name pointer */
@@ -50,6 +50,7 @@ static mach_port_t vcpu_port;
 static uintptr_t jit_lo, jit_hi;
 static uint64_t (*guest_pc_fn)(void *);
 static bool (*guest_read_fn)(void *, uint64_t, void *, size_t);
+static bool (*block_at_fn)(uintptr_t, XemuIosProfileBlock *);
 static void *guest_pc_opaque;
 
 /* Symbols of our own image, including ones dladdr() hides as <redacted>. */
@@ -468,6 +469,153 @@ static void report_mem(void)
 }
 
 /*
+ * Samples in translated code by block, summed over BLOCK_WINDOWS windows. The
+ * direct translator keeps no guest pc in env while it runs, so the block comes
+ * from the host pc. The place in the block is logged too: translating the
+ * dumped guest code again shows which instructions the time went to.
+ */
+#define BLOCK_WINDOWS 6
+#define TOP_BLOCKS 40
+#define TOP_PLACES 60
+/* Load of the exit request and the branch on it, after a bti */
+#define ENTRY_BYTES 12
+
+enum { PART_LOAD, PART_ENTRY, PART_BODY, PART_BARRIER, PART_LEAVE, PART_QEMU,
+       PART_SHARED, NUM_PARTS };
+
+static GHashTable *places; /* guest pc << 14 | host instruction -> count */
+static unsigned int part_hits[NUM_PARTS];
+static unsigned int block_windows;
+
+/* The guest pc of the block, or 0 */
+static uint64_t add_block(uintptr_t pc)
+{
+    XemuIosProfileBlock b;
+    gpointer key;
+    int part;
+
+    if (!block_at_fn || !block_at_fn(pc, &b)) {
+        /* Code that blocks share, mostly around calls */
+        part_hits[PART_SHARED]++;
+        return 0;
+    }
+    if (!b.entry) {
+        part = PART_QEMU;
+    } else if (b.offset < b.entry) {
+        part = PART_LOAD;
+    } else if (b.offset < b.entry + ENTRY_BYTES) {
+        part = PART_ENTRY;
+    } else if (b.stubs && b.offset >= b.stubs) {
+        part = PART_LEAVE;
+    } else if ((*(const uint32_t *)pc & 0xfffff0ff) == 0xd50330bf) { /* dmb */
+        part = PART_BARRIER;
+    } else {
+        part = PART_BODY;
+    }
+    part_hits[part]++;
+
+    if (!places) {
+        places = g_hash_table_new(NULL, NULL);
+    }
+    key = (gpointer)(uintptr_t)(b.pc << 14 | (b.offset / 4 & 0x3fff));
+    g_hash_table_insert(places, key, GUINT_TO_POINTER(
+        GPOINTER_TO_UINT(g_hash_table_lookup(places, key)) + 1));
+    return b.pc;
+}
+
+typedef struct Place {
+    uint64_t key;
+    unsigned int count;
+} Place;
+
+static int by_place_count(const void *a, const void *b)
+{
+    return (int)((const Place *)b)->count - (int)((const Place *)a)->count;
+}
+
+static int by_place_key(const void *a, const void *b)
+{
+    uint64_t x = ((const Place *)a)->key, y = ((const Place *)b)->key;
+
+    return x < y ? -1 : x > y;
+}
+
+static void dump_page(uint64_t page);
+
+static void report_blocks(void)
+{
+    static const char *const part_names[NUM_PARTS] = {
+        "load_state", "entry", "body", "barrier", "leave", "by_qemu", "shared",
+    };
+    char line[3072];
+    unsigned int total = 0, used = 0, blocks = 0;
+    GHashTableIter it;
+    gpointer k, v;
+    Place *all, *block;
+    size_t n;
+
+    if (++block_windows < BLOCK_WINDOWS) {
+        return;
+    }
+    block_windows = 0;
+    for (int i = 0; i < NUM_PARTS; i++) {
+        total += part_hits[i];
+    }
+    if (!total || !places) {
+        return;
+    }
+
+    n = g_snprintf(line, sizeof(line),
+                   "xemu_ios: tcg-profile: translated code: samples=%u", total);
+    for (int i = 0; i < NUM_PARTS; i++) {
+        n += g_snprintf(line + n, sizeof(line) - n, " %s=%.1f%%", part_names[i],
+                        100.0 * part_hits[i] / total);
+    }
+    fprintf(stderr, "%s\n", line);
+
+    all = g_new(Place, g_hash_table_size(places));
+    block = g_new(Place, g_hash_table_size(places));
+    g_hash_table_iter_init(&it, places);
+    while (g_hash_table_iter_next(&it, &k, &v)) {
+        all[used++] = (Place){ (uintptr_t)k, GPOINTER_TO_UINT(v) };
+    }
+    qsort(all, used, sizeof(all[0]), by_place_key);
+    for (unsigned int i = 0; i < used; i++) {
+        uint64_t pc = all[i].key >> 14;
+
+        if (!blocks || block[blocks - 1].key != pc) {
+            block[blocks++] = (Place){ pc, 0 };
+        }
+        block[blocks - 1].count += all[i].count;
+    }
+    qsort(block, blocks, sizeof(block[0]), by_place_count);
+    n = g_snprintf(line, sizeof(line),
+                   "xemu_ios: tcg-profile: blocks (%u):", blocks);
+    for (unsigned int i = 0; i < blocks && i < TOP_BLOCKS; i++) {
+        n += g_snprintf(line + n, sizeof(line) - n, " 0x%" PRIx64 "=%u",
+                        block[i].key, block[i].count);
+    }
+    fprintf(stderr, "%s\n", line);
+
+    qsort(all, used, sizeof(all[0]), by_place_count);
+    n = g_snprintf(line, sizeof(line), "xemu_ios: tcg-profile: places:");
+    for (unsigned int i = 0; i < used && i < TOP_PLACES; i++) {
+        n += g_snprintf(line + n, sizeof(line) - n, " 0x%" PRIx64 "+0x%x=%u",
+                        all[i].key >> 14, (unsigned int)(all[i].key & 0x3fff) * 4,
+                        all[i].count);
+    }
+    fprintf(stderr, "%s\n", line);
+
+    for (unsigned int i = 0; i < blocks && i < 8; i++) {
+        dump_page(block[i].key >> 12);
+    }
+    g_free(all);
+    g_free(block);
+    g_hash_table_remove_all(places);
+    memset(part_hits, 0, sizeof(part_hits));
+}
+
+/*
  * Samples inside helper_cc_compute_all, by the guest eip the CPU state
  * holds at that moment (synced at block boundaries, so usually the start
  * of the translated block that calls the helper).
@@ -657,12 +805,13 @@ static int by_eip_count(const void *a, const void *b)
     return (int)((const EipEntry *)b)->count - (int)((const EipEntry *)a)->count;
 }
 
-static void dump_page_once(uint64_t page, double share)
+/* The guest code of a page, once */
+static void dump_page(uint64_t page)
 {
     static uint8_t bytes[4096];
     char line[1100];
 
-    if (!guest_read_fn || share < 15.0 || num_dumped == MAX_DUMPED) {
+    if (!guest_read_fn || num_dumped == MAX_DUMPED) {
         return;
     }
     for (unsigned int i = 0; i < num_dumped; i++) {
@@ -753,9 +902,7 @@ static void report(void)
     xemu_ios_exec_stats_report(WINDOW_US / 1e6);
     report_devices(WINDOW_US / 1e6);
 
-    for (unsigned int i = 0; i < guest_used && i < 2; i++) {
-        dump_page_once(top_guest[i].page, 100.0 * top_guest[i].count / samples);
-    }
+    report_blocks();
 
     memset(host, 0, sizeof(host));
     memset(guest, 0, sizeof(guest));
@@ -1027,12 +1174,14 @@ static void *sampler_thread(void *opaque)
             failed++;
         } else {
             uintptr_t pc = (uintptr_t)arm_thread_state64_get_pc(state);
+            uint64_t block_pc = 0;
             Dl_info info;
 
             memset(&info, 0, sizeof(info));
             samples++;
             if (pc >= jit_lo && pc < jit_hi) {
                 add_mem(pc);
+                block_pc = add_block(pc);
                 in_jit++;
                 add_host(&jit_lo, "JIT");
             } else if (find_symbol(pc)) {
@@ -1056,7 +1205,8 @@ static void *sampler_thread(void *opaque)
                 add_host(&unknown, "unknown");
             }
             if (guest_pc_fn) {
-                uint64_t gpc = guest_pc_fn(guest_pc_opaque);
+                uint64_t gpc =
+                    block_pc ? block_pc : guest_pc_fn(guest_pc_opaque);
                 const char *sym = find_symbol(pc);
 
                 add_guest(gpc);
@@ -1089,6 +1239,8 @@ void xemu_ios_tcg_profile_start(uintptr_t lo, uintptr_t hi,
                                 uint64_t (*guest_pc)(void *opaque),
                                 bool (*guest_read)(void *opaque, uint64_t addr,
                                                    void *buf, size_t len),
+                                bool (*block_at)(uintptr_t host_pc,
+                                                 XemuIosProfileBlock *block),
                                 void *opaque)
 {
     pthread_t thread;
@@ -1100,6 +1252,7 @@ void xemu_ios_tcg_profile_start(uintptr_t lo, uintptr_t hi,
     jit_hi = hi;
     guest_pc_fn = guest_pc;
     guest_read_fn = guest_read;
+    block_at_fn = block_at;
     guest_pc_opaque = opaque;
     xemu_ios_exec_stats_on = true;
     fprintf(stderr, "xemu_ios: tcg-profile: started, jit=0x%" PRIxPTR "-0x%" PRIxPTR "\n",

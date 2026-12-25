@@ -39,12 +39,9 @@
 #include "tcg-accel-ops-icount.h"
 
 #ifdef CONFIG_IOS
-/* ui/xemu-ios-tcg-profile.c */
-void xemu_ios_tcg_profile_start(uintptr_t jit_lo, uintptr_t jit_hi,
-                                uint64_t (*guest_pc)(void *opaque),
-                                bool (*guest_read)(void *opaque, uint64_t addr,
-                                                   void *buf, size_t len),
-                                void *opaque);
+#include "exec/translation-block.h"
+#include "tcg/tcg.h"
+#include "ui/xemu-ios-tcg-profile.h"
 
 static void ios_rr_watchdog_log(const char *fmt, ...)
 {
@@ -85,6 +82,23 @@ static bool ios_rr_profile_guest_read(void *opaque, uint64_t addr, void *buf,
     return cpu_memory_rw_debug(opaque, addr, buf, len, false) == 0;
 }
 
+/* The sampled pc may be old by now, so all of this is only roughly right too */
+static bool ios_rr_profile_block_at(uintptr_t host_pc,
+                                    XemuIosProfileBlock *block)
+{
+    const TranslationBlock *tb = tcg_tb_lookup(host_pc);
+
+    if (!tb || (tb_cflags(tb) & CF_PCREL)) {
+        return false;
+    }
+    block->pc = tb->pc;
+    block->offset = host_pc - (uintptr_t)tb->tc.ptr;
+    block->entry = tb->ios_fast_off;
+    block->stubs = tb->ios_fast_stub[0] ? tb->ios_fast_stub[0]
+                                        : tb->ios_fast_stub[1];
+    return true;
+}
+
 static void ios_rr_start_profile(CPUState *cpu)
 {
     const char *env = getenv("XEMU_IOS_TCG_PROFILE");
@@ -95,7 +109,8 @@ static void ios_rr_start_profile(CPUState *cpu)
     }
     tcg_ios_code_range(&lo, &hi);
     xemu_ios_tcg_profile_start(lo, hi, ios_rr_profile_guest_pc,
-                               ios_rr_profile_guest_read, cpu);
+                               ios_rr_profile_guest_read,
+                               ios_rr_profile_block_at, cpu);
 }
 
 static bool ios_rr_return_trace_enabled(void)

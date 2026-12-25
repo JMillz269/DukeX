@@ -10,16 +10,27 @@
 #include <stddef.h>
 #include <stdint.h>
 
+typedef struct XemuIosProfileBlock {
+    uint64_t pc;     /* guest address it starts at */
+    uint32_t offset; /* of the host pc in the block */
+    /* Set by the direct translator (tcg/ios-direct.h), 0 in QEMU's blocks */
+    uint32_t entry; /* where other direct blocks jump to */
+    uint32_t stubs; /* where the code for leaving direct blocks starts */
+} XemuIosProfileBlock;
+
 /*
  * Call from the vCPU thread itself. Starts a sampler thread that logs, every
  * five seconds, where the vCPU thread spent its time. jit_lo/jit_hi bound the
  * executable TCG code buffer; guest_pc returns the guest instruction pointer
- * (read without stopping the vCPU, so only roughly right).
+ * (read without stopping the vCPU, so only roughly right). block_at finds the
+ * translated block that a host pc in that buffer belongs to, if any.
  */
 void xemu_ios_tcg_profile_start(uintptr_t jit_lo, uintptr_t jit_hi,
                                 uint64_t (*guest_pc)(void *opaque),
                                 bool (*guest_read)(void *opaque, uint64_t addr,
                                                    void *buf, size_t len),
+                                bool (*block_at)(uintptr_t host_pc,
+                                                 XemuIosProfileBlock *block),
                                 void *opaque);
 
 /*
