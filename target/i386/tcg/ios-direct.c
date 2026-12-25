@@ -5178,14 +5178,22 @@ static bool fp_allowed(DC *c, const Insn *i)
     return true;
 }
 
-/* Log how many blocks this takes, and which opcodes kept it from others */
-static void count_block(const uint8_t *unknown)
+/*
+ * Log how many blocks this takes, and which opcodes kept it from others: @more
+ * bytes at @unknown, or NULL.
+ */
+static void count_block(const uint8_t *unknown, int more)
 {
-    static unsigned int direct, other, first[256];
+    /* Two-byte opcodes, which start with 0f, from 256 on */
+    static unsigned int direct, other, first[512];
 
     if (unknown) {
         other++;
-        first[*unknown]++;
+        if (*unknown == 0xf3 && more > 2) {
+            unknown++;
+            more--;
+        }
+        first[*unknown == 0x0f && more > 1 ? 256 + unknown[1] : *unknown]++;
     } else {
         direct++;
     }
@@ -5197,10 +5205,11 @@ static void count_block(const uint8_t *unknown)
     for (int k = 0; k < 8; k++) {
         int max = 0;
 
-        for (int i = 1; i < 256; i++) {
+        for (int i = 1; i < 512; i++) {
             max = first[i] > first[max] ? i : max;
         }
-        fprintf(stderr, " %02x:%u", max, first[max]);
+        fprintf(stderr, " %s%02x:%u", max < 256 ? "" : "0f", max & 0xff,
+                first[max]);
         first[max] = 0;
     }
     fprintf(stderr, "\n");
@@ -5244,7 +5253,7 @@ int ios_direct_translate(CPUState *cs, TranslationBlock *tb, vaddr pc,
             !fp_allowed(c, i)) {
             if (c->n < MIN_INSNS) {
                 if (off < left) {
-                    count_block(c->code + off);
+                    count_block(c->code + off, left - off);
                 }
                 return 0;
             }
@@ -5270,7 +5279,7 @@ int ios_direct_translate(CPUState *cs, TranslationBlock *tb, vaddr pc,
     c->next_pc = pc + off;
 
     tb->ios_dep_len[0] = tb->ios_dep_len[1] = 0;
-    count_block(NULL);
+    count_block(NULL, 0);
     find_flags(c);
     find_regions(c);
 
