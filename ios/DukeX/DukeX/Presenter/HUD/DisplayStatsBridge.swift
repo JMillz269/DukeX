@@ -132,6 +132,7 @@ final class XemuDisplayFramingBridge {
 
 /// When a screenshot is taken, has the core log how it draws the next frame, so
 /// that a picture of something drawn wrong comes with what is needed to find it.
+/// The first time in a run it also logs one frame of the sound DSP.
 final class XemuFrameTraceBridge {
     static let shared = XemuFrameTraceBridge()
 
@@ -158,10 +159,13 @@ final class XemuFrameTraceBridge {
 
         // Only a core that is already loaded: never load it from here.
         let coreURL = frameworksURL.appendingPathComponent("libxemu-ios-core.dylib")
-        guard let handle = dlopen(coreURL.path, RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD),
-              let symbol = dlsym(handle, "xemu_ios_trace_frame") else {
+        guard let handle = dlopen(coreURL.path, RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD) else {
             return
         }
-        unsafeBitCast(symbol, to: TraceFrame.self)()
+        for name in ["xemu_ios_trace_frame", "xemu_ios_trace_dsp"] {
+            if let symbol = dlsym(handle, name) {
+                unsafeBitCast(symbol, to: TraceFrame.self)()
+            }
+        }
     }
 }

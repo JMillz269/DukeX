@@ -20,6 +20,10 @@
  */
 
 #include "hw/xbox/mcpx/apu/apu_int.h"
+#ifdef CONFIG_IOS
+#include <zlib.h>
+#include "qemu/units.h"
+#endif
 
 static const int16_t ep_silence[256][2] = { 0 };
 
@@ -89,6 +93,110 @@ static void scatter_gather_rw(MCPXAPUState *d, hwaddr sge_base,
     }
 }
 
+#ifdef CONFIG_IOS
+/*
+ * What the GP costs depends on the program that the game gives it. When the
+ * user takes a screenshot, for the first one of a run, log all that a frame of
+ * the GP starts from and what it leaves, to run and measure it elsewhere.
+ */
+#define GP_TRACE_VERSION 1
+#define GP_TRACE_MAX_SIZE (512 * KiB)
+#define GP_TRACE_LINE 960
+
+typedef struct GpTraceState {
+    DspCoreState core;
+    uint32_t dma[6];
+    uint32_t interrupts;
+    int32_t save_cycles;
+} GpTraceState;
+
+static bool gp_trace_requested;
+static GByteArray *gp_trace; /* While the frame runs */
+
+/* Called by the app, on any thread */
+void xemu_ios_trace_dsp(void);
+void xemu_ios_trace_dsp(void)
+{
+    qatomic_set(&gp_trace_requested, true);
+}
+
+static void gp_trace_state(DSPState *dsp, GpTraceState *state)
+{
+    /* This reads the DMA registers, which counts as if the program did */
+    DSPDMAState dma = dsp->dma;
+    dsp_sync_to_vm(dsp);
+    dsp->dma = dma;
+
+    state->core = dsp->core;
+    state->dma[0] = dma.configuration;
+    state->dma[1] = dma.control;
+    state->dma[2] = dma.start_block;
+    state->dma[3] = dma.next_block;
+    state->dma[4] = dma.eol;
+    state->dma[5] = dma.dma_read_count;
+    state->interrupts = dsp->interrupts;
+    state->save_cycles = dsp->save_cycles;
+}
+
+static void gp_trace_begin(DSPState *dsp)
+{
+    static bool done;
+
+    if (done || !qatomic_xchg(&gp_trace_requested, false)) {
+        return;
+    }
+    done = true;
+
+    uint32_t head[2] = { GP_TRACE_VERSION, sizeof(GpTraceState) };
+    gp_trace = g_byte_array_new();
+    g_byte_array_append(gp_trace, (uint8_t *)head, sizeof(head));
+    g_byte_array_set_size(gp_trace, sizeof(head) + sizeof(GpTraceState));
+    gp_trace_state(dsp, (GpTraceState *)(gp_trace->data + sizeof(head)));
+}
+
+/* The program loads code and data from the game's memory while it runs */
+static void gp_trace_read(const uint8_t *ptr, uint32_t addr, uint32_t len)
+{
+    if (gp_trace && gp_trace->len + len <= GP_TRACE_MAX_SIZE) {
+        uint32_t head[2] = { addr, len };
+        g_byte_array_append(gp_trace, (uint8_t *)head, sizeof(head));
+        g_byte_array_append(gp_trace, ptr, len);
+    }
+}
+
+static void gp_trace_end(DSPState *dsp)
+{
+    if (!gp_trace) {
+        return;
+    }
+
+    /* What changed, which is little, so that it packs well */
+    GpTraceState *after = g_new0(GpTraceState, 1);
+    gp_trace_state(dsp, after);
+    const uint8_t *before = gp_trace->data + 2 * sizeof(uint32_t);
+    for (size_t i = 0; i < sizeof(*after); i++) {
+        ((uint8_t *)after)[i] ^= before[i];
+    }
+    g_byte_array_append(gp_trace, (uint8_t *)after, sizeof(*after));
+    g_free(after);
+
+    uLongf size = compressBound(gp_trace->len);
+    g_autofree uint8_t *packed = g_malloc(size);
+    if (compress(packed, &size, gp_trace->data, gp_trace->len) == Z_OK) {
+        g_autofree char *text = g_base64_encode(packed, size);
+        size_t len = strlen(text);
+        fprintf(stderr, "xemu_ios: gp trace: %u bytes, %zu in the log\n",
+                gp_trace->len, len);
+        for (size_t i = 0; i < len; i += GP_TRACE_LINE) {
+            fprintf(stderr, "xemu_ios: gp trace %zu %.*s\n", i, GP_TRACE_LINE,
+                    text + i);
+        }
+    }
+    g_byte_array_free(gp_trace, TRUE);
+    gp_trace = NULL;
+}
+#endif
+
 static void gp_scratch_rw(void *opaque, uint8_t *ptr, uint32_t addr, size_t len,
                           bool dir)
 {
@@ -96,6 +204,11 @@ static void gp_scratch_rw(void *opaque, uint8_t *ptr, uint32_t addr, size_t len,
     // fprintf(stderr, "GP %s scratch 0x%x bytes (0x%x words) at %x (0x%x words)\n", dir ? "writing to" : "reading from", len, len/4, addr, addr/4);
     scatter_gather_rw(d, d->regs[NV_PAPU_GPSADDR], d->regs[NV_PAPU_GPSMAXSGE],
                       ptr, addr, len, dir);
+#ifdef CONFIG_IOS
+    if (!dir) {
+        gp_trace_read(ptr, addr, len);
+    }
+#endif
 }
 
 static void ep_scratch_rw(void *opaque, uint8_t *ptr, uint32_t addr, size_t len,
@@ -469,9 +582,15 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_
         dsp_start_frame(d->gp.dsp);
         dsp_set_halt_requested(d->gp.dsp, false);
         dsp_set_cycle_count(d->gp.dsp, 0);
+#ifdef CONFIG_IOS
+        gp_trace_begin(d->gp.dsp);
+#endif
         do {
             dsp_run(d->gp.dsp, 1000);
         } while (!dsp_get_halt_requested(d->gp.dsp) && d->gp.realtime);
+#ifdef CONFIG_IOS
+        gp_trace_end(d->gp.dsp);
+#endif
         g_dbg.gp.cycles = dsp_get_cycle_count(d->gp.dsp);
         d->gp.dsp->total_cycles += g_dbg.gp.cycles;
 
