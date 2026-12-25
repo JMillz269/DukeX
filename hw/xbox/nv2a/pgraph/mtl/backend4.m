@@ -79,6 +79,13 @@
 #define SCREEN_TIMES 32 /* Late presents being timed to the screen */
 /* The next frame's work waits this long for a present pass to be committed */
 #define GATE_NS (4 * NSEC_PER_MSEC)
+/*
+ * Feedback on a commit wakes a thread, and for the main lane only tells the GPU
+ * time and errors for the log. So ask for it in one frame of this many, and in
+ * all of them once there was an error. Odd, for games whose work differs from
+ * one frame to the next.
+ */
+#define FEEDBACK_EVERY 7
 
 static NSString *const shader_source =
     @"#include <metal_stdlib>\n"
@@ -582,6 +589,11 @@ struct MtlBackend {
     /* GPU time of finished commits, added by feedback handlers */
     uint64_t gpu_ns;
     unsigned int command_errors;
+    /*
+     * How many frames the feedback on this one's commits of the main lane
+     * stands for, 0: do not ask for any. See FEEDBACK_EVERY.
+     */
+    unsigned int feedback_weight, feedback_frame;
     bool profile_note;
 
     /* Where the CPU spends time on this backend, logged every 5 s */
@@ -989,7 +1001,7 @@ static bool lane_create(MtlBackend *backend, Lane *lane)
 }
 
 static void count_gpu_time(MtlBackend *owner, double start, double end,
-                           NSError *error);
+                           NSError *error, unsigned int weight);
 
 static void lane_destroy(Lane *lane)
 {
@@ -1166,22 +1178,27 @@ static void lane_commit_timed(MtlBackend *backend, Lane *lane,
      * build shared one and got a single callback for the whole run
      * (log 6d038bd7: feedback=1, then 0 per 5 s).
      */
-    MTL4CommitOptions *options = [[MTL4CommitOptions alloc] init];
-    MtlBackend *owner = backend;
-    double committed = screen_seq ? CACurrentMediaTime() : 0.0;
-    handler_enter(backend);
-    [options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
-        count_gpu_time(owner, feedback.GPUStartTime, feedback.GPUEndTime,
-                       feedback.error);
-        if (screen_seq) {
-            count_present_time(owner, committed, feedback.GPUStartTime,
-                               feedback.GPUEndTime, copy_done);
-            note_screen_time(owner, screen_seq, feedback.GPUEndTime, 0.0);
-        }
-        handler_leave(owner);
-    }];
-    [lane->queue commit:buffers count:1 options:options];
-    [options release];
+    unsigned int weight = lane == &backend->main ? backend->feedback_weight : 1;
+    if (!weight) {
+        [lane->queue commit:buffers count:1];
+    } else {
+        MTL4CommitOptions *options = [[MTL4CommitOptions alloc] init];
+        MtlBackend *owner = backend;
+        double committed = screen_seq ? CACurrentMediaTime() : 0.0;
+        handler_enter(backend);
+        [options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
+            count_gpu_time(owner, feedback.GPUStartTime, feedback.GPUEndTime,
+                           feedback.error, weight);
+            if (screen_seq) {
+                count_present_time(owner, committed, feedback.GPUStartTime,
+                                   feedback.GPUEndTime, copy_done);
+                note_screen_time(owner, screen_seq, feedback.GPUEndTime, 0.0);
+            }
+            handler_leave(owner);
+        }];
+        [lane->queue commit:buffers count:1 options:options];
+        [options release];
+    }
     if (drawable) {
         [lane->queue signalDrawable:drawable];
     }
@@ -1332,8 +1349,9 @@ static bool main_const(MtlBackend *backend, const void *data, size_t size,
     return arena_alloc(consts_reserve(backend, size), data, size, address);
 }
 
+/* @weight: how many frames this one stands for */
 static void count_gpu_time(MtlBackend *owner, double start, double end,
-                           NSError *error)
+                           NSError *error, unsigned int weight)
 {
     STAT_ADD(owner, feedback_calls, 1);
     if (end <= 0.0) {
@@ -1354,7 +1372,8 @@ static void count_gpu_time(MtlBackend *owner, double start, double end,
     owner->gpu_last_end = MAX(owner->gpu_last_end, end);
     pthread_mutex_unlock(&owner->gpu_lock);
     if (end > start) {
-        __atomic_fetch_add(&owner->gpu_ns, (uint64_t)((end - start) * 1e9),
+        __atomic_fetch_add(&owner->gpu_ns,
+                           (uint64_t)((end - start) * 1e9) * weight,
                            __ATOMIC_RELAXED);
     }
 }
@@ -1550,6 +1569,12 @@ void mtl_backend_end_frame(MtlBackend *backend)
             queries_finished(backend, backend->frame_queries);
         }
         STAT_ADD(backend, frames, 1);
+        if (__atomic_load_n(&backend->command_errors, __ATOMIC_RELAXED)) {
+            backend->feedback_weight = 1;
+        } else {
+            backend->feedback_weight =
+                ++backend->feedback_frame % FEEDBACK_EVERY ? 0 : FEEDBACK_EVERY;
+        }
         backend->frame_value = backend->main.submitted;
         backend->frame_queries = backend->queries_submitted;
 
@@ -1752,6 +1777,7 @@ MtlBackend *mtl_backend_create(void *metal_layer, void *vram, size_t vram_size,
         pthread_mutex_init(&backend->late_lock, NULL);
         pthread_mutex_init(&backend->gate_lock, NULL);
         backend->late_latest.slot = -1; /* No frame held yet */
+        backend->feedback_weight = 1; /* If frames are not ended, on all */
         backend->drawable_queue = dispatch_queue_create(
             "xemu.metal.drawables",
             dispatch_queue_attr_make_with_qos_class(
