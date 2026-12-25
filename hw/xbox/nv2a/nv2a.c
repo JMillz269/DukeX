@@ -329,9 +329,18 @@ int nv2a_get_screen_off(void)
 static void nv2a_vga_gfx_update(void *opaque)
 {
     VGACommonState *vga = opaque;
-    vga->hw_ops->gfx_update(vga);
-
     NV2AState *d = container_of(vga, NV2AState, vga);
+
+    /*
+     * The Metal renderer reads the frame from its surfaces or from RAM, never
+     * from the VGA console. Updating that stops the vCPU and marks the
+     * framebuffer's pages clean, so that the game's next writes are slow.
+     */
+    if (!d->pgraph.renderer ||
+        d->pgraph.renderer->type != CONFIG_DISPLAY_RENDERER_METAL) {
+        vga->hw_ops->gfx_update(vga);
+    }
+
     d->pcrtc.pending_interrupts |= NV_PCRTC_INTR_0_VBLANK;
     d->pcrtc.raster = 0;
 
