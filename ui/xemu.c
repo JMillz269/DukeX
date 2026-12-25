@@ -75,6 +75,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include "xemu-ios-cpu-stats.h"
 #include "xemu-ios-frame-lock.h"
+#include "xemu-ios-tcg-profile.h"
 #endif
 #endif
 
@@ -2495,6 +2496,9 @@ int main(int argc, char **argv)
 
     struct xemu_console *scon = &scon_list[0];
     IOS_LOG("enter render loop");
+#ifdef CONFIG_IOS
+    xemu_ios_profile_main_thread();
+#endif
     while (!qatomic_read(&qemu_exiting)) {
         poll_events(scon);
 #ifdef CONFIG_IOS

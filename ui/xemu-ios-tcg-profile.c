@@ -9,6 +9,9 @@
  * exported is reported under the nearest exported symbol before it, so read
  * the names as "in or near".
  *
+ * Other threads are sampled as well: some register for it, the rest is only
+ * looked at while it runs.
+ *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "qemu/osdep.h"
@@ -1120,6 +1123,263 @@ static void report_extra(void)
     }
 }
 
+/*
+ * All threads that did not register: the app's main thread, those of system
+ * libraries (Grand Central Dispatch's have no name) and the rest of QEMU's.
+ * Only sampled while they run, so the counts are CPU time. What to know about
+ * them is who asked for the work, so whole call paths are counted: names of our
+ * own functions, and just the library for system code.
+ */
+#define MAX_OTHER 64
+#define OTHER_EVERY 2 /* samples of the vCPU thread per look at these */
+#define LIST_EVERY 25 /* looks per search for new threads */
+#define PATH_FRAMES 48
+#define PATH_STEPS 9
+#define TOP_PATHS 16
+#define MAX_GROUPS 24
+
+typedef struct Group {
+    char name[64];
+    GHashTable *paths; /* path (owned) -> count */
+    unsigned int samples;
+} Group;
+
+static mach_port_t main_port;
+static thread_act_array_t other;
+static mach_msg_type_number_t num_other;
+static Group groups[MAX_GROUPS];
+static unsigned int num_groups, looks;
+
+void xemu_ios_profile_main_thread(void)
+{
+    if (profiling_requested()) {
+        qatomic_set(&main_port, mach_thread_self());
+    }
+}
+
+static void list_others(void)
+{
+    if (other) {
+        for (unsigned int i = 0; i < num_other; i++) {
+            mach_port_deallocate(mach_task_self(), other[i]);
+        }
+        vm_deallocate(mach_task_self(), (vm_address_t)other,
+                      num_other * sizeof(other[0]));
+        other = NULL;
+    }
+    if (task_threads(mach_task_self(), &other, &num_other) != KERN_SUCCESS) {
+        other = NULL;
+        num_other = 0;
+    }
+}
+
+static bool is_registered(mach_port_t port)
+{
+    int count = qatomic_load_acquire(&num_extra);
+
+    for (int i = 0; i < count; i++) {
+        if (extra[i].port == port) {
+            return true;
+        }
+    }
+    return port == vcpu_port;
+}
+
+static Group *find_group(const char *name)
+{
+    for (unsigned int i = 0; i < num_groups; i++) {
+        if (!strcmp(groups[i].name, name)) {
+            return &groups[i];
+        }
+    }
+    if (num_groups == MAX_GROUPS) {
+        return NULL;
+    }
+    Group *g = &groups[num_groups++];
+    g_strlcpy(g->name, name, sizeof(g->name));
+    g->paths = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    return g;
+}
+
+/* Name of one step of a path. @own: a function of the app, not the system's */
+static const char *step_name(uintptr_t pc, bool leaf, bool *own)
+{
+    const char *name = find_symbol(pc);
+    Dl_info info;
+
+    *own = name != NULL;
+    if (name) {
+        return name;
+    }
+    memset(&info, 0, sizeof(info));
+    if (!dladdr((void *)pc, &info) || !info.dli_fbase) {
+        return "?";
+    }
+    *own = info.dli_fname && !g_str_has_prefix(info.dli_fname, "/usr/lib/") &&
+           !g_str_has_prefix(info.dli_fname, "/System/");
+    if ((leaf || *own) && info.dli_sname &&
+        strcmp(info.dli_sname, "<redacted>")) {
+        return info.dli_sname;
+    }
+    return image_label(&info) + strlen("<redacted>@");
+}
+
+static void add_path(Group *g, uintptr_t pc, const uintptr_t *frames,
+                     unsigned int nframes)
+{
+    char path[512];
+    const char *last;
+    bool own;
+    unsigned int steps = 1, owned;
+    size_t n;
+    gpointer v;
+
+    last = step_name(pc, true, &own);
+    owned = own;
+    n = g_snprintf(path, sizeof(path), "%s", last);
+    /* Our own callers of the third one do not tell much more */
+    for (unsigned int i = 0;
+         i < nframes && steps < PATH_STEPS && owned < 3 && n < sizeof(path) - 1;
+         i++) {
+        const char *name = step_name(frames[i], false, &own);
+
+        if (!strcmp(name, last)) {
+            continue;
+        }
+        n += g_snprintf(path + n, sizeof(path) - n, "<-%s", name);
+        last = name;
+        steps++;
+        owned += own;
+    }
+    v = g_hash_table_lookup(g->paths, path);
+    g_hash_table_replace(g->paths, g_strdup(path),
+                         GUINT_TO_POINTER(GPOINTER_TO_UINT(v) + 1));
+    g->samples++;
+}
+
+static void sample_other(mach_port_t port)
+{
+    const uintptr_t va_mask = 0x7FFFFFFFFFULL;
+    thread_extended_info_data_t info;
+    mach_msg_type_number_t info_count = THREAD_EXTENDED_INFO_COUNT;
+    arm_thread_state64_t state;
+    mach_msg_type_number_t count = ARM_THREAD_STATE64_COUNT;
+    uintptr_t frames[PATH_FRAMES], pc = 0;
+    unsigned int nframes = 0;
+    Group *g;
+    bool ok;
+
+    if (thread_info(port, THREAD_EXTENDED_INFO, (thread_info_t)&info,
+                    &info_count) != KERN_SUCCESS ||
+        info.pth_run_state != TH_STATE_RUNNING ||
+        thread_suspend(port) != KERN_SUCCESS) {
+        return;
+    }
+    ok = thread_get_state(port, ARM_THREAD_STATE64, (thread_state_t)&state,
+                          &count) == KERN_SUCCESS;
+    if (ok) {
+        uintptr_t fp = (uintptr_t)arm_thread_state64_get_fp(state) & va_mask;
+
+        pc = (uintptr_t)arm_thread_state64_get_pc(state);
+        frames[nframes++] =
+            (uintptr_t)arm_thread_state64_get_lr(state) & va_mask;
+        /*
+         * The stack's bounds are not known, and asking pthread could take a
+         * lock that this thread holds: let the kernel do the reading.
+         */
+        while (nframes < PATH_FRAMES && fp && !(fp & 7)) {
+            uintptr_t f[2];
+            vm_size_t got = 0;
+
+            if (vm_read_overwrite(mach_task_self(), fp, sizeof(f),
+                                  (vm_address_t)f, &got) != KERN_SUCCESS ||
+                got != sizeof(f)) {
+                break;
+            }
+            frames[nframes++] = f[1] & va_mask;
+            if ((f[0] & va_mask) <= fp) {
+                break;
+            }
+            fp = f[0] & va_mask;
+        }
+    }
+    thread_resume(port);
+    if (!ok) {
+        return;
+    }
+
+    info.pth_name[sizeof(info.pth_name) - 1] = '\0';
+    g = find_group(port == qatomic_read(&main_port) ? "main" :
+                   info.pth_name[0]                 ? info.pth_name :
+                                                      "unnamed");
+    if (g) {
+        add_path(g, pc, frames, nframes);
+    }
+}
+
+static void sample_others(void)
+{
+    static unsigned int tick;
+    mach_port_t self;
+
+    if (++tick % OTHER_EVERY) {
+        return;
+    }
+    if (looks++ % LIST_EVERY == 0) {
+        list_others();
+    }
+    self = pthread_mach_thread_np(pthread_self());
+    for (unsigned int i = 0; i < num_other && i < MAX_OTHER; i++) {
+        if (other[i] != self && !is_registered(other[i])) {
+            sample_other(other[i]);
+        }
+    }
+}
+
+/* Every BLOCK_WINDOWS windows, as a share of one core */
+static void report_others(void)
+{
+    static unsigned int windows;
+    char line[4096];
+
+    if (++windows < BLOCK_WINDOWS || !looks) {
+        return;
+    }
+    windows = 0;
+    for (unsigned int i = 0; i < num_groups; i++) {
+        Group *g = &groups[i];
+        GHashTableIter it;
+        gpointer k, v;
+        CallerCount *all;
+        unsigned int used = 0;
+        size_t n;
+
+        /* Under half a percent of a core: not worth a line */
+        if (g->samples * 200 >= looks) {
+            all = g_new(CallerCount, g_hash_table_size(g->paths));
+            g_hash_table_iter_init(&it, g->paths);
+            while (g_hash_table_iter_next(&it, &k, &v)) {
+                all[used++] = (CallerCount){ k, GPOINTER_TO_UINT(v) };
+            }
+            qsort(all, used, sizeof(all[0]), by_caller_count);
+            n = g_snprintf(line, sizeof(line),
+                           "xemu_ios: thread-paths: %s running=%.1f%% of a "
+                           "core paths=%u |",
+                           g->name, 100.0 * g->samples / looks, used);
+            for (unsigned int j = 0;
+                 j < used && j < TOP_PATHS && n < sizeof(line) - 1; j++) {
+                n += g_snprintf(line + n, sizeof(line) - n, " %s=%.2f%%",
+                                all[j].name, 100.0 * all[j].count / looks);
+            }
+            fprintf(stderr, "%s\n", line);
+            g_free(all);
+        }
+        g_hash_table_remove_all(g->paths);
+        g->samples = 0;
+    }
+    looks = 0;
+}
+
 static void *sampler_thread(void *opaque)
 {
     int64_t window_start = g_get_monotonic_time();
@@ -1224,10 +1484,12 @@ static void *sampler_thread(void *opaque)
                 sample_extra(&extra[i]);
             }
         }
+        sample_others();
 
         if (g_get_monotonic_time() - window_start >= WINDOW_US) {
             report();
             report_extra();
+            report_others();
             window_start = g_get_monotonic_time();
         }
     }

@@ -41,4 +41,7 @@ void xemu_ios_tcg_profile_start(uintptr_t jit_lo, uintptr_t jit_hi,
  */
 void xemu_ios_profile_register_thread(const char *label);
 
+/* Call from the app's main thread, so that the profiler can name it */
+void xemu_ios_profile_main_thread(void);
+
 #endif
