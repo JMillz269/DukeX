@@ -2179,6 +2179,20 @@ voice_work_dispatch(MCPXAPUState *d,
     }
     mcpx_apu_frame_part_done(APU_PART_LOCKED_VOICE);
 
+    if (!vwd->num_workers) {
+#ifdef CONFIG_IOS
+        vp_stat_cur = &vp_stat[0];
+#endif
+        for (int i = 0; i < vwd->queue_len; i++) {
+            voice_process(d, mixbins, d->vp.sample_buf, vwd->queue[i].voice,
+                          vwd->queue[i].list);
+        }
+        vwd->queue_len = 0;
+        g_dbg.vp.total_worker_time_us =
+            qemu_clock_get_us(QEMU_CLOCK_REALTIME) - start_time;
+        return;
+    }
+
     qemu_mutex_lock(&vwd->lock);
 
     if (vwd->queue_len) {
@@ -2211,19 +2225,19 @@ static void voice_work_init(MCPXAPUState *d)
 
     int num_workers = g_config.audio.vp.num_workers;
     if (!num_workers) {
-        num_workers = SDL_GetNumLogicalCPUCores();
+        num_workers = MAX(1, SDL_GetNumLogicalCPUCores());
 #ifdef CONFIG_IOS
         /*
-         * Every worker is woken for each audio frame, about 1500 times a
-         * second. One per core costs a phone power for little work.
+         * None: the APU thread processes the voices itself. They are too little
+         * work to wake workers for, and wait for them, 1500 times a second.
          */
         const char *all_cores = getenv("XEMU_IOS_AUDIO_ALL_CORES");
         if (!all_cores || strcmp(all_cores, "1")) {
-            num_workers = MIN(num_workers, 2);
+            num_workers = 0;
         }
 #endif
     }
-    vwd->num_workers = MAX(1, MIN(num_workers, MAX_VOICE_WORKERS));
+    vwd->num_workers = MIN(num_workers, MAX_VOICE_WORKERS);
 #ifdef CONFIG_IOS
     {
         const char *fast_ram = getenv("XEMU_IOS_AUDIO_FAST_RAM");
@@ -2249,7 +2263,9 @@ static void voice_work_init(MCPXAPUState *d)
         qemu_thread_create(&vwd->workers[i].thread, "mcpx.voice_worker",
                            voice_worker_thread, d, QEMU_THREAD_JOINABLE);
     }
-    qemu_cond_wait(&vwd->work_finished, &vwd->lock);
+    if (vwd->num_workers) {
+        qemu_cond_wait(&vwd->work_finished, &vwd->lock);
+    }
     assert(!vwd->workers_pending);
     qemu_mutex_unlock(&vwd->lock);
 }
@@ -2291,7 +2307,7 @@ static void vp_stats_frame(MCPXAPUState *d, int voices, int64_t dispatch_ns)
 
     static VpStat last;
     VpStat sum = { 0 };
-    for (int i = 0; i < d->vp.voice_work_dispatch.num_workers; i++) {
+    for (int i = 0; i < ARRAY_SIZE(vp_stat); i++) {
         sum.calls += vp_stat[i].calls;
         sum.voice_ns += vp_stat[i].voice_ns;
         sum.resample_ns += vp_stat[i].resample_ns;

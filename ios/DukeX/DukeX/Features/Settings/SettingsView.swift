@@ -337,7 +337,7 @@ struct SettingsView: View {
                     Label("Audio: Use All CPU Cores (Test)", systemImage: "waveform")
                 }
 
-                Text("Off: two audio worker threads, to save power. On: one per CPU core, as before. Turn on if sound crackles or to compare heat. Changes apply on the next launch.")
+                Text("Off: the audio thread computes all sounds itself, to save power. On: one audio worker thread per CPU core. Turn on if sound crackles or to compare heat. Changes apply on the next launch.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 
@@ -398,7 +398,7 @@ struct SettingsView: View {
                 }
                 .pickerStyle(.segmented)
 
-                Text("Off (default): as before. Shaders: shader building runs at utility priority, which lets iOS use the efficiency cores (less heat, but new shaders can take a little longer, so models may pop in for a moment in new areas). Audio: the audio voice workers run at utility priority instead; if sound crackles, turn it off. Both: shaders and audio. Changes apply on the next launch.")
+                Text("Off (default): as before. Shaders: shader building runs at utility priority, which lets iOS use the efficiency cores (less heat, but new shaders can take a little longer, so models may pop in for a moment in new areas). Audio: only has an effect with \"Audio: Use All CPU Cores\" on; the audio worker threads run at utility priority then. Both: shaders and audio. Changes apply on the next launch.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 
