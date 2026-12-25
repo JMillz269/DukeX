@@ -273,6 +273,12 @@ typedef struct PGRAPHState {
     uint8_t *scale_buf;
     bool zeta_holds_w; /* Of the draw's depth buffer: see pgraph_glsl_w_depth */
     bool no_window_clip; /* The renderer applies it to the draw itself */
+    /*
+     * Per texture stage, the channels (bits 0-3: RGBA) of a signed texture that
+     * the renderer supplies as value + 128, so that filtering works. They are
+     * two's complement in memory, where -1 and 0 are the furthest apart.
+     */
+    uint8_t offset_tex[4];
 
     const PGRAPHRenderer *renderer;
     union {

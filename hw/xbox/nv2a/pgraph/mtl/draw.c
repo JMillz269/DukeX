@@ -827,6 +827,7 @@ static DrawResult draw_current(NV2AState *d)
         pgraph_mtl_prepare_depth(
             d, control_0 & NV_PGRAPH_CONTROL_0_Z_PERSPECTIVE_ENABLE);
 
+    pgraph_mtl_find_signed_textures(pg);
     MtlProgram *program = pgraph_mtl_get_program(pg);
     if (!pgraph_mtl_program_ready(program)) {
         return DRAW_WAITING;

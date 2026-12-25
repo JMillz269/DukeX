@@ -150,12 +150,16 @@ typedef struct MtlTextureSlot {
      */
     uint8_t target_half_scale;
     uint8_t depth_pack;      /* MtlDepthPack */
+    uint8_t sign_flip;       /* Signed: see signed_components() */
     bool aliased;            /* A depth buffer shares the address */
     uint8_t swizzle[4];
     MtlTexture *view;
     bool view_of_copy;
     /* Used when the target being drawn to is also sampled */
     MtlImage *copy;
+    const MtlSurface *copy_of; /* What copy holds; only for comparing */
+    uint64_t copy_seq;
+    uint8_t copy_flip;
     unsigned int copy_width, copy_height;
     MtlImageFormat copy_format;
 } MtlTextureSlot;
@@ -461,6 +465,8 @@ void pgraph_mtl_trace_finalize(PGRAPHMtlState *r);
 void pgraph_mtl_init_textures(PGRAPHState *pg);
 void pgraph_mtl_finalize_textures(PGRAPHState *pg);
 void pgraph_mtl_expire_textures(NV2AState *d);
+/* Fill in pg->offset_tex. Before pgraph_mtl_get_program(). */
+void pgraph_mtl_find_signed_textures(PGRAPHState *pg);
 void pgraph_mtl_bind_textures(NV2AState *d, const MtlProgram *program,
                               const MtlSurface *target, MtlDraw *draw);
 

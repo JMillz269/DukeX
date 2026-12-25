@@ -254,6 +254,9 @@ void pgraph_glsl_set_psh_state(PGRAPHState *pg, PshState *state)
         state->shadow_map[i] = f.depth;
 
         uint32_t filter = pgraph_reg_r(pg, NV_PGRAPH_TEXFILTER0 + i * 4);
+        state->offset_tex[i] = pg->offset_tex[i];
+        state->signed_tex[i] =
+            pg->offset_tex[i] & pgraph_glsl_signed_channels(filter);
         unsigned int min_filter = GET_MASK(filter, NV_PGRAPH_TEXFILTER0_MIN);
         if (f.depth) {
             unsigned int mag_filter =
@@ -1162,6 +1165,20 @@ static MString* psh_convert(struct PixelShader *ps)
         "}\n"
         );
 
+    if (ps->state->offset_tex[0] | ps->state->offset_tex[1] |
+        ps->state->offset_tex[2] | ps->state->offset_tex[3]) {
+        mstring_append(
+            preflight,
+            "float offset_to_bits(float x) {\n"
+            "    x = x * 255.0 - 128.0;\n"
+            "    return (x < 0.0 ? x + 256.0 : x) / 255.0;\n"
+            "}\n"
+            "float bits_to_signed(float x) {\n"
+            "    x *= 255.0;\n"
+            "    return max(x >= 128.0 ? x - 256.0 : x, -127.0) / 127.0;\n"
+            "}\n");
+    }
+
     mstring_append(preflight, ps->opts.msl ? psh_msl_tables : psh_glsl_tables);
 
     mstring_append(preflight,
@@ -1696,6 +1713,18 @@ static MString* psh_convert(struct PixelShader *ps)
                                    sampler_type, i);
             }
 
+            /*
+             * Undo the offset: from here on t has two's complement bytes, as
+             * the texture shader modes below expect.
+             */
+            for (int c = 0; c < 4; c++) {
+                if (ps->state->offset_tex[i] & (1 << c)) {
+                    mstring_append_fmt(vars,
+                                       "t%d.%c = offset_to_bits(t%d.%c);\n", i,
+                                       "rgba"[c], i, "rgba"[c]);
+                }
+            }
+
             if (ps->state->tex_encoding[i] == TEX_ENCODING_YB16YA16) {
                 mstring_append_fmt(vars, "t%d = yb16ya16_to_rgba(t%d.rg);\n",
                                    i, i);
@@ -1770,6 +1799,16 @@ static MString* psh_convert(struct PixelShader *ps)
                 "    return vec4(norm%d(coord.xy), 0, coord.w);\n"
                 "}\n",
                 i, i);
+            }
+        }
+    }
+
+    /* The register combiners get signed channels as -1 to 1 */
+    for (int i = 0; i < 4; i++) {
+        for (int c = 0; c < 4; c++) {
+            if (ps->state->signed_tex[i] & (1 << c)) {
+                mstring_append_fmt(vars, "t%d.%c = bits_to_signed(t%d.%c);\n",
+                                   i, "rgba"[c], i, "rgba"[c]);
             }
         }
     }

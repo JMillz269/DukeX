@@ -106,6 +106,7 @@ static const Format formats[66] = {
 typedef struct TextureKey {
     TextureShape shape;
     uint64_t addr, length, palette_addr, palette_length;
+    uint64_t flip; /* Components stored with their sign bit flipped */
 } TextureKey;
 
 struct MtlCachedTexture {
@@ -118,6 +119,108 @@ struct MtlCachedTexture {
     bool possibly_dirty;
     int frame_time;
 };
+
+/*
+ * Signed channels hold two's complement, so filtering between -1 (0xff) and 0
+ * as it is would pass through 0x7f and 0x80, the largest values there are.
+ * Games use such textures for ripples: that gave Halo 2's water outlines where
+ * they change sign. The hardware filters them as signed values. Flipping the
+ * sign bit makes them value + 128, which any filter handles; the pixel shader
+ * takes the 128 off again (PshState.offset_tex).
+ *
+ * Returns which components (bits 0-3: RGBA) of the Metal texture to flip, and
+ * which channels the shader then reads that way.
+ */
+static unsigned int signed_components(unsigned int color_format,
+                                      uint32_t filter, uint8_t *channels)
+{
+    const Format *format = &formats[color_format];
+    unsigned int is_signed = pgraph_glsl_signed_channels(filter);
+    unsigned int flip = 0;
+
+    *channels = 0;
+    if (!is_signed) {
+        return 0;
+    }
+    switch (format->format) {
+    case MTL_TEX_BGRA8:
+    case MTL_TEX_RGBA8:
+    case MTL_TEX_R8:
+    case MTL_TEX_RG8:
+        break;
+    default:
+        return 0; /* Not in bytes: read as unsigned, as before */
+    }
+
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < 4; i++) {
+            unsigned int from;
+            switch (format->swizzle[i]) {
+            case MTL_SWIZZLE_IDENTITY:
+                from = i;
+                break;
+            case MTL_SWIZZLE_R:
+                from = 0;
+                break;
+            case MTL_SWIZZLE_G:
+                from = 1;
+                break;
+            case MTL_SWIZZLE_B:
+                from = 2;
+                break;
+            case MTL_SWIZZLE_A:
+                from = 3;
+                break;
+            default:
+                continue; /* Constant */
+            }
+            if (pass == 0 && (is_signed & (1 << i))) {
+                flip |= 1 << from;
+            } else if (pass == 1 && (flip & (1 << from))) {
+                *channels |= 1 << i;
+            }
+        }
+    }
+    return flip;
+}
+
+void pgraph_mtl_find_signed_textures(PGRAPHState *pg)
+{
+    for (int i = 0; i < NV2A_MAX_TEXTURES; i++) {
+        uint32_t filter = pgraph_reg_r(pg, NV_PGRAPH_TEXFILTER0 + i * 4);
+
+        pg->offset_tex[i] = 0;
+        if (!pgraph_glsl_signed_channels(filter) ||
+            !pgraph_is_texture_stage_active(pg, i) ||
+            !pgraph_is_texture_enabled(pg, i)) {
+            continue;
+        }
+        unsigned int color_format =
+            GET_MASK(pgraph_reg_r(pg, NV_PGRAPH_TEXFMT0 + i * 4),
+                     NV_PGRAPH_TEXFMT0_COLOR);
+        if (color_format < ARRAY_SIZE(formats)) {
+            signed_components(color_format, filter, &pg->offset_tex[i]);
+        }
+    }
+}
+
+/* Flip the sign bit of some components of 8-bit pixels */
+static void flip_signs(uint8_t *pixels, MtlTexFormat format, unsigned int flip,
+                       size_t size)
+{
+    uint8_t mask[4] = { 0 };
+    unsigned int bpp = format == MTL_TEX_R8 ? 1 : format == MTL_TEX_RG8 ? 2 : 4;
+
+    for (int i = 0; i < 4; i++) {
+        if (flip & (1 << i)) {
+            /* BGRA8 has blue first */
+            mask[format == MTL_TEX_BGRA8 && i != 3 ? 2 - i : i] = 0x80;
+        }
+    }
+    for (size_t i = 0; i < size; i++) {
+        pixels[i] ^= mask[i % bpp];
+    }
+}
 
 static guint key_hash(gconstpointer key)
 {
@@ -415,6 +518,13 @@ static MtlTexture *decode_texture(NV2AState *d, const TextureKey *key,
                                             s->width, s->height, 1, s->pitch,
                                             &bpp);
         size_t row = converted ? (size_t)s->width * bpp : s->pitch;
+        if (key->flip) {
+            size_t size = converted ? row * s->height : key->length;
+            if (!converted) {
+                converted = g_memdup2(base, size);
+            }
+            flip_signs(converted, format->format, key->flip, size);
+        }
         mtl_texture_write(texture, 0, 0, converted ? converted : base,
                           s->width, s->height, 1, row, row * s->height);
         *bytes = (size_t)s->width * s->height * bpp;
@@ -466,6 +576,10 @@ static MtlTexture *decode_texture(NV2AState *d, const TextureKey *key,
                                                     palette, w, h, depth,
                                                     pitch, &bpp);
                 size_t row = (size_t)w * bpp;
+                if (key->flip) {
+                    flip_signs(converted ? converted : unswizzled,
+                               format->format, key->flip, row * h * depth);
+                }
                 mtl_texture_write(texture, level, face,
                                   converted ? converted : unswizzled, out_w,
                                   out_h, depth, row, row * h);
@@ -713,7 +827,7 @@ static MtlTexture *entry_texture(NV2AState *d, MtlTextureSlot *slot)
         }
         pgraph_mtl_surface_upload_if_pending(d, surface);
         if (mtl_texture_copy_from_image(r->backend, entry->texture, level,
-                                        surface->image)) {
+                                        surface->image, slot->sign_flip)) {
             entry->composite_seq[level] = surface->write_seq;
             r->stats.composite_copies++;
         }
@@ -787,6 +901,7 @@ static void look_up(NV2AState *d, int i, MtlTextureSlot *slot)
     slot->target_half_scale = 0;
     slot->aliased = false;
     slot->length = 0;
+    slot->sign_flip = 0;
     slot->kind = MTL_SAMPLER_NONE;
 
     TextureShape s = pgraph_get_texture_shape(pg, i);
@@ -817,6 +932,18 @@ static void look_up(NV2AState *d, int i, MtlTextureSlot *slot)
                                              MTL_SAMPLER_2D;
     slot->addr = addr;
     slot->length = length;
+
+    uint32_t signs = pgraph_reg_r(pg, NV_PGRAPH_TEXFILTER0 + i * 4);
+    if (pgraph_glsl_signed_channels(signs)) {
+        uint8_t channels;
+        slot->sign_flip = signed_components(s.color_format, signs, &channels);
+        pgraph_mtl_note(r,
+                        "signed texture %ux%u format 0x%x levels %u, "
+                        "channels %x%s",
+                        s.width, s.height, s.color_format, s.levels,
+                        pgraph_glsl_signed_channels(signs),
+                        slot->sign_flip ? "" : ": read as unsigned");
+    }
 
     uint8_t swizzle[4];
     MtlSurface *surface = pgraph_mtl_surface_get(d, addr);
@@ -925,6 +1052,7 @@ static void look_up(NV2AState *d, int i, MtlTextureSlot *slot)
     key.shape.pitch = s.pitch;
     key.addr = addr;
     key.length = length;
+    key.flip = slot->sign_flip;
     if (s.color_format == NV097_SET_TEXTURE_FORMAT_COLOR_SZ_I8_A8R8G8B8) {
         size_t palette_length;
         key.palette_addr = pgraph_get_texture_palette_phys_addr_length(
@@ -1021,11 +1149,14 @@ static MtlTexture *surface_texture(NV2AState *d, MtlTextureSlot *slot,
     PGRAPHMtlState *r = d->pgraph.mtl_renderer_state;
     MtlSurface *surface = slot->surface;
 
+    if (surface->upload_pending) {
+        slot->copy_of = NULL;
+    }
     pgraph_mtl_surface_upload_if_pending(d, surface);
     surface->frame_time = d->pgraph.frame_time;
     r->stats.surface_textures++;
 
-    if (surface != target) {
+    if (surface != target && !slot->sign_flip) {
         if (!slot->view || slot->view_of_copy) {
             mtl_texture_destroy(slot->view);
             slot->view = mtl_texture_from_image(r->backend, surface->image,
@@ -1035,7 +1166,10 @@ static MtlTexture *surface_texture(NV2AState *d, MtlTextureSlot *slot,
         return slot->view;
     }
 
-    /* Metal cannot sample the image being drawn to, so sample a copy */
+    /*
+     * Metal cannot sample the image being drawn to, so sample a copy. Signed
+     * textures need one with their signs flipped.
+     */
     if (!slot->copy ||
         mtl_image_half_scale(slot->copy) !=
             mtl_image_half_scale(surface->image) ||
@@ -1051,12 +1185,21 @@ static MtlTexture *surface_texture(NV2AState *d, MtlTextureSlot *slot,
         slot->copy_width = surface->width;
         slot->copy_height = surface->height;
         slot->copy_format = surface->format;
+        slot->copy_of = NULL;
     }
     if (!slot->copy) {
         return NULL;
     }
-    mtl_image_copy(r->backend, slot->copy, surface->image);
-    r->stats.surface_copies++;
+    if (surface == target || slot->copy_of != surface ||
+        slot->copy_seq != surface->write_seq ||
+        slot->copy_flip != slot->sign_flip) {
+        mtl_image_copy(r->backend, slot->copy, surface->image,
+                       slot->sign_flip);
+        r->stats.surface_copies++;
+        slot->copy_of = surface;
+        slot->copy_seq = surface->write_seq;
+        slot->copy_flip = slot->sign_flip;
+    }
 
     if (!slot->view || !slot->view_of_copy) {
         mtl_texture_destroy(slot->view);

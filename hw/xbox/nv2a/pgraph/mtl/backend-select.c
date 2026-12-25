@@ -54,9 +54,9 @@ MtlTexture * mtl_classic_texture_create(MtlBackend *backend, const MtlTextureDes
 void mtl_classic_texture_write(MtlTexture *texture, unsigned int level, unsigned int face, const void *data, unsigned int width, unsigned int height, unsigned int depth, size_t bytes_per_row, size_t bytes_per_image);
 MtlTexture * mtl_classic_texture_from_image(MtlBackend *backend, MtlImage *image, const uint8_t swizzle[4]);
 void mtl_classic_texture_destroy(MtlTexture *texture);
-bool mtl_classic_texture_copy_from_image(MtlBackend *backend, MtlTexture *dst, unsigned int level, MtlImage *src);
+bool mtl_classic_texture_copy_from_image(MtlBackend *backend, MtlTexture *dst, unsigned int level, MtlImage *src, unsigned int flip);
 void mtl_classic_image_pack_depth(MtlBackend *backend, MtlImage *dst, MtlImage *depth, bool float_depth, float w_scale);
-void mtl_classic_image_copy(MtlBackend *backend, MtlImage *dst, MtlImage *src);
+void mtl_classic_image_copy(MtlBackend *backend, MtlImage *dst, MtlImage *src, unsigned int flip);
 MtlSampler * mtl_classic_sampler_create(MtlBackend *backend, const MtlSamplerDesc *desc);
 void mtl_classic_sampler_destroy(MtlSampler *sampler);
 MtlPipeline * mtl_classic_pipeline_create(MtlBackend *backend, const MtlPipelineDesc *desc, char *error, size_t error_size);
@@ -116,9 +116,9 @@ MtlTexture * mtl4_texture_create(MtlBackend *backend, const MtlTextureDesc *desc
 void mtl4_texture_write(MtlTexture *texture, unsigned int level, unsigned int face, const void *data, unsigned int width, unsigned int height, unsigned int depth, size_t bytes_per_row, size_t bytes_per_image);
 MtlTexture * mtl4_texture_from_image(MtlBackend *backend, MtlImage *image, const uint8_t swizzle[4]);
 void mtl4_texture_destroy(MtlTexture *texture);
-bool mtl4_texture_copy_from_image(MtlBackend *backend, MtlTexture *dst, unsigned int level, MtlImage *src);
+bool mtl4_texture_copy_from_image(MtlBackend *backend, MtlTexture *dst, unsigned int level, MtlImage *src, unsigned int flip);
 void mtl4_image_pack_depth(MtlBackend *backend, MtlImage *dst, MtlImage *depth, bool float_depth, float w_scale);
-void mtl4_image_copy(MtlBackend *backend, MtlImage *dst, MtlImage *src);
+void mtl4_image_copy(MtlBackend *backend, MtlImage *dst, MtlImage *src, unsigned int flip);
 MtlSampler * mtl4_sampler_create(MtlBackend *backend, const MtlSamplerDesc *desc);
 void mtl4_sampler_destroy(MtlSampler *sampler);
 MtlPipeline * mtl4_pipeline_create(MtlBackend *backend, const MtlPipelineDesc *desc, char *error, size_t error_size);
@@ -181,9 +181,9 @@ typedef struct MtlOps {
     void (*texture_write)(MtlTexture *texture, unsigned int level, unsigned int face, const void *data, unsigned int width, unsigned int height, unsigned int depth, size_t bytes_per_row, size_t bytes_per_image);
     MtlTexture * (*texture_from_image)(MtlBackend *backend, MtlImage *image, const uint8_t swizzle[4]);
     void (*texture_destroy)(MtlTexture *texture);
-    bool (*texture_copy_from_image)(MtlBackend *backend, MtlTexture *dst, unsigned int level, MtlImage *src);
+    bool (*texture_copy_from_image)(MtlBackend *backend, MtlTexture *dst, unsigned int level, MtlImage *src, unsigned int flip);
     void (*image_pack_depth)(MtlBackend *backend, MtlImage *dst, MtlImage *depth, bool float_depth, float w_scale);
-    void (*image_copy)(MtlBackend *backend, MtlImage *dst, MtlImage *src);
+    void (*image_copy)(MtlBackend *backend, MtlImage *dst, MtlImage *src, unsigned int flip);
     MtlSampler * (*sampler_create)(MtlBackend *backend, const MtlSamplerDesc *desc);
     void (*sampler_destroy)(MtlSampler *sampler);
     MtlPipeline * (*pipeline_create)(MtlBackend *backend, const MtlPipelineDesc *desc, char *error, size_t error_size);
@@ -503,9 +503,9 @@ void mtl_texture_destroy(MtlTexture *texture)
     g_ops->texture_destroy(texture);
 }
 
-bool mtl_texture_copy_from_image(MtlBackend *backend, MtlTexture *dst, unsigned int level, MtlImage *src)
+bool mtl_texture_copy_from_image(MtlBackend *backend, MtlTexture *dst, unsigned int level, MtlImage *src, unsigned int flip)
 {
-    return g_ops->texture_copy_from_image(backend, dst, level, src);
+    return g_ops->texture_copy_from_image(backend, dst, level, src, flip);
 }
 
 void mtl_image_pack_depth(MtlBackend *backend, MtlImage *dst, MtlImage *depth, bool float_depth, float w_scale)
@@ -513,9 +513,9 @@ void mtl_image_pack_depth(MtlBackend *backend, MtlImage *dst, MtlImage *depth, b
     g_ops->image_pack_depth(backend, dst, depth, float_depth, w_scale);
 }
 
-void mtl_image_copy(MtlBackend *backend, MtlImage *dst, MtlImage *src)
+void mtl_image_copy(MtlBackend *backend, MtlImage *dst, MtlImage *src, unsigned int flip)
 {
-    g_ops->image_copy(backend, dst, src);
+    g_ops->image_copy(backend, dst, src, flip);
 }
 
 MtlSampler * mtl_sampler_create(MtlBackend *backend, const MtlSamplerDesc *desc)

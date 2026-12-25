@@ -183,11 +183,13 @@ MtlTexture *mtl_texture_from_image(MtlBackend *backend, MtlImage *image,
 void mtl_texture_destroy(MtlTexture *texture);
 /*
  * Copy a render target's pixels into one mip level of a texture, on the GPU.
- * False if the formats or sizes do not allow it.
+ * False if the formats or sizes do not allow it. flip has a bit for each
+ * component (bits 0-3: RGBA) of a BGRA8 image that is two's complement and is
+ * to be stored as value + 128.
  */
 bool mtl_texture_copy_from_image(MtlBackend *backend, MtlTexture *dst,
-                                 unsigned int level, MtlImage *src);
-/* Queued; both images have the same size and format. */
+                                 unsigned int level, MtlImage *src,
+                                 unsigned int flip);
 /*
  * Queued. Writes the top left of a depth/stencil image (dst may be smaller)
  * as the guest would read it: into BGRA8 as the bytes of Z24S8 words, into
@@ -199,7 +201,9 @@ bool mtl_texture_copy_from_image(MtlBackend *backend, MtlTexture *dst,
 void mtl_image_pack_depth(MtlBackend *backend, MtlImage *dst, MtlImage *depth,
                           bool float_depth, float w_scale);
 
-void mtl_image_copy(MtlBackend *backend, MtlImage *dst, MtlImage *src);
+/* Queued; both images have the same size and format. flip as above. */
+void mtl_image_copy(MtlBackend *backend, MtlImage *dst, MtlImage *src,
+                    unsigned int flip);
 
 /* Compared and hashed as bytes: zero it before filling it in. */
 typedef struct MtlSamplerDesc {

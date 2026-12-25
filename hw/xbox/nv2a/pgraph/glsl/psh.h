@@ -23,6 +23,7 @@
 #define HW_XBOX_NV2A_PGRAPH_GLSL_PSH_H
 
 #include "common.h"
+#include "hw/xbox/nv2a/nv2a_regs.h"
 #include "hw/xbox/nv2a/pgraph/psh_regs.h"
 
 typedef struct PGRAPHState PGRAPHState;
@@ -56,6 +57,8 @@ typedef struct PshState {
     bool light_two_side;
     bool rect_tex[4];
     bool snorm_tex[4];
+    uint8_t offset_tex[4]; /* Channels stored as value + 128: see PGRAPHState */
+    uint8_t signed_tex[4]; /* Those of them that are read as signed */
     bool compare_mode[4][4];
     bool alphakill[4];
     int colorkey_mode[4];
@@ -90,6 +93,15 @@ typedef struct PshState {
 } PshState;
 
 void pgraph_glsl_set_psh_state(PGRAPHState *pg, PshState *state);
+
+/* The signed channels (bits 0-3: RGBA) in a TEXFILTER register */
+static inline uint8_t pgraph_glsl_signed_channels(uint32_t filter)
+{
+    return (filter & NV_PGRAPH_TEXFILTER0_RSIGNED ? 1 : 0) |
+           (filter & NV_PGRAPH_TEXFILTER0_GSIGNED ? 2 : 0) |
+           (filter & NV_PGRAPH_TEXFILTER0_BSIGNED ? 4 : 0) |
+           (filter & NV_PGRAPH_TEXFILTER0_ASIGNED ? 8 : 0);
+}
 
 #define PSH_UNIFORM_DECL_X(S, DECL) \
     DECL(S, alphaRef, int, 1)       \

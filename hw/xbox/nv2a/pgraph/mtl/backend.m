@@ -138,6 +138,21 @@ static NSString *const shader_source =
      "    uint2 at = (uint2(in.position.xy) * r.mul + r.add) / r.div;\n"
      "    return image.read(at);\n"
      "}\n"
+     /*
+      * The same, with 128 added to (or taken from) the bytes of some of the
+      * components: two's complement to and from value + 128
+      */
+     "struct FlipSigns { uint mul; uint add; uint div; uint components; };\n"
+     "fragment float4 flip_signs_fs(VSOut in [[stage_in]],\n"
+     "                              texture2d<float> image [[texture(0)]],\n"
+     "                              constant FlipSigns &p [[buffer(0)]]) {\n"
+     "    uint2 at = (uint2(in.position.xy) * p.mul + p.add) / p.div;\n"
+     "    float4 c = image.read(at);\n"
+     "    float4 flipped = c + select(float4(-128.0 / 255.0),\n"
+     "                                float4(128.0 / 255.0), c < 0.5);\n"
+     "    uint4 bits = (uint4(p.components) >> uint4(0, 1, 2, 3)) & 1;\n"
+     "    return select(c, flipped, bits != 0);\n"
+     "}\n"
      "fragment uint4 resample_u32_fs(VSOut in [[stage_in]],\n"
      "                               texture2d<uint> image [[texture(0)]],\n"
      "                               constant Resample &r [[buffer(0)]]) {\n"
@@ -434,6 +449,7 @@ struct MtlBackend {
     unsigned int half_scale; /* Of new render targets */
     id<MTLRenderPipelineState> resample_pipelines[MTL_IMAGE_YUY2];
     id<MTLTexture> resample_textures[MTL_IMAGE_YUY2]; /* At guest size */
+    id<MTLRenderPipelineState> flip_signs_pipeline;
     id<MTLDepthStencilState> depth_fill_states[4];
 
     bool supports_bc;
@@ -1413,6 +1429,7 @@ void mtl_backend_destroy(MtlBackend *backend)
         [backend->resample_pipelines[i] release];
         [backend->resample_textures[i] release];
     }
+    [backend->flip_signs_pipeline release];
     [backend->visibility release];
     for (int i = 0; i < 4; i++) {
         [backend->depth_fill_states[i] release];
@@ -1614,6 +1631,49 @@ static bool resample(MtlBackend *backend, id<MTLTexture> dst,
         [open_commands(backend) renderCommandEncoderWithDescriptor:pass];
     [encoder setRenderPipelineState:backend->resample_pipelines[format]];
     [encoder setFragmentTexture:src atIndex:0];
+    [encoder setFragmentBytes:&params length:sizeof(params) atIndex:0];
+    [encoder drawPrimitives:MTLPrimitiveTypeTriangle
+                vertexStart:0
+                vertexCount:3];
+    [encoder endEncoding];
+    return true;
+}
+
+/*
+ * Copy a BGRA8 image with the signs of some components flipped, at its own
+ * scale or down to guest size
+ */
+static bool flip_signs(MtlBackend *backend, id<MTLTexture> dst,
+                       const MtlImage *src, bool down, unsigned int components)
+{
+    if (!backend->flip_signs_pipeline) {
+        backend->flip_signs_pipeline = new_pipeline(
+            backend, @"flip_signs_fs", MTLPixelFormatBGRA8Unorm,
+            MTLColorWriteMaskAll);
+    }
+    if (!backend->flip_signs_pipeline || !dst || !src->texture ||
+        src->format != MTL_IMAGE_BGRA8) {
+        return false;
+    }
+
+    unsigned int hs = src->half_scale;
+    struct { uint32_t mul, add, div, components; } params = {
+        down ? 2 * hs : 1,
+        down ? hs - 1 : 0,
+        down ? 4 : 1,
+        components,
+    };
+    MTLRenderPassDescriptor *pass =
+        [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = dst;
+    pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+
+    end_pass(backend);
+    id<MTLRenderCommandEncoder> encoder =
+        [open_commands(backend) renderCommandEncoderWithDescriptor:pass];
+    [encoder setRenderPipelineState:backend->flip_signs_pipeline];
+    [encoder setFragmentTexture:src->texture atIndex:0];
     [encoder setFragmentBytes:&params length:sizeof(params) atIndex:0];
     [encoder drawPrimitives:MTLPrimitiveTypeTriangle
                 vertexStart:0
@@ -2687,7 +2747,8 @@ void mtl_image_pack_depth(MtlBackend *backend, MtlImage *dst, MtlImage *depth,
 }
 
 bool mtl_texture_copy_from_image(MtlBackend *backend, MtlTexture *dst,
-                                 unsigned int level, MtlImage *src)
+                                 unsigned int level, MtlImage *src,
+                                 unsigned int flip)
 {
     @autoreleasepool {
         id<MTLTexture> to = dst->texture;
@@ -2700,9 +2761,10 @@ bool mtl_texture_copy_from_image(MtlBackend *backend, MtlTexture *dst,
             MAX(to.height >> level, 1) != src->height) {
             return false;
         }
-        if (src->half_scale > 2) {
+        if (flip || src->half_scale > 2) {
             id<MTLTexture> small = resample_texture(backend, src);
-            if (!resample(backend, small, from, src, false)) {
+            if (flip ? !flip_signs(backend, small, src, true, flip) :
+                       !resample(backend, small, from, src, false)) {
                 return false;
             }
             from = small;
@@ -2724,9 +2786,13 @@ bool mtl_texture_copy_from_image(MtlBackend *backend, MtlTexture *dst,
     }
 }
 
-void mtl_image_copy(MtlBackend *backend, MtlImage *dst, MtlImage *src)
+void mtl_image_copy(MtlBackend *backend, MtlImage *dst, MtlImage *src,
+                    unsigned int flip)
 {
     @autoreleasepool {
+        if (flip && flip_signs(backend, dst->texture, src, false, flip)) {
+            return;
+        }
         end_pass(backend);
         id<MTLBlitCommandEncoder> blit =
             [open_commands(backend) blitCommandEncoder];
