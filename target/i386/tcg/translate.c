@@ -2933,6 +2933,7 @@ static void gen_ios_inline_lookup(DisasContext *s, TCGLabel *slow)
     TCGv_ptr p = tcg_temp_new_ptr();
     TCGv_ptr e = tcg_temp_new_ptr();
     TCGv_ptr tb = tcg_temp_new_ptr();
+    TCGv_i32 state = tcg_temp_new_i32();
     TCGv eflags = tcg_temp_new();
 
     QEMU_BUILD_BUG_ON(sizeof(((CPUJumpCache *)0)->array[0]) != 16);
@@ -2949,9 +2950,17 @@ static void gen_ios_inline_lookup(DisasContext *s, TCGLabel *slow)
                    cpu_off + offsetof(CPUState, breakpoints.tqh_first));
     tcg_gen_brcondi_ptr(TCG_COND_NE, p, 0, slow);
 
-    /* pc = eip (cs_base 0); entry = &jc->array[hash(pc)] */
+    /* pc = eip (cs_base 0); entry = &jc->array[hash(pc, state)] */
     tcg_gen_trunc_tl_i32(pc, cpu_eip);
-    tcg_gen_muli_i32(t32, pc, TB_JC_IOS_HASH_MUL);
+    if (tcg_ios_direct) {
+        /* The x87 state: what this block started with, or leaves */
+        tcg_gen_ori_i32(state, fpstt, s->ios_fp_key & ~IOS_FP_TOP);
+        tcg_gen_shli_i32(t32, state, TB_JC_IOS_STATE_SHIFT);
+        tcg_gen_xor_i32(t32, t32, pc);
+        tcg_gen_muli_i32(t32, t32, TB_JC_IOS_HASH_MUL);
+    } else {
+        tcg_gen_muli_i32(t32, pc, TB_JC_IOS_HASH_MUL);
+    }
     tcg_gen_shri_i32(t32, t32, 32 - TB_JMP_CACHE_BITS);
     tcg_gen_shli_i32(t32, t32, 4);
     tcg_gen_ext_i32_ptr(p, t32);
@@ -2968,11 +2977,9 @@ static void gen_ios_inline_lookup(DisasContext *s, TCGLabel *slow)
     /* tb->cs_base == state, tb->cflags == curr_cflags(), tb->flags == state */
     tcg_gen_ld_i64(t64, tb, offsetof(TranslationBlock, cs_base));
     if (tcg_ios_direct) {
-        /* The rest of the key is what this block started with, or leaves */
         TCGv_i64 key = tcg_temp_new_i64();
 
-        tcg_gen_ori_i32(t32, fpstt, s->ios_fp_key & ~IOS_FP_TOP);
-        tcg_gen_extu_i32_i64(key, t32);
+        tcg_gen_extu_i32_i64(key, state);
         tcg_gen_shli_i64(key, key, 32);
         tcg_gen_brcond_i64(TCG_COND_NE, t64, key, slow);
     } else {

@@ -211,6 +211,8 @@ const void *tb_ios_lookup_ptr(CPUState *cpu, vaddr pc, uint64_t cs_base,
 bool tb_ios_inline_lookup_allowed(CPUState *cpu);
 /* The multiplier of the mixed jump cache hash */
 #define TB_JC_IOS_HASH_MUL 0x9e3779b1u
+/* Where the hash takes in the upper half of cs_base */
+#define TB_JC_IOS_STATE_SHIFT 24
 #endif
 
 /* The alignment given to TranslationBlock during allocation. */

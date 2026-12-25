@@ -52,6 +52,10 @@ static inline unsigned int tb_jmp_cache_hash_page(vaddr pc)
  * 16K entries. A multiplicative hash spreads blocks over the whole cache;
  * page flushes scan it instead (tb_jmp_cache_clear_pages). Chosen once at
  * startup: XEMU_IOS_JC_HASH=0 keeps the upstream layout.
+ *
+ * The upper half of cs_base is the x87 state that a block was made for (see
+ * x86_tb_state). It is part of the hash: a function called in more than one
+ * state would otherwise have all its versions fight for the same entry.
  */
 extern bool tb_jmp_cache_ios_mixed;
 extern bool tb_ios_inline_lookup;
@@ -80,12 +84,14 @@ static inline void tb_jc_ios_note_page(vaddr pc)
 }
 #endif
 
-static inline unsigned int tb_jmp_cache_hash_func(vaddr pc)
+static inline unsigned int tb_jmp_cache_hash_func(vaddr pc, uint64_t cs_base)
 {
     vaddr tmp;
 #ifdef CONFIG_IOS
     if (likely(tb_jmp_cache_ios_mixed)) {
-        uint32_t x = (uint32_t)pc ^ (uint32_t)((uint64_t)pc >> 32);
+        uint32_t x = (uint32_t)pc ^ (uint32_t)((uint64_t)pc >> 32) ^
+                     (uint32_t)(cs_base >> 32) << TB_JC_IOS_STATE_SHIFT;
+
         return (x * TB_JC_IOS_HASH_MUL) >> (32 - TB_JMP_CACHE_BITS);
     }
 #endif
@@ -97,7 +103,7 @@ static inline unsigned int tb_jmp_cache_hash_func(vaddr pc)
 #else
 
 /* In user-mode we can get better hashing because we do not have a TLB */
-static inline unsigned int tb_jmp_cache_hash_func(vaddr pc)
+static inline unsigned int tb_jmp_cache_hash_func(vaddr pc, uint64_t cs_base)
 {
     return (pc ^ (pc >> TB_JMP_CACHE_BITS)) & (TB_JMP_CACHE_SIZE - 1);
 }

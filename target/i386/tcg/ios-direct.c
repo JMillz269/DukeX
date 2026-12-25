@@ -1022,9 +1022,27 @@ static struct {
 } thunk;
 static bool have_thunks;
 
-static unsigned int lookup_index(uint32_t pc)
+/*
+ * All that tells blocks apart. The x87 state goes to bits of the flags that are
+ * 0 where direct blocks run (see ios_direct_translate).
+ */
+static uint64_t lookup_key(uint32_t pc, uint32_t flags, uint32_t fp_key)
 {
-    return (pc ^ pc >> 10) & ((1 << LOOKUP_BITS) - 1);
+    QEMU_BUILD_BUG_ON(HF_CPL_MASK != 3 || HF_INHIBIT_IRQ_MASK != 8 ||
+                      HF_ADDSEG_MASK != 0x40 || HF_TF_MASK != 0x100 ||
+                      HF_RF_MASK != 0x10000 || HF_VM_MASK != 0x20000);
+    flags |= (fp_key & 3) | (fp_key & 4) << 1 | (fp_key & 8) << 3 |
+             (fp_key & 0x10) << 4 | (fp_key & 0x60) << 11;
+    return pc | (uint64_t)flags << 32;
+}
+
+/*
+ * The x87 state is part of it, from bit 32 of the key on: the same code runs in
+ * several of them (see x86_tb_state).
+ */
+static unsigned int lookup_index(uint64_t key)
+{
+    return (key ^ key >> 10 ^ key >> 27) & ((1 << LOOKUP_BITS) - 1);
 }
 
 /* ---- ARM64 instructions ---- */
@@ -1598,7 +1616,9 @@ static uint32_t *lookup_jump(DC *c)
 {
     uint32_t *miss;
 
-    w(c, EOR | 1 << 22 | 10 << 10 | 0 << 16 | 0 << 5 | 1);
+    /* lookup_index(): eor x1, x0, x0, lsr #10; eor x1, x1, x0, lsr #27 */
+    w(c, EOR | X | 1 << 22 | 10 << 10 | 0 << 16 | 0 << 5 | 1);
+    w(c, EOR | X | 1 << 22 | 27 << 10 | 0 << 16 | 1 << 5 | 1);
     /* ubfiz x1, x1, #4, #LOOKUP_BITS */
     w(c, 0xd3400000 | 60 << 16 | (LOOKUP_BITS - 1) << 10 | 1 << 5 | 1);
     rrr(c, ADD | X, 1, W_LOOK, 1, 0);
@@ -1753,7 +1773,8 @@ void ios_direct_cache_clear(void)
 
 void ios_direct_cache_remove(const TranslationBlock *tb)
 {
-    unsigned int i = lookup_index(tb->pc);
+    unsigned int i =
+        lookup_index(lookup_key(tb->pc, tb->flags, tb->cs_base >> 32));
 
     if (lookup_cache_used) {
         lookup_cache[0][i].key = 0;
@@ -1778,20 +1799,6 @@ void ios_direct_flushed(void)
     ios_direct_cache_clear();
 }
 
-/*
- * All that tells blocks apart. The x87 state goes to bits of the flags that are
- * 0 where direct blocks run (see ios_direct_translate).
- */
-static uint64_t lookup_key(uint32_t pc, uint32_t flags, uint32_t fp_key)
-{
-    QEMU_BUILD_BUG_ON(HF_CPL_MASK != 3 || HF_INHIBIT_IRQ_MASK != 8 ||
-                      HF_ADDSEG_MASK != 0x40 || HF_TF_MASK != 0x100 ||
-                      HF_RF_MASK != 0x10000 || HF_VM_MASK != 0x20000);
-    flags |= (fp_key & 3) | (fp_key & 4) << 1 | (fp_key & 8) << 3 |
-             (fp_key & 0x10) << 4 | (fp_key & 0x60) << 11;
-    return pc | (uint64_t)flags << 32;
-}
-
 static uint64_t direct_fldcw(CPUX86State *env, uint32_t value)
 {
     uint32_t flags;
@@ -1814,7 +1821,7 @@ static void direct_div_error(CPUX86State *env, uintptr_t ra)
 static const void *direct_lookup(CPUX86State *env)
 {
     uint32_t flags;
-    uint64_t cs_base;
+    uint64_t cs_base, key;
     vaddr pc;
     TranslationBlock *tb;
 
@@ -1823,9 +1830,9 @@ static const void *direct_lookup(CPUX86State *env)
     if (!tb) {
         return tcg_code_gen_epilogue;
     }
-    lookup_cache[!tb->ios_fast_off][lookup_index(pc)] =
-        (LookupEntry){ lookup_key(pc, flags, cs_base >> 32),
-                       tb->tc.ptr + tb->ios_fast_off };
+    key = lookup_key(pc, flags, cs_base >> 32);
+    lookup_cache[!tb->ios_fast_off][lookup_index(key)] =
+        (LookupEntry){ key, tb->tc.ptr + tb->ios_fast_off };
     lookup_cache_used = true;
     return tb->tc.ptr;
 }
