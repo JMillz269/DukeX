@@ -11,6 +11,7 @@
 #define SVF_H
 
 #include <math.h>
+#include <stdint.h>
 
 #define flush_to_zero(x) x
 
@@ -36,6 +37,7 @@ typedef struct {
     float p;     // peaking output (allpass with resonance)
     float n;     // notch output
     float *op;   // pointer to output value
+    uint64_t params; // what f, q and qnrm were set up from, 0 if nothing
 } sv_filter;
 
 /* Store data in SVF struct, takes the sampling frequency, cutoff frequency
@@ -86,6 +88,35 @@ static inline float run_svf(sv_filter *sv, float in) {
         in = out;
     }
     return out;
+}
+
+typedef float SvfPair __attribute__((vector_size(8)));
+
+/* Runs both channels through low pass filters, and clamps them to -1 to 1 */
+static inline void run_svf_low_pass_pair(sv_filter sv[2], float *left,
+                                         float *right, int count)
+{
+    const SvfPair f = { sv[0].f, sv[1].f }, q = { sv[0].q, sv[1].q };
+    const SvfPair qnrm = { sv[0].qnrm, sv[1].qnrm };
+    SvfPair b = { sv[0].b, sv[1].b }, l = { sv[0].l, sv[1].l }, h = { 0 };
+
+    /* As in run_svf() */
+    for (int i = 0; i < count; i++) {
+        SvfPair in = { left[i], right[i] };
+
+        in = qnrm * in;
+        b = b - b * b * b * 0.001f;
+        h = in - l - q * b;
+        b = b + f * h;
+        l = l + f * b;
+        left[i] = fminf(fmaxf(l[0], -1.0f), 1.0f);
+        right[i] = fminf(fmaxf(l[1], -1.0f), 1.0f);
+    }
+    for (int ch = 0; ch < 2; ch++) {
+        sv[ch].h = h[ch];
+        sv[ch].b = b[ch];
+        sv[ch].l = l[ch];
+    }
 }
 
 #endif

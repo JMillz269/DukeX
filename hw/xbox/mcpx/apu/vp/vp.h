@@ -42,8 +42,15 @@ typedef struct MCPXAPUVPSSLData {
 
 typedef struct MCPXAPUVoiceFilter {
     uint16_t voice;
+    int channels; /* Resampled: 1 or 2 */
     float resample_buf[NUM_SAMPLES_PER_FRAME * 2];
-    SRC_STATE *resampler;
+    SRC_STATE *resampler[2]; /* For 1 and 2 channels */
+    /* The last ADPCM block, as most are needed for several frames in a row */
+    struct {
+        uint32_t data[36 * 2 / 4];
+        int16_t pcm[65 * 2];
+        unsigned int channels; /* 0 if none */
+    } adpcm;
     sv_filter svf[2];
     HrtfFilter hrtf;
 } MCPXAPUVoiceFilter;

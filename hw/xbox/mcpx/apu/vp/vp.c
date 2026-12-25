@@ -60,8 +60,10 @@ static void voice_reset_filters(MCPXAPUState *d, uint16_t v)
     assert(v < MCPX_HW_MAX_VOICES);
     memset(&d->vp.filters[v].svf, 0, sizeof(d->vp.filters[v].svf));
     hrtf_filter_clear_history(&d->vp.filters[v].hrtf);
-    if (d->vp.filters[v].resampler) {
-        src_reset(d->vp.filters[v].resampler);
+    for (int i = 0; i < ARRAY_SIZE(d->vp.filters[v].resampler); i++) {
+        if (d->vp.filters[v].resampler[i]) {
+            src_reset(d->vp.filters[v].resampler[i]);
+        }
     }
 }
 
@@ -177,9 +179,13 @@ static void voice_set_mask(MCPXAPUState *d, uint16_t voice_handle,
 {
     hwaddr voice = d->regs[NV_PAPU_VPVADDR]
                     + voice_handle * NV_PAVS_SIZE;
-    uint32_t v = vp_ldl(d, voice + offset) & ~mask;
-    stl_le_phys(&address_space_memory, voice + offset,
-                v | ((val << ctz32(mask)) & mask));
+    uint32_t old = vp_ldl(d, voice + offset);
+    uint32_t v = (old & ~mask) | ((val << ctz32(mask)) & mask);
+
+    /* Most of what a voice writes back in each frame has not changed */
+    if (v != old) {
+        stl_le_phys(&address_space_memory, voice + offset, v);
+    }
 }
 
 enum {
@@ -1125,8 +1131,90 @@ static float voice_step_envelope(MCPXAPUState *d, uint16_t v, uint32_t reg_0,
     }
 }
 
-static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
-                       int num_samples_requested)
+/* Little endian samples, from the same number of channels or fewer or more */
+static void s16_to_float(float *out, int out_channels, const int16_t *in,
+                         int channels, int count)
+{
+    const float scale = 1.0f / 0x8000;
+
+    if (out_channels == channels) {
+        for (int i = 0; i < count * channels; i++) {
+            out[i] = (int16_t)le16_to_cpu(in[i]) * scale;
+        }
+        return;
+    }
+    for (int i = 0; i < count; i++) {
+        for (int ch = 0; ch < out_channels; ch++) {
+            out[i * out_channels + ch] =
+                (int16_t)le16_to_cpu(in[i * channels + MIN(ch, channels - 1)]) *
+                scale;
+        }
+    }
+}
+
+static float voice_read_pcm(MCPXAPUState *d, hwaddr addr,
+                            unsigned int sample_size)
+{
+    switch (sample_size) {
+    case NV_PAVS_VOICE_CFG_FMT_SAMPLE_SIZE_U8:
+        return uint8_to_float(vp_ldb(d, addr) & 0xff);
+    case NV_PAVS_VOICE_CFG_FMT_SAMPLE_SIZE_S16:
+        return int16_to_float(vp_ldw(d, addr) & 0xffff);
+    case NV_PAVS_VOICE_CFG_FMT_SAMPLE_SIZE_S24:
+        return int24_to_float(vp_ldl(d, addr));
+    case NV_PAVS_VOICE_CFG_FMT_SAMPLE_SIZE_S32:
+        return int32_to_float(vp_ldl(d, addr));
+    default:
+        assert(!"Invalid sample size for NV_PAYS_VOICE_CFG_FMT");
+        return 0.0f;
+    }
+}
+
+/* The decoded samples of one block. Kept until the voice needs another. */
+static const int16_t *
+voice_get_adpcm_block(MCPXAPUState *d, uint32_t v, bool stream,
+                      hwaddr segment_offset, int seg_len, uint32_t ba,
+                      unsigned int block_index, size_t block_size,
+                      unsigned int channels)
+{
+    MCPXAPUVoiceFilter *filter = &d->vp.filters[v];
+    uint32_t data[ARRAY_SIZE(filter->adpcm.data)];
+    uint32_t linear_addr = block_index * block_size;
+
+    assert(block_size <= sizeof(data));
+    if (stream) {
+        hwaddr addr = segment_offset + linear_addr;
+        int max_seg_byte = (seg_len >> 6) * block_size;
+        assert(linear_addr + block_size <= max_seg_byte);
+        memcpy(data, &d->ram_ptr[addr],
+               block_size); // FIXME: Use idiomatic DMA function
+    } else {
+        linear_addr += ba;
+        for (unsigned int word_index = 0; word_index < block_size / 4;
+             word_index++) {
+            hwaddr addr = get_data_ptr(d, d->regs[NV_PAPU_VPSGEADDR],
+                                       0xFFFFFFFF, linear_addr);
+            data[word_index] = vp_ldl(d, addr);
+            linear_addr += 4;
+        }
+    }
+
+    if (filter->adpcm.channels != channels ||
+        memcmp(filter->adpcm.data, data, block_size)) {
+        memcpy(filter->adpcm.data, data, block_size);
+        filter->adpcm.channels = channels;
+        if (!adpcm_decode_block(filter->adpcm.pcm, (uint8_t *)data, block_size,
+                                channels)) {
+            /* Not a valid block */
+            memset(filter->adpcm.pcm, 0, sizeof(filter->adpcm.pcm));
+        }
+    }
+    return filter->adpcm.pcm;
+}
+
+/* Get up to @num_samples_requested samples of @out_channels each */
+static int voice_get_samples(MCPXAPUState *d, uint32_t v, float *samples,
+                             int out_channels, int num_samples_requested)
 {
     assert(v < MCPX_HW_MAX_VOICES);
     bool stereo = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT,
@@ -1175,10 +1263,6 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
     hwaddr segment_offset = 0;
     uint32_t segment_length = 0;
     size_t block_size;
-
-    int adpcm_block_index = -1;
-    uint32_t adpcm_block[36*2/4];
-    int16_t adpcm_decoded[65*2]; // FIXME: Move out of here
 
     // FIXME: Only update if necessary
     struct McpxApuDebugVoice *dbg = &g_dbg.vp.v[v];
@@ -1298,43 +1382,23 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
 
     block_size *= samples_per_block;
 
-    // FIXME: Restructure this loop
     int sample_count = 0;
-    for (; (sample_count < num_samples_requested) && (cbo <= ebo);
-         sample_count++, cbo++) {
+    while (sample_count < num_samples_requested && cbo <= ebo) {
+        /* As many as are next to each other */
+        unsigned int run =
+            MIN(num_samples_requested - sample_count, ebo - cbo + 1);
+        float *out = &samples[sample_count * out_channels];
+
         if (adpcm) {
             unsigned int block_index = cbo / ADPCM_SAMPLES_PER_BLOCK;
             unsigned int block_position = cbo % ADPCM_SAMPLES_PER_BLOCK;
-            if (adpcm_block_index != block_index) {
-                uint32_t linear_addr = block_index * block_size;
-                if (stream) {
-                    hwaddr addr = segment_offset + linear_addr;
-                    int max_seg_byte = (seg_len >> 6) * block_size;
-                    assert(linear_addr + block_size <= max_seg_byte);
-                    memcpy(adpcm_block, &d->ram_ptr[addr],
-                           block_size); // FIXME: Use idiomatic DMA function
-                } else {
-                    linear_addr += ba;
-                    for (unsigned int word_index = 0;
-                         word_index < (9 * samples_per_block); word_index++) {
-                        hwaddr addr = get_data_ptr(d, d->regs[NV_PAPU_VPSGEADDR],
-                                                   0xFFFFFFFF, linear_addr);
-                        adpcm_block[word_index] =
-                            vp_ldl(d, addr);
-                        linear_addr += 4;
-                    }
-                }
-                adpcm_decode_block(adpcm_decoded, (uint8_t *)adpcm_block,
-                                   block_size, channels);
-                adpcm_block_index = block_index;
-            }
+            const int16_t *pcm =
+                voice_get_adpcm_block(d, v, stream, segment_offset, seg_len, ba,
+                                      block_index, block_size, channels);
 
-            samples[sample_count][0] =
-                int16_to_float(adpcm_decoded[block_position * channels]);
-            if (stereo) {
-                samples[sample_count][1] = int16_to_float(
-                    adpcm_decoded[block_position * channels + 1]);
-            }
+            run = MIN(run, ADPCM_SAMPLES_PER_BLOCK - block_position);
+            s16_to_float(out, out_channels, &pcm[block_position * channels],
+                         channels, run);
         } else {
             // FIXME: Handle reading accross pages?!
 
@@ -1345,40 +1409,36 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
                 uint32_t linear_addr = ba + cbo * block_size;
                 addr = get_data_ptr(d, d->regs[NV_PAPU_VPSGEADDR], 0xFFFFFFFF,
                                     linear_addr);
+                run = MIN(run, DIV_ROUND_UP(TARGET_PAGE_SIZE -
+                                                linear_addr % TARGET_PAGE_SIZE,
+                                            block_size));
             }
 
-            for (unsigned int channel = 0; channel < channels; channel++) {
-                uint32_t ival;
-                float fval;
-                switch (sample_size) {
-                case NV_PAVS_VOICE_CFG_FMT_SAMPLE_SIZE_U8:
-                    ival = vp_ldb(d, addr);
-                    fval = uint8_to_float(ival & 0xff);
-                    break;
-                case NV_PAVS_VOICE_CFG_FMT_SAMPLE_SIZE_S16:
-                    ival = vp_ldw(d, addr);
-                    fval = int16_to_float(ival & 0xffff);
-                    break;
-                case NV_PAVS_VOICE_CFG_FMT_SAMPLE_SIZE_S24:
-                    ival = vp_ldl(d, addr);
-                    fval = int24_to_float(ival);
-                    break;
-                case NV_PAVS_VOICE_CFG_FMT_SAMPLE_SIZE_S32:
-                    ival = vp_ldl(d, addr);
-                    fval = int32_to_float(ival);
-                    break;
-                default:
-                    assert(!"Invalid sample size for NV_PAYS_VOICE_CFG_FMT");
-                    break;
+            if (sample_size == NV_PAVS_VOICE_CFG_FMT_SAMPLE_SIZE_S16 &&
+                block_size == channels * sizeof(int16_t) && !(addr & 1) &&
+                vp_fast_ram && addr + run * block_size <= d->ram_size) {
+                s16_to_float(out, out_channels,
+                             (const int16_t *)(d->ram_ptr + addr), channels,
+                             run);
+            } else {
+                for (unsigned int i = 0; i < run; i++) {
+                    float values[2];
+
+                    for (unsigned int channel = 0; channel < channels;
+                         channel++) {
+                        values[channel] = voice_read_pcm(
+                            d, addr + i * block_size + channel * container_size,
+                            sample_size);
+                    }
+                    for (int channel = 0; channel < out_channels; channel++) {
+                        out[i * out_channels + channel] =
+                            values[MIN(channel, channels - 1)];
+                    }
                 }
-                samples[sample_count][channel] = fval;
-                addr += container_size;
             }
         }
-
-        if (!stereo) {
-            samples[sample_count][1] = samples[sample_count][0];
-        }
+        sample_count += run;
+        cbo += run;
     }
 
     if (cbo >= ebo) {
@@ -1440,8 +1500,8 @@ static long voice_resample_callback(void *cb_data, float **data)
             break;
         }
         int count = voice_get_samples(
-            d, v, (float(*)[2]) & filter->resample_buf[2 * sample_count],
-            NUM_SAMPLES_PER_FRAME - sample_count);
+            d, v, &filter->resample_buf[filter->channels * sample_count],
+            filter->channels, NUM_SAMPLES_PER_FRAME - sample_count);
         if (count < 0) {
             break;
         }
@@ -1455,8 +1515,9 @@ static long voice_resample_callback(void *cb_data, float **data)
 #endif
     if (sample_count < NUM_SAMPLES_PER_FRAME) {
         /* Starvation causes SRC hang on repeated calls. Provide silence. */
-        memset(&filter->resample_buf[2*sample_count], 0,
-            2*(NUM_SAMPLES_PER_FRAME-sample_count)*sizeof(float));
+        memset(&filter->resample_buf[filter->channels * sample_count], 0,
+               filter->channels * (NUM_SAMPLES_PER_FRAME - sample_count) *
+                   sizeof(float));
         sample_count = NUM_SAMPLES_PER_FRAME;
     }
 
@@ -1464,13 +1525,22 @@ static long voice_resample_callback(void *cb_data, float **data)
     return sample_count;
 }
 
-static int voice_resample(MCPXAPUState *d, uint16_t v, float samples[][2],
-                          int requested_num, float rate)
+static int voice_resample(MCPXAPUState *d, uint16_t v, float *samples,
+                          int channels, int requested_num, float rate)
 {
     assert(v < MCPX_HW_MAX_VOICES);
     MCPXAPUVoiceFilter *filter = &d->vp.filters[v];
+    SRC_STATE **resampler = &filter->resampler[channels - 1];
 
-    if (filter->resampler == NULL) {
+    if (filter->channels != channels) {
+        /* Without what it last had, if that was not cleared since */
+        if (*resampler) {
+            src_reset(*resampler);
+        }
+        filter->channels = channels;
+    }
+
+    if (*resampler == NULL) {
         filter->voice = v;
         int err;
 
@@ -1479,18 +1549,16 @@ static int voice_resample(MCPXAPUState *d, uint16_t v, float samples[][2],
          * which case using this resampler is overkill, but quality is good
          * so use it for now.
          */
-        // FIXME: Don't do 2ch resampling if this is a mono voice
-        filter->resampler = src_callback_new(&voice_resample_callback,
-                                           SRC_SINC_FASTEST, 2, &err, filter);
-        if (filter->resampler == NULL) {
+        *resampler = src_callback_new(&voice_resample_callback,
+                                      SRC_SINC_FASTEST, channels, &err, filter);
+        if (*resampler == NULL) {
             fprintf(stderr, "src error: %s\n", src_strerror(err));
             assert(0);
         }
     }
 
     int64_t resample_start = vp_stat_now();
-    int count = src_callback_read(filter->resampler, rate, requested_num,
-                                  (float *)samples);
+    int count = src_callback_read(*resampler, rate, requested_num, samples);
 #ifdef CONFIG_IOS
     if (vp_stat_cur) {
         vp_stat_cur->resample_ns += vp_stat_now() - resample_start;
@@ -1576,7 +1644,8 @@ static void dump_multipass_unused_debug_info(MCPXAPUState *d, uint16_t v)
 
 static void get_multipass_samples(MCPXAPUState *d,
                                   float mixbins[][NUM_SAMPLES_PER_FRAME],
-                                  uint16_t v, float samples[][2])
+                                  uint16_t v,
+                                  float samples[2][NUM_SAMPLES_PER_FRAME])
 {
     struct McpxApuDebugVoice *dbg = &g_dbg.vp.v[v];
 
@@ -1585,10 +1654,8 @@ static void get_multipass_samples(MCPXAPUState *d,
                                 NV_PAVS_VOICE_CFG_FMT_MULTIPASS_BIN);
     dbg->multipass_bin = mp_bin;
 
-    for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
-        samples[i][0] = mixbins[mp_bin][i];
-        samples[i][1] = mixbins[mp_bin][i];
-    }
+    memcpy(samples[0], mixbins[mp_bin], sizeof(samples[0]));
+    memcpy(samples[1], mixbins[mp_bin], sizeof(samples[1]));
 
     // DirectSound sets clear mix to true
     bool clear_mix = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT,
@@ -1649,7 +1716,7 @@ static void voice_process_inner(MCPXAPUState *d,
     assert(ea_value >= 0.0f);
     assert(ea_value <= 1.0f);
 
-    float samples[NUM_SAMPLES_PER_FRAME][2] = { 0 };
+    float samples[2][NUM_SAMPLES_PER_FRAME];
 
     bool multipass = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT,
                                     NV_PAVS_VOICE_CFG_FMT_MULTIPASS);
@@ -1658,6 +1725,9 @@ static void voice_process_inner(MCPXAPUState *d,
     if (multipass) {
         get_multipass_samples(d, mixbins, v, samples);
     } else {
+        float stereo_samples[NUM_SAMPLES_PER_FRAME * 2];
+        float *resampled = stereo ? stereo_samples : samples[0];
+
         for (int sample_count = 0; sample_count < NUM_SAMPLES_PER_FRAME;) {
             int active = voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE,
                                         NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE);
@@ -1665,12 +1735,24 @@ static void voice_process_inner(MCPXAPUState *d,
                 return;
             }
             int count =
-                voice_resample(d, v, &samples[sample_count],
-                               NUM_SAMPLES_PER_FRAME - sample_count, rate);
+                voice_resample(d, v, &resampled[channels * sample_count],
+                               channels, NUM_SAMPLES_PER_FRAME - sample_count,
+                               rate);
             if (count < 0) {
+                memset(&resampled[channels * sample_count], 0,
+                       channels * (NUM_SAMPLES_PER_FRAME - sample_count) *
+                           sizeof(float));
                 break;
             }
             sample_count += count;
+        }
+        if (stereo) {
+            for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
+                samples[0][i] = stereo_samples[2 * i];
+                samples[1][i] = stereo_samples[2 * i + 1];
+            }
+        } else {
+            memcpy(samples[1], samples[0], sizeof(samples[1]));
         }
     }
 
@@ -1762,23 +1844,25 @@ static void voice_process_inner(MCPXAPUState *d,
     }
 #endif
     if (lpf) {
+        sv_filter *filter = d->vp.filters[v].svf;
+
         for (int ch = 0; ch < 2; ch++) {
             // FIXME: Cutoff modulation via NV_PAVS_VOICE_CFG_ENV1_EF_FCSCALE
-            int16_t fc = voice_get_mask(
-                d, v, NV_PAVS_VOICE_TAR_FCA + (ch % channels) * 4,
-                NV_PAVS_VOICE_TAR_FCA_FC0);
-            float fc_f = clampf(pow(2, fc / 4096.0), 0.003906f, 1.0f);
-            uint16_t q = voice_get_mask(
-                d, v, NV_PAVS_VOICE_TAR_FCA + (ch % channels) * 4,
-                NV_PAVS_VOICE_TAR_FCA_FC1);
-            float q_f = clampf(q / (1.0 * 0x8000), 0.079407f, 1.0f);
-            sv_filter *filter = &d->vp.filters[v].svf[ch];
-            setup_svf(filter, fc_f, q_f, F_LP);
-            for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
-                samples[i][ch] = run_svf(filter, samples[i][ch]);
-                samples[i][ch] = fmin(fmax(samples[i][ch], -1.0), 1.0);
+            uint32_t params = voice_get_mask(
+                d, v, NV_PAVS_VOICE_TAR_FCA + (ch % channels) * 4, 0xFFFFFFFF);
+
+            if (filter[ch].params != (params | 1ULL << 32)) {
+                int16_t fc = GET_MASK(params, NV_PAVS_VOICE_TAR_FCA_FC0);
+                float fc_f = clampf(pow(2, fc / 4096.0), 0.003906f, 1.0f);
+                uint16_t q = GET_MASK(params, NV_PAVS_VOICE_TAR_FCA_FC1);
+                float q_f = clampf(q / (1.0 * 0x8000), 0.079407f, 1.0f);
+
+                setup_svf(&filter[ch], fc_f, q_f, F_LP);
+                filter[ch].params = params | 1ULL << 32;
             }
         }
+        run_svf_low_pass_pair(filter, samples[0], samples[1],
+                              NUM_SAMPLES_PER_FRAME);
     }
 
     if (v < MCPX_HW_MAX_3D_VOICES && g_config.audio.hrtf) {
@@ -1786,7 +1870,10 @@ static void voice_process_inner(MCPXAPUState *d,
             voice_get_mask(d, v, NV_PAVS_VOICE_CFG_HRTF_TARGET,
                            NV_PAVS_VOICE_CFG_HRTF_TARGET_HANDLE);
         if (hrtf_handle != HRTF_NULL_HANDLE) {
-            hrtf_filter_process(&d->vp.filters[v].hrtf, samples, samples);
+            /* The mix below takes only the first channel of a mono voice */
+            hrtf_filter_process(
+                &d->vp.filters[v].hrtf, samples,
+                d->monitor.point == MCPX_APU_DEBUG_MON_VP ? 2 : channels);
         }
     }
 
@@ -1805,8 +1892,10 @@ static void voice_process_inner(MCPXAPUState *d,
         if (g == 0.0f) {
             continue;
         }
+        float *mixbin = mixbins[bin[b]];
+        const float *in = samples[b % channels];
         for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
-            mixbins[bin[b]][i] += g*samples[i][b % channels];
+            mixbin[i] += g * in[i];
         }
     }
 
@@ -1845,8 +1934,8 @@ static void voice_process_inner(MCPXAPUState *d,
         }
         g *= ea_value;
         for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
-            sample_buf[i][0] += g*samples[i][0];
-            sample_buf[i][1] += g*samples[i][1];
+            sample_buf[i][0] += g * samples[0][i];
+            sample_buf[i][1] += g * samples[1][i];
         }
     }
 }
@@ -2296,6 +2385,7 @@ void mcpx_apu_vp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_P
 void mcpx_apu_vp_init(MCPXAPUState *d)
 {
     init_attenuation();
+    adpcm_init();
     voice_work_init(d);
 }
 

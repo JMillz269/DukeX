@@ -47,14 +47,19 @@
  * Returns number of converted composite samples (total samples divided by number of channels)
  */
 
-static int adpcm_decode_block (int16_t *outbuf, const uint8_t *inbuf, size_t inbufsize, int channels)
-{
-    #define CLIP(data, min, max) \
-    if ((data) > (max)) data = max; \
-    else if ((data) < (min)) data = min;
+/*
+ * For each step index and 4-bit code: how far the sample moves, shifted left by
+ * ADPCM_DELTA_SHIFT, and the next step index times 16
+ */
+#define ADPCM_STEPS 89
+#define ADPCM_DELTA_SHIFT 11
+#define ADPCM_INDEX_MASK ((1 << ADPCM_DELTA_SHIFT) - 1)
+static int32_t adpcm_codes[ADPCM_STEPS * 16];
 
+static void adpcm_init(void)
+{
     /* step table */
-    static const uint16_t step_table[89] = {
+    static const uint16_t step_table[ADPCM_STEPS] = {
         7,     8,     9,     10,    11,    12,    13,    14,
         16,    17,    19,    21,    23,    25,    28,    31,
         34,    37,    41,    45,    50,    55,    60,    66,
@@ -75,20 +80,40 @@ static int adpcm_decode_block (int16_t *outbuf, const uint8_t *inbuf, size_t inb
         -1, -1, -1, -1, 2, 4, 6, 8
     };
 
+    for (int index = 0; index < ADPCM_STEPS; index++) {
+        for (int code = 0; code < 16; code++) {
+            int step = step_table[index], delta = step >> 3;
+            int next = index + index_table[code & 7];
+
+            delta += code & 1 ? step >> 2 : 0;
+            delta += code & 2 ? step >> 1 : 0;
+            delta += code & 4 ? step : 0;
+            delta = code & 8 ? -delta : delta;
+            next = MAX(0, MIN(next, ADPCM_STEPS - 1));
+            adpcm_codes[index * 16 + code] =
+                delta * (1 << ADPCM_DELTA_SHIFT) + next * 16;
+        }
+    }
+}
+
+static int adpcm_decode_block(int16_t *outbuf, const uint8_t *inbuf,
+                              size_t inbufsize, int channels)
+{
     int samples = 1, chunks;
     int32_t pcmdata[2];
-    int8_t index[2];
+    int32_t index[2];
 
     if (inbufsize < (uint32_t) channels * 4)
         return 0;
 
     for (int ch = 0; ch < channels; ch++) {
         *outbuf++ = pcmdata[ch] = (int16_t) (inbuf [0] | (inbuf [1] << 8));
-        index[ch] = inbuf [2];
+        index[ch] = (int8_t)inbuf[2];
 
         if (index [ch] < 0 || index [ch] > 88 || inbuf [3])     // sanitize the input a little...
             return 0;
 
+        index[ch] *= 16;
         inbufsize -= 4;
         inbuf += 4;
     }
@@ -96,44 +121,25 @@ static int adpcm_decode_block (int16_t *outbuf, const uint8_t *inbuf, size_t inb
     chunks = inbufsize / (channels * 4);
     samples += chunks * 8;
 
-    while (chunks--) {
+    for (int ch = 0; ch < channels; ch++) {
+        int32_t pcm = pcmdata[ch], at = index[ch];
 
-        for (int ch = 0; ch < channels; ++ch) {
+        for (int chunk = 0; chunk < chunks; chunk++) {
+            const uint8_t *in = &inbuf[(chunk * channels + ch) * 4];
+            int16_t *out = &outbuf[chunk * channels * 8 + ch];
+            uint32_t codes =
+                in[0] | in[1] << 8 | in[2] << 16 | (uint32_t)in[3] << 24;
 
-            for (int i = 0; i < 4; ++i) {
-                int step = step_table [index [ch]], delta = step >> 3;
+            for (int i = 0; i < 8; i++) {
+                int32_t code = adpcm_codes[at + (codes & 0xf)];
 
-                if (*inbuf & 1) delta += (step >> 2);
-                if (*inbuf & 2) delta += (step >> 1);
-                if (*inbuf & 4) delta += step;
-                if (*inbuf & 8) delta = -delta;
-
-                pcmdata[ch] += delta;
-                index[ch] += index_table [*inbuf & 0x7];
-                CLIP(index[ch], 0, 88);
-                CLIP(pcmdata[ch], -32768, 32767);
-                outbuf [i * 2 * channels] = pcmdata[ch];
-
-                step = step_table [index [ch]], delta = step >> 3;
-
-                if (*inbuf & 0x10) delta += (step >> 2);
-                if (*inbuf & 0x20) delta += (step >> 1);
-                if (*inbuf & 0x40) delta += step;
-                if (*inbuf & 0x80) delta = -delta;
-
-                pcmdata[ch] += delta;
-                index[ch] += index_table [(*inbuf >> 4) & 0x7];
-                CLIP(index[ch], 0, 88);
-                CLIP(pcmdata[ch], -32768, 32767);
-                outbuf [(i * 2 + 1) * channels] = pcmdata[ch];
-
-                inbuf++;
+                codes >>= 4;
+                at = code & ADPCM_INDEX_MASK;
+                pcm += code >> ADPCM_DELTA_SHIFT;
+                pcm = pcm < -32768 ? -32768 : pcm > 32767 ? 32767 : pcm;
+                out[i * channels] = pcm;
             }
-
-            outbuf++;
         }
-
-        outbuf += channels * 7;
     }
 
     return samples;
