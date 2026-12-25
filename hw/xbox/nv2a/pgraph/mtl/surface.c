@@ -236,6 +236,22 @@ static bool depth_overlaps(const MtlDepthSurface *depth, hwaddr start,
              start >= depth->vram_addr + depth->size);
 }
 
+float pgraph_mtl_w_scale(const MtlDepthSurface *depth)
+{
+    return depth->holds_w ?
+               pgraph_glsl_w_depth_scale(depth->z24s8, depth->float_depth) :
+               0.0f;
+}
+
+/* What a depth buffer stores for a guest depth of z / zmax */
+static float stored_depth(const MtlDepthSurface *depth, float z)
+{
+    float scale = pgraph_mtl_w_scale(depth);
+
+    z = MIN(MAX(z, 0.0f), 1.0f);
+    return depth->holds_w ? scale / MAX(z, scale) - scale : z;
+}
+
 /*
  * Pack a depth buffer as the guest stores it and copy that to video memory.
  * As with color, it can be left to the GPU unless wait is set.
@@ -277,7 +293,7 @@ static void download_depth(NV2AState *d, MtlDepthSurface *depth, bool wait)
                      (unsigned)depth->vram_addr, width, height,
                      depth->float_depth ? " float" : "");
     mtl_image_pack_depth(r->backend, depth->writeback, depth->image,
-                         depth->float_depth);
+                         depth->float_depth, pgraph_mtl_w_scale(depth));
     if (depth->swizzled) {
         mtl_image_store_swizzled(r->backend, depth->writeback,
                                  depth->vram_addr, bpp);
@@ -952,6 +968,9 @@ static MtlDepthSurface *depth_surface(NV2AState *d, unsigned int width,
         surface->z24s8 = z24s8;
         surface->swizzled = swizzled;
         surface->float_depth = pg->surface_shape.z_format;
+        /* New images are cleared to 1 */
+        surface->uniform = true;
+        surface->clear_value = 1.0f;
         QTAILQ_INSERT_HEAD(&r->depth_surfaces, surface, entry);
         r->surface_generation++;
     }
@@ -1061,6 +1080,51 @@ bool pgraph_mtl_bind_targets(NV2AState *d, bool want_color, bool want_zeta,
     pg->surface_binding_dim.clip_y = pg->surface_shape.clip_y;
     pg->surface_binding_dim.clip_height = pg->surface_shape.clip_height;
     return true;
+}
+
+bool pgraph_mtl_prepare_depth(NV2AState *d, bool z_perspective)
+{
+    PGRAPHState *pg = &d->pgraph;
+    PGRAPHMtlState *r = pg->mtl_renderer_state;
+    MtlDepthSurface *depth = r->bound_depth;
+
+    if (!pgraph_glsl_host_depth_only()) {
+        return false;
+    }
+
+    /*
+     * The first draw after a clear decides, and the clear is done again for
+     * it if needed. A buffer used with both kinds of depth between two clears
+     * stores w from then on, also for ordinary depth (pgraph_glsl_gen_vsh);
+     * what was already drawn when that shows is wrong until the next clear.
+     */
+    bool holds_w = depth->holds_w;
+    if (z_perspective) {
+        holds_w = true;
+        if (!depth->holds_w && depth->tested) {
+            depth->mixed = true;
+            pgraph_mtl_note(r, "depth buffer %08x mixes z and w",
+                            (unsigned)depth->vram_addr);
+        }
+    } else if (depth->uniform && !depth->tested && !depth->mixed) {
+        holds_w = false;
+    }
+    depth->tested = true;
+
+    if (holds_w != depth->holds_w) {
+        depth->holds_w = holds_w;
+        if (holds_w) {
+            pgraph_mtl_note(r, "depth buffer %08x stores w",
+                            (unsigned)depth->vram_addr);
+        }
+        if (depth->uniform) {
+            depth->float_depth = pg->surface_shape.z_format;
+            mtl_image_clear_depth(
+                r->backend, depth->image, 0, 0, depth->width, depth->height,
+                true, stored_depth(depth, depth->clear_value), false, 0);
+        }
+    }
+    return holds_w;
 }
 
 void pgraph_mtl_mark_drawn(NV2AState *d, MtlSurface *color, bool color_write,
@@ -1203,16 +1267,26 @@ static bool clear_zeta(NV2AState *d, uint32_t parameter,
     int stencil;
     pgraph_get_clear_depth_stencil_value(pg, &depth, &stencil);
 
-    mtl_image_clear_depth(
-        r->backend, surface->image, x, y, width, height,
-        parameter & NV097_CLEAR_SURFACE_Z, MIN(MAX(depth, 0.0f), 1.0f),
-        (parameter & NV097_CLEAR_SURFACE_STENCIL) &&
-            pg->surface_shape.zeta_format ==
-                NV097_SET_SURFACE_FORMAT_ZETA_Z24S8,
-        stencil);
+    if (parameter & NV097_CLEAR_SURFACE_Z) {
+        if (x == 0 && y == 0 && width >= surface->width &&
+            height >= surface->height) {
+            surface->uniform = true;
+            surface->tested = false;
+            surface->clear_value = depth;
+        } else if (depth != surface->clear_value) {
+            surface->uniform = false;
+        }
+    }
+    surface->float_depth = pg->surface_shape.z_format;
+    mtl_image_clear_depth(r->backend, surface->image, x, y, width, height,
+                          parameter & NV097_CLEAR_SURFACE_Z,
+                          stored_depth(surface, depth),
+                          (parameter & NV097_CLEAR_SURFACE_STENCIL) &&
+                              pg->surface_shape.zeta_format ==
+                                  NV097_SET_SURFACE_FORMAT_ZETA_Z24S8,
+                          stencil);
     surface->write_seq = ++r->write_seq;
     surface->draw_dirty = r->depth_writeback;
-    surface->float_depth = pg->surface_shape.z_format;
     return true;
 }
 

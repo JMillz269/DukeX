@@ -108,6 +108,23 @@ bool pgraph_glsl_host_depth_only(void)
 #endif
 }
 
+bool pgraph_glsl_w_depth(PGRAPHState *pg)
+{
+    return pgraph_glsl_host_depth_only() &&
+           (pg->zeta_holds_w || (pgraph_reg_r(pg, NV_PGRAPH_CONTROL_0) &
+                                 NV_PGRAPH_CONTROL_0_Z_PERSPECTIVE_ENABLE));
+}
+
+float pgraph_glsl_w_depth_scale(bool z24s8, bool float_depth)
+{
+    /*
+     * The w stored as 1: 16 steps of a 24-bit buffer, less than one of a
+     * 16-bit buffer. Float buffers hold w as it is, so there it is fixed.
+     */
+    const float first = 1.0f / (1 << 20);
+    return float_depth ? first / (z24s8 ? f24_max : f16_max) : first;
+}
+
 void pgraph_glsl_set_clip_range_uniform_value(PGRAPHState *pg, float clipRange[4])
 {
     float zmax;
@@ -125,7 +142,11 @@ void pgraph_glsl_set_clip_range_uniform_value(PGRAPHState *pg, float clipRange[4
     uint32_t zclip_min = pgraph_reg_r(pg, NV_PGRAPH_ZCLIPMIN);
     uint32_t zclip_max = pgraph_reg_r(pg, NV_PGRAPH_ZCLIPMAX);
 
-    clipRange[0] = 0;
+    /* Only for pgraph_glsl_w_depth(): the w that is stored as 1 */
+    clipRange[0] = zmax * pgraph_glsl_w_depth_scale(
+                              pg->surface_shape.zeta_format ==
+                                  NV097_SET_SURFACE_FORMAT_ZETA_Z24S8,
+                              pg->surface_shape.z_format);
     clipRange[1] = zmax;
     clipRange[2] = *(float *)&zclip_min;
     clipRange[3] = *(float *)&zclip_max;

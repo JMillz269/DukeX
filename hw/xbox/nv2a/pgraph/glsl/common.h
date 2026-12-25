@@ -119,4 +119,22 @@ bool pgraph_glsl_get_polygon_offset(PGRAPHState *pg, float *bias,
  */
 bool pgraph_glsl_host_depth_only(void);
 
+/*
+ * With Z_PERSPECTIVE_ENABLE (w-buffering) the hardware stores each pixel's w.
+ * The rasterizer cannot interpolate w, so with host depth only such draws
+ * store something that is linear on the screen instead:
+ *
+ *   scale * (zmax / w - 1), limited to 1
+ *
+ * This falls from 1 close to the camera to 0 at w = zmax, so depth tests are
+ * the other way around. With d the stored depth, w / zmax is
+ * scale / (d + scale).
+ */
+
+/* Whether the current draw's depth has to be stored that way */
+bool pgraph_glsl_w_depth(PGRAPHState *pg);
+
+/* The scale above, for a depth buffer format */
+float pgraph_glsl_w_depth_scale(bool z24s8, bool float_depth);
+
 #endif

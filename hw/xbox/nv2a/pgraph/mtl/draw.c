@@ -349,7 +349,8 @@ static bool prepare_vertices(NV2AState *d, PrimAssemblyState assembly,
     return bind_arrays(d, draw, true, vertex_size, num_vertices - 1);
 }
 
-static MtlDepthState *get_depth_state(PGRAPHState *pg, bool stencil_available)
+static MtlDepthState *get_depth_state(PGRAPHState *pg, bool stencil_available,
+                                      bool holds_w)
 {
     PGRAPHMtlState *r = pg->mtl_renderer_state;
     uint32_t control_0 = pgraph_reg_r(pg, NV_PGRAPH_CONTROL_0);
@@ -362,6 +363,11 @@ static MtlDepthState *get_depth_state(PGRAPHState *pg, bool stencil_available)
         desc.depth_test = true;
         desc.depth_write = !!(control_0 & NV_PGRAPH_CONTROL_0_ZWRITEENABLE);
         desc.depth_func = GET_MASK(control_0, NV_PGRAPH_CONTROL_0_ZFUNC);
+        if (holds_w) {
+            /* Stored the other way around: swap less and greater */
+            static const uint8_t swapped[] = { 0, 4, 2, 6, 1, 5, 3, 7 };
+            desc.depth_func = swapped[desc.depth_func & 7];
+        }
     }
     if (stencil_available &&
         (control_1 & NV_PGRAPH_CONTROL_1_STENCIL_TEST_ENABLE)) {
@@ -752,6 +758,11 @@ static DrawResult draw_current(NV2AState *d)
     unsigned int half_scale =
         mtl_image_half_scale(color ? color->image : depth);
 
+    pg->zeta_holds_w =
+        depth_test && r->bound_depth &&
+        pgraph_mtl_prepare_depth(
+            d, control_0 & NV_PGRAPH_CONTROL_0_Z_PERSPECTIVE_ENABLE);
+
     MtlProgram *program = pgraph_mtl_get_program(pg);
     if (!pgraph_mtl_program_ready(program)) {
         return DRAW_WAITING;
@@ -772,8 +783,10 @@ static DrawResult draw_current(NV2AState *d)
     if (depth) {
         /* No test is enabled when the depth buffer was only kept */
         out.depth_state = get_depth_state(
-            pg, !kept_depth && pg->surface_shape.zeta_format ==
-                                   NV097_SET_SURFACE_FORMAT_ZETA_Z24S8);
+            pg,
+            !kept_depth && pg->surface_shape.zeta_format ==
+                               NV097_SET_SURFACE_FORMAT_ZETA_Z24S8,
+            pg->zeta_holds_w);
         if (!out.depth_state) {
             return DRAW_NO_TARGET;
         }
@@ -795,6 +808,9 @@ static DrawResult draw_current(NV2AState *d)
         if (pgraph_glsl_host_depth_only()) {
             /* Depth changes less per pixel on a scaled target */
             out.depth_slope = offset_factor * (half_scale / 2.0f);
+            if (pg->zeta_holds_w) {
+                out.depth_slope = -out.depth_slope;
+            }
         }
         pgraph_mtl_note(r, "polygon offset bias %g factor %g, %s depth",
                         offset_bias, offset_factor,
@@ -902,6 +918,10 @@ static DrawResult draw_current(NV2AState *d)
     }
 
     pg->draw_time++;
+    if (depth_test && r->bound_depth &&
+        (control_0 & NV_PGRAPH_CONTROL_0_ZWRITEENABLE)) {
+        r->bound_depth->uniform = false;
+    }
     bool depth_write = stencil_test ||
                        (depth_test &&
                         (control_0 & NV_PGRAPH_CONTROL_0_ZWRITEENABLE));

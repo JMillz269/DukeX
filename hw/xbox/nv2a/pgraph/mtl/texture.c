@@ -1092,7 +1092,7 @@ static MtlTexture *depth_texture(NV2AState *d, MtlTextureSlot *slot)
     }
     if (depth->packed_seq[pack] != depth->write_seq) {
         mtl_image_pack_depth(r->backend, depth->packed[pack], depth->image,
-                             depth->float_depth);
+                             depth->float_depth, pgraph_mtl_w_scale(depth));
         depth->packed_seq[pack] = depth->write_seq;
         r->stats.depth_packs++;
     }

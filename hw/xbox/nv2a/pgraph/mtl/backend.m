@@ -82,6 +82,11 @@ static NSString *const shader_source =
       * the NV2A's 24-bit (float bits >> 7) or 16-bit ((bits - 2^-7 bias) >>
       * 11) floats, the inverse of convert_f24_to_float / convert_f16_to_float.
       */
+     "struct DepthEncoding { uint is_float; float w_scale; };\n"
+     /* z / zmax, or w / zmax from what pgraph_glsl_w_depth() describes */
+     "float guest_depth(float d, constant DepthEncoding &e) {\n"
+     "    return e.w_scale > 0 ? e.w_scale / (d + e.w_scale) : d;\n"
+     "}\n"
      "uint z24_of(float d, uint is_float) {\n"
      "    d = saturate(d);\n"
      "    if (is_float == 0) { return uint(rint(d * 16777215.0)); }\n"
@@ -98,9 +103,9 @@ static NSString *const shader_source =
      "fragment float4 depth_pack_fs(VSOut in [[stage_in]],\n"
      "                              depth2d<float> depth [[texture(0)]],\n"
      "                              texture2d<uint> stencil [[texture(1)]],\n"
-     "                              constant uint &is_float [[buffer(0)]]) {\n"
+     "                              constant DepthEncoding &e [[buffer(0)]]) {\n"
      "    uint2 at = uint2(in.position.xy);\n"
-     "    uint z = z24_of(depth.read(at), is_float);\n"
+     "    uint z = z24_of(guest_depth(depth.read(at), e), e.is_float);\n"
      "    uint s = stencil.read(at).r;\n"
      "    uint4 bytes = uint4((z >> 8) & 0xff, z & 0xff, s, (z >> 16) & 0xff);\n"
      "    return float4(bytes) / 255.0;\n"
@@ -109,16 +114,17 @@ static NSString *const shader_source =
      "fragment uint4 depth_pack_u32_fs(VSOut in [[stage_in]],\n"
      "                                 depth2d<float> depth [[texture(0)]],\n"
      "                                 texture2d<uint> stencil [[texture(1)]],\n"
-     "                                 constant uint &is_float [[buffer(0)]]) {\n"
+     "                                 constant DepthEncoding &e [[buffer(0)]]) {\n"
      "    uint2 at = uint2(in.position.xy);\n"
-     "    uint z = z24_of(depth.read(at), is_float);\n"
+     "    uint z = z24_of(guest_depth(depth.read(at), e), e.is_float);\n"
      "    return uint4((z << 8) | (stencil.read(at).r & 0xff), 0, 0, 0);\n"
      "}\n"
      /* Z16 words; the R16 unorm target turns n / 65535 back into n */
      "fragment float4 depth_pack_r16_fs(VSOut in [[stage_in]],\n"
      "                                  depth2d<float> depth [[texture(0)]],\n"
-     "                                  constant uint &is_float [[buffer(0)]]) {\n"
-     "    uint z = z16_of(depth.read(uint2(in.position.xy)), is_float);\n"
+     "                                  constant DepthEncoding &e [[buffer(0)]]) {\n"
+     "    float d = guest_depth(depth.read(uint2(in.position.xy)), e);\n"
+     "    uint z = z16_of(d, e.is_float);\n"
      "    return float4(float(z) / 65535.0, 0, 0, 1);\n"
      "}\n"
      /*
@@ -2626,7 +2632,7 @@ void mtl_texture_destroy(MtlTexture *texture)
 }
 
 void mtl_image_pack_depth(MtlBackend *backend, MtlImage *dst, MtlImage *depth,
-                          bool float_depth)
+                          bool float_depth, float w_scale)
 {
     resolve_clear(backend, depth);
     @autoreleasepool {
@@ -2668,8 +2674,11 @@ void mtl_image_pack_depth(MtlBackend *backend, MtlImage *dst, MtlImage *depth,
         [encoder setRenderPipelineState:*pipeline];
         [encoder setFragmentTexture:depth->texture atIndex:0];
         [encoder setFragmentTexture:depth->stencil atIndex:1];
-        uint32_t is_float = float_depth;
-        [encoder setFragmentBytes:&is_float length:sizeof(is_float) atIndex:0];
+        struct {
+            uint32_t is_float;
+            float w_scale;
+        } encoding = { float_depth, w_scale };
+        [encoder setFragmentBytes:&encoding length:sizeof(encoding) atIndex:0];
         [encoder drawPrimitives:MTLPrimitiveTypeTriangle
                     vertexStart:0
                     vertexCount:3];

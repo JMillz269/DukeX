@@ -74,6 +74,7 @@ typedef struct {
 
     bool smooth_shading;
     bool z_perspective;
+    bool w_depth; /* See pgraph_glsl_w_depth */
 
     bool is_fixed_function;
     FixedFunctionVshState fixed_function;

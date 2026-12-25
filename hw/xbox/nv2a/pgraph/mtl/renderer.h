@@ -76,6 +76,11 @@ typedef struct MtlDepthSurface {
     bool draw_dirty;       /* The GPU copy is newer than video memory */
     bool download_pending; /* The CPU is waiting for video memory */
     bool cpu_write_noted;
+    bool holds_w; /* Stores depth as pgraph_glsl_w_depth() describes */
+    bool mixed; /* Was used with z and w between two clears */
+    bool uniform; /* All of it still has the value it was cleared to */
+    bool tested; /* A depth test used it since it was last cleared */
+    float clear_value; /* While uniform: z / zmax */
     MemAccessCallback *access_cb;
     MtlImage *writeback;   /* Packed for storing to video memory */
     unsigned int writeback_width, writeback_height;
@@ -390,6 +395,8 @@ MtlSurface *pgraph_mtl_surface_get(NV2AState *d, hwaddr addr);
 MtlSurface *pgraph_mtl_surface_get_within(NV2AState *d, hwaddr addr);
 void pgraph_mtl_surface_upload_if_pending(NV2AState *d, MtlSurface *surface);
 void pgraph_mtl_surface_download_if_dirty(NV2AState *d, MtlSurface *surface);
+/* The w_scale of mtl_image_pack_depth() for a depth buffer */
+float pgraph_mtl_w_scale(const MtlDepthSurface *depth);
 /* Write a depth buffer back to video memory and wait, if it was drawn */
 void pgraph_mtl_depth_download_if_dirty(NV2AState *d, MtlDepthSurface *depth);
 void pgraph_mtl_process_pending_downloads(NV2AState *d);
@@ -399,6 +406,11 @@ void pgraph_mtl_surface_flush(NV2AState *d);
 bool pgraph_mtl_bind_targets(NV2AState *d, bool want_color, bool want_zeta,
                              MtlSurface **color, MtlImage **depth,
                              unsigned int *width, unsigned int *height);
+/*
+ * Before a draw with a depth test: make the bound depth buffer store w if it
+ * should. Returns whether it does.
+ */
+bool pgraph_mtl_prepare_depth(NV2AState *d, bool z_perspective);
 void pgraph_mtl_mark_drawn(NV2AState *d, MtlSurface *color, bool color_write,
                            bool depth_write);
 void pgraph_mtl_download_surfaces_in_range(NV2AState *d, hwaddr start,

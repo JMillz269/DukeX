@@ -153,6 +153,7 @@ void pgraph_glsl_set_vsh_state(PGRAPHState *pg, VshState *vsh)
 
     vsh->z_perspective = pgraph_reg_r(pg, NV_PGRAPH_CONTROL_0) &
                          NV_PGRAPH_CONTROL_0_Z_PERSPECTIVE_ENABLE;
+    vsh->w_depth = pgraph_glsl_w_depth(pg);
 
     vsh->point_params_enable = GET_MASK(pgraph_reg_r(pg, NV_PGRAPH_CSV0_D),
                                         NV_PGRAPH_CSV0_D_POINTPARAMSENABLE);
@@ -590,6 +591,32 @@ MString *pgraph_glsl_gen_vsh(const VshState *state, GenVshGlslOptions opts)
                        "  vtxD1 = vec4(0.0, 0.0, 0.0, 1.0);\n"
                        "  vtxB1 = vec4(0.0, 0.0, 0.0, 1.0);\n"
         );
+    }
+
+    if (state->w_depth && state->z_perspective) {
+        /*
+         * clipRange.x is the w stored as 1, clipRange.y the one stored as 0.
+         * Without a polygon offset this is linear in w, so it also holds
+         * between vertices and behind the camera. The offset is only exact at
+         * the vertices; its limit, for w under 64 times the offset, keeps
+         * large triangles that come close to the camera from being pulled
+         * forward everywhere.
+         */
+        mstring_append(
+            body, "  float wOffset = depthBias * clipRange.y;\n"
+                  "  oPos.z = clipRange.x * (1.0 - oPos.w / clipRange.y);\n"
+                  "  oPos.z -= clipRange.x *\n"
+                  "      (wOffset / max(abs(oPos.w), 64.0 * abs(wOffset)));\n");
+    } else if (state->w_depth) {
+        /*
+         * Ordinary depth among draws that store w. Exact at the vertices, and
+         * everywhere for polygons that face the camera.
+         */
+        mstring_append(
+            body, "  float zGuest = clamp(vtxPos.z + depthBias * clipRange.y,\n"
+                  "                       clipRange.x, clipRange.y);\n"
+                  "  oPos.z = oPos.w * (clipRange.x / zGuest -\n"
+                  "                     clipRange.x / clipRange.y);\n");
     }
 
     if (opts.vulkan || opts.msl) {
