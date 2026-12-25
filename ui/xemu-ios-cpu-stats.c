@@ -5,6 +5,11 @@
  * same name are added together. Time spent by a thread that ended during the
  * window is not counted.
  *
+ * fast_cores= is the share of that time spent on performance cores. wakeups= is
+ * how often a second a thread of the app woke a core, and idle_wakeups= how
+ * often that took the chip out of idle; both cost power that no thread's time
+ * shows.
+ *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "qemu/osdep.h"
@@ -84,25 +89,36 @@ static const char *thermal_state(void)
     return state >= 0 && state < ARRAY_SIZE(states) ? states[state] : "unknown";
 }
 
-/* The kernel's energy estimate for this process, or 0 if unavailable */
-static uint64_t energy_nj(void)
+typedef struct Power {
+    uint64_t energy_nj; /* the kernel's estimate for this process */
+    uint64_t time, fast_time; /* on all cores, on performance cores */
+    uint64_t wakeups, idle_wakeups;
+} Power;
+
+/* Zeros if unavailable */
+static Power read_power(void)
 {
+    Power p = { 0 };
 #ifdef __arm64__
-    task_power_info_v2_data_t info;
+    task_power_info_v2_data_t info = { 0 };
     mach_msg_type_number_t count = TASK_POWER_INFO_V2_COUNT;
 
     if (task_info(mach_task_self(), TASK_POWER_INFO_V2, (task_info_t)&info,
                   &count) == KERN_SUCCESS) {
-        return info.task_energy;
+        p.energy_nj = info.task_energy;
+        p.time = info.cpu_energy.total_user + info.cpu_energy.total_system;
+        p.fast_time = info.task_ptime;
+        p.wakeups = info.cpu_energy.task_interrupt_wakeups;
+        p.idle_wakeups = info.cpu_energy.task_platform_idle_wakeups;
     }
 #endif
-    return 0;
+    return p;
 }
 
 void xemu_ios_cpu_stats_tick(void)
 {
     static int64_t window_start;
-    static uint64_t window_energy;
+    static Power window_power;
     int64_t now = g_get_monotonic_time();
 
     if (window_start && now - window_start < WINDOW_US) {
@@ -167,7 +183,7 @@ void xemu_ios_cpu_stats_tick(void)
     vm_deallocate(mach_task_self(), (vm_address_t)threads,
                   num_threads * sizeof(threads[0]));
 
-    uint64_t energy = energy_nj();
+    Power power = read_power();
 
     /* The first call only records where counting starts */
     if (window_start) {
@@ -176,10 +192,21 @@ void xemu_ios_cpu_stats_tick(void)
 
         g_string_printf(line, "xemu_ios: cpu: total=%.0f%% thermal=%s",
                         total_us * 100.0 / elapsed, thermal_state());
-        if (energy > window_energy && window_energy) {
+        if (power.energy_nj > window_power.energy_nj &&
+            window_power.energy_nj) {
             /* Nanojoules per microsecond are milliwatts */
             g_string_append_printf(line, " power=%.2fW",
-                                   (energy - window_energy) / elapsed / 1000);
+                                   (power.energy_nj - window_power.energy_nj) /
+                                       elapsed / 1000);
+        }
+        if (power.time > window_power.time) {
+            g_string_append_printf(
+                line, " fast_cores=%.0f%% wakeups=%.0f/s idle_wakeups=%.0f/s",
+                100.0 * (power.fast_time - window_power.fast_time) /
+                    (power.time - window_power.time),
+                (power.wakeups - window_power.wakeups) * 1e6 / elapsed,
+                (power.idle_wakeups - window_power.idle_wakeups) * 1e6 /
+                    elapsed);
         }
 
         qsort(names, num_names, sizeof(names[0]), compare_names);
@@ -201,5 +228,5 @@ void xemu_ios_cpu_stats_tick(void)
     memcpy(previous, current, num_current * sizeof(current[0]));
     num_previous = num_current;
     window_start = now;
-    window_energy = energy;
+    window_power = power;
 }
