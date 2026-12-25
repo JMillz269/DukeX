@@ -240,6 +240,17 @@ static void do_nothing(CPUState *cpu, run_on_cpu_data unused)
 void qemu_timer_notify_cb(void *opaque, QEMUClockType type)
 {
     if (!icount_enabled() || type != QEMU_CLOCK_VIRTUAL) {
+#ifdef CONFIG_IOS
+        /*
+         * The thread of the main loop looks up the next deadline before it
+         * waits, so it need not tell itself. Doing so cost a pass that does
+         * not wait after every timer that sets itself again: 1000 a second,
+         * as many as those that wait.
+         */
+        if (xemu_ios_runs_main_loop()) {
+            return;
+        }
+#endif
         qemu_notify_event();
         return;
     }

@@ -91,6 +91,11 @@ int qemu_init_main_loop(Error **errp);
  */
 void main_loop_wait(int nonblocking);
 
+#ifdef CONFIG_IOS
+/* Whether this is the thread that calls main_loop_wait() */
+bool xemu_ios_runs_main_loop(void);
+#endif
+
 /**
  * qemu_get_aio_context: Return the main loop's AioContext
  */

@@ -700,8 +700,20 @@ void main_loop_poll_remove_notifier(Notifier *notify)
     notifier_remove(notify);
 }
 
+#ifdef CONFIG_IOS
+static __thread bool runs_main_loop;
+
+bool xemu_ios_runs_main_loop(void)
+{
+    return runs_main_loop;
+}
+#endif
+
 void main_loop_wait(int nonblocking)
 {
+#ifdef CONFIG_IOS
+    runs_main_loop = true;
+#endif
     MainLoopPoll mlpoll = {
         .state = MAIN_LOOP_POLL_FILL,
         .timeout = UINT32_MAX,
