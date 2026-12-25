@@ -78,6 +78,7 @@ typedef struct PshState {
     bool depth_write;
     bool blend;
 
+    bool no_window_clip; /* The renderer takes care of it */
     bool window_clip_exclusive;
 
     bool smooth_shading;

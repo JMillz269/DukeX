@@ -623,6 +623,66 @@ static bool scissor_rect(PGRAPHState *pg, MtlDraw *out, unsigned int width,
     return true;
 }
 
+/*
+ * The guest limits draws to up to eight rectangles, or keeps them out of
+ * those. Games nearly always leave the rectangles open, but a pixel shader
+ * that tests them may discard pixels, so the GPU cannot rely on it to hide
+ * what is behind and shades that as well. Fold the rectangles into the
+ * scissor where that does the same. Returns false if the shader has to test
+ * them.
+ */
+static bool fold_window_clip(PGRAPHState *pg, MtlDraw *out)
+{
+    bool exclusive = pgraph_reg_r(pg, NV_PGRAPH_SETUPRASTER) &
+                     NV_PGRAPH_SETUPRASTER_WINDOWCLIPTYPE;
+    unsigned int right = out->scissor_x + out->scissor_width;
+    unsigned int bottom = out->scissor_y + out->scissor_height;
+    unsigned int x0 = 0, y0 = 0, x1 = 0, y1 = 0; /* All that they cover */
+
+    for (int i = 0; i < 8; i++) {
+        uint32_t x = pgraph_reg_r(pg, NV_PGRAPH_WINDOWCLIPX0 + i * 4);
+        uint32_t y = pgraph_reg_r(pg, NV_PGRAPH_WINDOWCLIPY0 + i * 4);
+        unsigned int left = GET_MASK(x, NV_PGRAPH_WINDOWCLIPX0_XMIN);
+        unsigned int top = GET_MASK(y, NV_PGRAPH_WINDOWCLIPY0_YMIN);
+        unsigned int end_x = GET_MASK(x, NV_PGRAPH_WINDOWCLIPX0_XMAX) + 1;
+        unsigned int end_y = GET_MASK(y, NV_PGRAPH_WINDOWCLIPY0_YMAX) + 1;
+
+        pgraph_apply_anti_aliasing_factor(pg, &left, &top);
+        pgraph_apply_anti_aliasing_factor(pg, &end_x, &end_y);
+        left = MAX(left, out->scissor_x);
+        top = MAX(top, out->scissor_y);
+        end_x = MIN(end_x, right);
+        end_y = MIN(end_y, bottom);
+        if (left >= end_x || top >= end_y) {
+            continue;
+        }
+        if (exclusive) {
+            return false;
+        }
+
+        if (x0 == x1 ||
+            (left <= x0 && top <= y0 && end_x >= x1 && end_y >= y1)) {
+            x0 = left;
+            y0 = top;
+            x1 = end_x;
+            y1 = end_y;
+        } else if (left < x0 || top < y0 || end_x > x1 || end_y > y1) {
+            return false;
+        }
+    }
+
+    if (!exclusive) {
+        if (x0 == x1) {
+            return false; /* Nothing is drawn: rare, so left to the shader */
+        }
+        out->scissor_x = x0;
+        out->scissor_y = y0;
+        out->scissor_width = x1 - x0;
+        out->scissor_height = y1 - y0;
+    }
+    return true;
+}
+
 typedef enum DrawResult {
     DRAW_DONE,
     DRAW_NOTHING,   /* Legitimately nothing to rasterize */
@@ -731,6 +791,10 @@ static DrawResult draw_current(NV2AState *d)
     }
     if (!scissor_rect(pg, &out, width, height)) {
         return DRAW_NOTHING;
+    }
+    pg->no_window_clip = fold_window_clip(pg, &out);
+    if (!pg->no_window_clip) {
+        pgraph_mtl_note(r, "window clip tested in the pixel shader");
     }
     /*
      * The other way around: a draw without color writes, into the depth

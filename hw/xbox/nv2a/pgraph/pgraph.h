@@ -272,6 +272,7 @@ typedef struct PGRAPHState {
     bool surface_scale_halved; /* The scale is half the factor (1.5x: 3) */
     uint8_t *scale_buf;
     bool zeta_holds_w; /* Of the draw's depth buffer: see pgraph_glsl_w_depth */
+    bool no_window_clip; /* The renderer applies it to the draw itself */
 
     const PGRAPHRenderer *renderer;
     union {

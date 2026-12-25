@@ -76,7 +76,8 @@ bool pgraph_glsl_check_shader_state_dirty(PGRAPHState *pg,
         pg->primitive_mode != state->geom.primitive_mode ||
         pg->surface_scale_factor != state->vsh.surface_scale_factor ||
         pg->surface_shape.zeta_format != state->psh.surface_zeta_format ||
-        pgraph_glsl_w_depth(pg) != state->vsh.w_depth) {
+        pgraph_glsl_w_depth(pg) != state->vsh.w_depth ||
+        pg->no_window_clip != state->psh.no_window_clip) {
         return true;
     }
 

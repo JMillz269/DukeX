@@ -103,8 +103,10 @@ static inline bool point_sprite_mode_enabled(PGRAPHState *pg)
 
 void pgraph_glsl_set_psh_state(PGRAPHState *pg, PshState *state)
 {
-    state->window_clip_exclusive = pgraph_reg_r(pg, NV_PGRAPH_SETUPRASTER) &
-                                   NV_PGRAPH_SETUPRASTER_WINDOWCLIPTYPE;
+    state->no_window_clip = pg->no_window_clip;
+    state->window_clip_exclusive =
+        !pg->no_window_clip && (pgraph_reg_r(pg, NV_PGRAPH_SETUPRASTER) &
+                                NV_PGRAPH_SETUPRASTER_WINDOWCLIPTYPE);
     state->combiner_control = pgraph_reg_r(pg, NV_PGRAPH_COMBINECTL);
     state->light_two_side =
         GET_MASK(pgraph_reg_r(pg, NV_PGRAPH_SETUPRASTER),
@@ -1206,29 +1208,32 @@ static MString* psh_convert(struct PixelShader *ps)
         );
 
     MString *clip = mstring_new();
-    mstring_append_fmt(clip, "/*  Window-clip (%slusive) */\n",
-                       ps->state->window_clip_exclusive ? "Exc" : "Inc");
-    if (!ps->state->window_clip_exclusive) {
-        mstring_append(clip, "bool clipContained = false;\n");
-    }
-    mstring_append(clip, "vec2 coord = gl_FragCoord.xy - 0.5;\n"
-                         "for (int i = 0; i < 8; i++) {\n"
-                         "  bool outside = any(bvec4(\n"
-                         "      lessThan(coord, vec2(clipRegion[i].xy)),\n"
-                         "      greaterThanEqual(coord, vec2(clipRegion[i].zw))));\n"
-                         "  if (!outside) {\n");
-    if (ps->state->window_clip_exclusive) {
-        mstring_append(clip, "    discard;\n");
-    } else {
-        mstring_append(clip, "    clipContained = true;\n"
-                             "    break;\n");
-    }
-    mstring_append(clip, "  }\n"
-                         "}\n");
-    if (!ps->state->window_clip_exclusive) {
-        mstring_append(clip, "if (!clipContained) {\n"
-                             "  discard;\n"
+    if (!ps->state->no_window_clip) {
+        mstring_append_fmt(clip, "/*  Window-clip (%slusive) */\n",
+                           ps->state->window_clip_exclusive ? "Exc" : "Inc");
+        if (!ps->state->window_clip_exclusive) {
+            mstring_append(clip, "bool clipContained = false;\n");
+        }
+        mstring_append(
+            clip, "vec2 coord = gl_FragCoord.xy - 0.5;\n"
+                  "for (int i = 0; i < 8; i++) {\n"
+                  "  bool outside = any(bvec4(\n"
+                  "      lessThan(coord, vec2(clipRegion[i].xy)),\n"
+                  "      greaterThanEqual(coord, vec2(clipRegion[i].zw))));\n"
+                  "  if (!outside) {\n");
+        if (ps->state->window_clip_exclusive) {
+            mstring_append(clip, "    discard;\n");
+        } else {
+            mstring_append(clip, "    clipContained = true;\n"
+                                 "    break;\n");
+        }
+        mstring_append(clip, "  }\n"
                              "}\n");
+        if (!ps->state->window_clip_exclusive) {
+            mstring_append(clip, "if (!clipContained) {\n"
+                                 "  discard;\n"
+                                 "}\n");
+        }
     }
 
     /*
