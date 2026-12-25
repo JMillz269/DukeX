@@ -1027,6 +1027,9 @@ typedef struct DC {
     bool fp_regs; /* registers are in d8-d15 behind the start */
     FpState fp; /* at this point */
     FpState fp_at[MAX_INSNS]; /* in the first copy, before each instruction */
+
+    /* For tcg_ctx: its own is only as large as the last block of TCG needed */
+    uint64_t insn_data[MAX_INSNS * INSN_START_WORDS];
 } DC;
 
 static DC dc_state;
@@ -4329,6 +4332,7 @@ int ios_direct_translate(CPUState *cs, TranslationBlock *tb, vaddr pc,
     if ((char *)c->p - (char *)p0 > MAX_BLOCK) {
         return 0;
     }
+    tcg_ctx->gen_insn_data = c->insn_data;
     for (int k = 0; k < c->n; k++) {
         tcg_ctx->gen_insn_data[k * INSN_START_WORDS] = c->in[k].pc;
         /* env->cc_op is right whenever something looks */
