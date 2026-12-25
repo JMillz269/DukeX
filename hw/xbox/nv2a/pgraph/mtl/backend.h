@@ -219,7 +219,8 @@ MtlSampler *mtl_sampler_create(MtlBackend *backend,
 void mtl_sampler_destroy(MtlSampler *sampler);
 
 #define MTL_NUM_ATTRIBUTES 16
-#define MTL_NUM_TEXTURE_SLOTS 4
+/* The last four hold a stage's second sampler: see PshState.blend_border */
+#define MTL_NUM_TEXTURE_SLOTS 8
 #define MTL_VERTEX_UNIFORM_INDEX 16
 #define MTL_FRAGMENT_UNIFORM_INDEX 0
 #define MTL_FIRST_TEXTURE_INDEX 1

@@ -204,6 +204,68 @@ void pgraph_mtl_find_signed_textures(PGRAPHState *pg)
     }
 }
 
+static bool samples_border(PGRAPHState *pg, int i, unsigned int dimensionality)
+{
+    uint32_t address = pgraph_reg_r(pg, NV_PGRAPH_TEXADDRESS0 + i * 4);
+
+    return GET_MASK(address, NV_PGRAPH_TEXADDRESS0_ADDRU) ==
+               NV_PGRAPH_TEXADDRESS0_ADDRU_BORDER ||
+           GET_MASK(address, NV_PGRAPH_TEXADDRESS0_ADDRV) ==
+               NV_PGRAPH_TEXADDRESS0_ADDRU_BORDER ||
+           (dimensionality > 2 &&
+            GET_MASK(address, NV_PGRAPH_TEXADDRESS0_ADDRP) ==
+                NV_PGRAPH_TEXADDRESS0_ADDRU_BORDER);
+}
+
+/* Metal offers only the first three border colors */
+enum { BORDER_TRANSPARENT, BORDER_BLACK, BORDER_WHITE, BORDER_OTHER };
+
+static int border_color(PGRAPHState *pg, int i)
+{
+    float c[4];
+
+    pgraph_glsl_get_border_color(pg, i, c);
+    if (c[0] == c[1] && c[1] == c[2]) {
+        if (c[0] == 0.0f && c[3] == 0.0f) {
+            return BORDER_TRANSPARENT;
+        }
+        if (c[0] == 0.0f && c[3] == 1.0f) {
+            return BORDER_BLACK;
+        }
+        if (c[0] == 1.0f && c[3] == 1.0f) {
+            return BORDER_WHITE;
+        }
+    }
+    return BORDER_OTHER;
+}
+
+/*
+ * Other colors used to become white: the area around the pulse of Halo's
+ * motion tracker lit up, a rectangle around a round image.
+ */
+void pgraph_mtl_find_border_colors(PGRAPHState *pg)
+{
+    for (int i = 0; i < NV2A_MAX_TEXTURES; i++) {
+        uint32_t format = pgraph_reg_r(pg, NV_PGRAPH_TEXFMT0 + i * 4);
+        unsigned int color_format = GET_MASK(format, NV_PGRAPH_TEXFMT0_COLOR);
+        unsigned int dimensionality =
+            GET_MASK(format, NV_PGRAPH_TEXFMT0_DIMENSIONALITY);
+
+        /* Depth is compared in the shader, and cube maps have no border */
+        pg->blend_border[i] =
+            samples_border(pg, i, dimensionality) &&
+            pgraph_is_texture_stage_active(pg, i) &&
+            pgraph_is_texture_enabled(pg, i) &&
+            GET_MASK(format, NV_PGRAPH_TEXFMT0_BORDER_SOURCE) ==
+                NV_PGRAPH_TEXFMT0_BORDER_SOURCE_COLOR &&
+            !GET_MASK(format, NV_PGRAPH_TEXFMT0_CUBEMAPENABLE) &&
+            color_format < ARRAY_SIZE(formats) &&
+            formats[color_format].format != MTL_TEX_R32_UINT &&
+            !kelvin_color_format_info_map[color_format].depth &&
+            border_color(pg, i) == BORDER_OTHER;
+    }
+}
+
 /* Flip the sign bit of some components of 8-bit pixels */
 static void flip_signs(uint8_t *pixels, MtlTexFormat format, unsigned int flip,
                        size_t size)
@@ -1072,14 +1134,17 @@ static void look_up(NV2AState *d, int i, MtlTextureSlot *slot)
     }
 }
 
-/* Register encodings: 1 wrap, 2 mirror, 3 clamp to edge, 4 border, 5 clamp */
-static MtlSampler *sampler_for(PGRAPHState *pg, int i, const TextureShape *s)
+/*
+ * Register encodings: 1 wrap, 2 mirror, 3 clamp to edge, 4 border, 5 clamp.
+ * border is one of the colors Metal has.
+ */
+static MtlSampler *sampler_for(PGRAPHState *pg, int i, const TextureShape *s,
+                               int border)
 {
     PGRAPHMtlState *r = pg->mtl_renderer_state;
     uint32_t filter = pgraph_reg_r(pg, NV_PGRAPH_TEXFILTER0 + i * 4);
     uint32_t address = pgraph_reg_r(pg, NV_PGRAPH_TEXADDRESS0 + i * 4);
     uint32_t control = pgraph_reg_r(pg, NV_PGRAPH_TEXCTL0_0 + i * 4);
-    uint32_t border = pgraph_reg_r(pg, NV_PGRAPH_BORDERCOLOR0 + i * 4);
     bool linear = kelvin_color_format_info_map[s->color_format].linear;
     bool integer = formats[s->color_format].format == MTL_TEX_R32_UINT;
 
@@ -1106,9 +1171,7 @@ static MtlSampler *sampler_for(PGRAPHState *pg, int i, const TextureShape *s)
                          GET_MASK(address, NV_PGRAPH_TEXADDRESS0_ADDRP) : 3;
     desc.anisotropy = MIN(
         1u << GET_MASK(control, NV_PGRAPH_TEXCTL0_0_MAX_ANISOTROPY), 16u);
-    /* Metal offers only these three border colors */
-    desc.border = integer || border == 0x00000000 ? 0 :
-                  border == 0xff000000 ? 1 : 2;
+    desc.border = integer ? BORDER_TRANSPARENT : border;
 
     MtlSampler *sampler = g_hash_table_lookup(r->samplers, &desc);
     if (!sampler) {
@@ -1273,6 +1336,7 @@ void pgraph_mtl_bind_textures(NV2AState *d, const MtlProgram *program,
 {
     PGRAPHState *pg = &d->pgraph;
     PGRAPHMtlState *r = pg->mtl_renderer_state;
+    const bool *blend_border = program->state.psh.blend_border;
     bool used[NV2A_MAX_TEXTURES];
 
     /*
@@ -1282,6 +1346,10 @@ void pgraph_mtl_bind_textures(NV2AState *d, const MtlProgram *program,
     for (int i = 0; i < NV2A_MAX_TEXTURES; i++) {
         MtlTextureSlot *slot = &r->texture_slots[i];
 
+        if (blend_border[i]) {
+            draw->samplers[NV2A_MAX_TEXTURES + i] =
+                program->psh->layout.samplers[i];
+        }
         used[i] = program->psh->layout.samplers[i] != MTL_SAMPLER_NONE &&
                   pgraph_is_texture_enabled(pg, i);
         if (!used[i] || !slot_stale(pg, slot, i)) {
@@ -1311,10 +1379,19 @@ void pgraph_mtl_bind_textures(NV2AState *d, const MtlProgram *program,
             slot->depth ? depth_texture(d, slot) :
             slot->surface ? surface_texture(d, slot, target) :
                             entry_texture(d, slot);
-        MtlSampler *sampler = sampler_for(pg, i, &slot->shape);
+        int border = !samples_border(pg, i, slot->shape.dimensionality) ||
+                             blend_border[i] ?
+                         BORDER_TRANSPARENT :
+                         MIN(border_color(pg, i), BORDER_WHITE);
+        MtlSampler *sampler = sampler_for(pg, i, &slot->shape, border);
         if (texture && sampler) {
             draw->textures[i] = texture;
             draw->texture_samplers[i] = sampler;
+        }
+        if (blend_border[i]) {
+            draw->textures[NV2A_MAX_TEXTURES + i] = texture;
+            draw->texture_samplers[NV2A_MAX_TEXTURES + i] =
+                sampler_for(pg, i, &slot->shape, BORDER_WHITE);
         }
     }
 }

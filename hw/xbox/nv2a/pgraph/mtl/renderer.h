@@ -473,6 +473,8 @@ void pgraph_mtl_finalize_textures(PGRAPHState *pg);
 void pgraph_mtl_expire_textures(NV2AState *d);
 /* Fill in pg->offset_tex. Before pgraph_mtl_get_program(). */
 void pgraph_mtl_find_signed_textures(PGRAPHState *pg);
+/* Fill in pg->blend_border. After pgraph_mtl_find_signed_textures(). */
+void pgraph_mtl_find_border_colors(PGRAPHState *pg);
 void pgraph_mtl_bind_textures(NV2AState *d, const MtlProgram *program,
                               const MtlSurface *target, MtlDraw *draw);
 

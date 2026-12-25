@@ -157,8 +157,11 @@ static bool reflect_samplers(spvc_compiler compiler, spvc_resources resources,
         int slot = (int)spvc_compiler_get_decoration(compiler, images[i].id,
                                                      SpvDecorationBinding) -
                    tex_binding;
-        if (slot < 0 || slot >= MTL_NUM_TEXTURES) {
+        if (slot < 0 || slot >= 2 * MTL_NUM_TEXTURES) {
             return false;
+        }
+        if (slot >= MTL_NUM_TEXTURES) {
+            continue; /* As the first sampler: see PshState.blend_border */
         }
 
         spvc_type type =
@@ -360,7 +363,11 @@ char *pgraph_mtl_gen_psh_msl(const PshState *state, GenPshGlslOptions opts,
     mstring_unref(code);
 
     QEMU_BUILD_BUG_ON(PshUniform__COUNT > MTL_MAX_UNIFORMS);
-    msl_layout(PshUniformInfo, PshUniform__COUNT, 0, layout);
+    uint32_t skip = 0;
+    if (!pgraph_glsl_psh_has_border_color(state)) {
+        skip |= 1u << PshUniform_borderColor;
+    }
+    msl_layout(PshUniformInfo, PshUniform__COUNT, skip, layout);
     for (int i = 0; i < MTL_NUM_TEXTURES; i++) {
         if (!samplers[i]) {
             continue;

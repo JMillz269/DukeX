@@ -210,6 +210,11 @@ void pgraph_mtl_trace_draw(NV2AState *d, const MtlProgram *program,
         g_string_append_printf(
             textures, " a%x%s f%08x", address & 0xffff, wrap ? " WRAP" : "",
             pgraph_reg_r(pg, NV_PGRAPH_TEXFILTER0 + i * 4));
+        if ((address & 0xf) == 4 || (address & 0xf00) == 0x400) {
+            g_string_append_printf(
+                textures, " b%08x",
+                pgraph_reg_r(pg, NV_PGRAPH_BORDERCOLOR0 + i * 4));
+        }
     }
 
     if (!listed) {

@@ -83,6 +83,7 @@ bool pgraph_glsl_check_shader_state_dirty(PGRAPHState *pg,
 
     for (int i = 0; i < 4; i++) {
         if (pg->offset_tex[i] != state->psh.offset_tex[i] ||
+            pg->blend_border[i] != state->psh.blend_border[i] ||
             pgraph_is_reg_dirty(pg, NV_PGRAPH_TEXCTL0_0 + i * 4) ||
             pgraph_is_reg_dirty(pg, NV_PGRAPH_TEXFILTER0 + i * 4) ||
             pgraph_is_reg_dirty(pg, NV_PGRAPH_TEXFMT0 + i * 4)) {

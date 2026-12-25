@@ -828,6 +828,7 @@ static DrawResult draw_current(NV2AState *d)
             d, control_0 & NV_PGRAPH_CONTROL_0_Z_PERSPECTIVE_ENABLE);
 
     pgraph_mtl_find_signed_textures(pg);
+    pgraph_mtl_find_border_colors(pg);
     MtlProgram *program = pgraph_mtl_get_program(pg);
     if (!pgraph_mtl_program_ready(program)) {
         return DRAW_WAITING;
@@ -883,7 +884,8 @@ static DrawResult draw_current(NV2AState *d)
                                 NV097_SET_SURFACE_FORMAT_ZETA_Z24S8 ?
                             "Z24S8" : "Z16");
     }
-    memcpy(out.samplers, program->psh->layout.samplers, sizeof(out.samplers));
+    memcpy(out.samplers, program->psh->layout.samplers,
+           sizeof(program->psh->layout.samplers));
 
     /* Everything that may wait for the GPU comes before the reservation */
     if (pg->zpass_pixel_count_enable && !pg->clearing && r->queries) {

@@ -59,6 +59,11 @@ typedef struct PshState {
     bool snorm_tex[4];
     uint8_t offset_tex[4]; /* Channels stored as value + 128: see PGRAPHState */
     uint8_t signed_tex[4]; /* Those of them that are read as signed */
+    /*
+     * Sampled twice, with a transparent black and with an opaque white border,
+     * to get any border color: see PGRAPHState
+     */
+    bool blend_border[4];
     bool compare_mode[4][4];
     bool alphakill[4];
     int colorkey_mode[4];
@@ -105,6 +110,7 @@ static inline uint8_t pgraph_glsl_signed_channels(uint32_t filter)
 
 #define PSH_UNIFORM_DECL_X(S, DECL) \
     DECL(S, alphaRef, int, 1)       \
+    DECL(S, borderColor, vec4, 4)   \
     DECL(S, bumpMat, mat2, 4)       \
     DECL(S, bumpOffset, float, 4)   \
     DECL(S, bumpScale, float, 4)    \
@@ -129,6 +135,7 @@ typedef struct GenPshGlslOptions {
     /* Filter linear shadow map lookups as the hardware does (2x2 PCF) */
     bool shadow_pcf;
     int ubo_binding;
+    /* The second sampler of a stage with blend_border: 4 after its first */
     int tex_binding;
     /*
      * Write Metal Shading Language, with the entry point "main0", in place of
@@ -142,6 +149,12 @@ typedef struct GenPshGlslOptions {
 
 /* Returns NULL if msl is asked for and the shader cannot be written in it */
 MString *pgraph_glsl_gen_psh(const PshState *state, GenPshGlslOptions opts);
+
+/* Whether the uniform borderColor is there: only if the shader uses it */
+bool pgraph_glsl_psh_has_border_color(const PshState *state);
+
+/* A stage's border color, in the form its texture is sampled in */
+void pgraph_glsl_get_border_color(PGRAPHState *pg, int i, float rgba[4]);
 
 void pgraph_glsl_set_psh_uniform_values(PGRAPHState *pg,
                                         const PshUniformLocs locs,

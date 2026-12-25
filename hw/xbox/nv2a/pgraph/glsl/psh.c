@@ -257,6 +257,7 @@ void pgraph_glsl_set_psh_state(PGRAPHState *pg, PshState *state)
         state->offset_tex[i] = pg->offset_tex[i];
         state->signed_tex[i] =
             pg->offset_tex[i] & pgraph_glsl_signed_channels(filter);
+        state->blend_border[i] = pg->blend_border[i];
         unsigned int min_filter = GET_MASK(filter, NV_PGRAPH_TEXFILTER0_MIN);
         if (f.depth) {
             unsigned int mag_filter =
@@ -908,6 +909,16 @@ static void apply_border_adjustment(const struct PixelShader *ps, MString *vars,
         var_name, var_name, i, ps->state->border_inv_real_size[i][0], ps->state->border_inv_real_size[i][1], ps->state->border_inv_real_size[i][2]);
 }
 
+/* What to pass to textureSize() for a stage */
+static char *psh_size_args(const struct PixelShader *ps, int i)
+{
+    if (!ps->state->blend_border[i]) {
+        return g_strdup_printf("texSamp%d", i);
+    }
+    return ps->opts.msl ? g_strdup_printf("texSamp%d_t, texSamp%d_s", i, i) :
+                          g_strdup_printf("texSamp%d_s", i);
+}
+
 static void apply_convolution_filter(const struct PixelShader *ps, MString *vars, int tex)
 {
     assert(ps->state->dim_tex[tex] == 2);
@@ -915,14 +926,15 @@ static void apply_convolution_filter(const struct PixelShader *ps, MString *vars
 
     g_autofree gchar *normalize_tex_coords = g_strdup_printf("norm%d", tex);
     const char *tex_remap = ps->state->rect_tex[tex] ? normalize_tex_coords : "";
+    g_autofree char *size_args = psh_size_args(ps, tex);
 
     mstring_append_fmt(vars,
         "vec4 t%d = vec4(0.0);\n"
         "for (int i = 0; i < 9; i++) {\n"
         "    vec3 texCoordDelta = vec3(convolution3x3[i], 0.0);\n"
-        "    texCoordDelta.xy /= vec2(textureSize(texSamp%d, 0));\n"
+        "    texCoordDelta.xy /= vec2(textureSize(%s, 0));\n"
         "    t%d += textureProj(texSamp%d, %s(pT%d.xyw) + texCoordDelta) * gaussian3x3[i];\n"
-        "}\n", tex, tex, tex, tex, tex_remap, tex);
+        "}\n", tex, size_args, tex, tex, tex_remap, tex);
 }
 
 static void define_colorkey_comparator(MString *preflight)
@@ -992,6 +1004,63 @@ static const char *const psh_msl_inputs[] = {
     "vtxT2", "vtxT3", "vtxPos0", "vtxPos1", "vtxPos2", "triMZ",
 };
 
+bool pgraph_glsl_psh_has_border_color(const PshState *state)
+{
+    return state->blend_border[0] || state->blend_border[1] ||
+           state->blend_border[2] || state->blend_border[3];
+}
+
+/* Left out unless used, so that other shaders stay the same */
+static bool psh_has_uniform(const struct PixelShader *ps, int uniform)
+{
+    return uniform != PshUniform_borderColor ||
+           pgraph_glsl_psh_has_border_color(ps->state);
+}
+
+/*
+ * Filtering is a weighted sum of texels, some of which can be the border.
+ * Sampled with a border of 0 and with one of 1, the difference is the weight
+ * of the border, whatever the filter: adding color times that gives the
+ * result for a border of any color. The macro texSampN holds the arguments up
+ * to the coordinates.
+ */
+static void psh_append_border_functions(const struct PixelShader *ps,
+                                        MString *out)
+{
+    static const struct {
+        int dim;
+        const char *name, *type, *coord;
+    } functions[] = {
+        { 2, "texture", "vec2", "c" },
+        { 3, "texture", "vec3", "c" },
+        { 2, "textureProj", "vec3", "c.xy / c.z" },
+        { 2, "textureProj", "vec4", "c.xy / c.w" },
+        { 3, "textureProj", "vec4", "c.xyz / c.w" },
+    };
+
+    for (int i = 0; i < ARRAY_SIZE(functions); i++) {
+        int dim = functions[i].dim;
+        const char *coord = functions[i].coord;
+        g_autofree char *args =
+            ps->opts.msl ?
+                g_strdup_printf("texture%dd<float> t, sampler s, sampler w",
+                                dim) :
+                g_strdup_printf("sampler%dD s, sampler%dD w", dim, dim);
+        const char *sample = ps->opts.msl ? "t.sample" : "texture";
+
+        /* MSL shaders define texture as psh_texture further down */
+        mstring_append_fmt(
+            out,
+            "vec4 %s%s(%s, vec4 color, %s c) {\n"
+            "    vec4 black = %s(s, %s);\n"
+            "    return black + color * (%s(w, %s) - black);\n"
+            "}\n",
+            ps->opts.msl && !strcmp(functions[i].name, "texture") ? "psh_" : "",
+            functions[i].name, args, functions[i].type, sample, coord, sample,
+            coord);
+    }
+}
+
 /* The uniforms, the inputs and the output of an MSL pixel shader */
 static void psh_append_msl_header(const struct PixelShader *ps, MString *out)
 {
@@ -1001,6 +1070,9 @@ static void psh_append_msl_header(const struct PixelShader *ps, MString *out)
     for (int i = 0; i < ARRAY_SIZE(PshUniformInfo); i++) {
         const UniformInfo *info = &PshUniformInfo[i];
         const char *type_str = uniform_element_type_to_str[info->type];
+        if (!psh_has_uniform(ps, i)) {
+            continue;
+        }
         if (info->count == 1) {
             mstring_append_fmt(out, "%s %s;\n", type_str, info->name);
         } else {
@@ -1010,8 +1082,10 @@ static void psh_append_msl_header(const struct PixelShader *ps, MString *out)
     }
     mstring_append(out, "};\n");
     for (int i = 0; i < ARRAY_SIZE(PshUniformInfo); i++) {
-        mstring_append_fmt(out, "#define %s psh_u.%s\n",
-                           PshUniformInfo[i].name, PshUniformInfo[i].name);
+        if (psh_has_uniform(ps, i)) {
+            mstring_append_fmt(out, "#define %s psh_u.%s\n",
+                               PshUniformInfo[i].name, PshUniformInfo[i].name);
+        }
     }
 
     /* Matched to the vertex shader's outputs by location */
@@ -1076,6 +1150,9 @@ static MString* psh_convert(struct PixelShader *ps)
         for (int i = 0; i < ARRAY_SIZE(PshUniformInfo); i++) {
             const UniformInfo *info = &PshUniformInfo[i];
             const char *type_str = uniform_element_type_to_str[info->type];
+            if (!psh_has_uniform(ps, i)) {
+                continue;
+            }
             if (info->count == 1) {
                 mstring_append_fmt(preflight, "%s%s %s;\n", u, type_str,
                                    info->name);
@@ -1177,6 +1254,10 @@ static MString* psh_convert(struct PixelShader *ps)
             "    x *= 255.0;\n"
             "    return max(x >= 128.0 ? x - 256.0 : x, -127.0) / 127.0;\n"
             "}\n");
+    }
+
+    if (pgraph_glsl_psh_has_border_color(ps->state)) {
+        psh_append_border_functions(ps, preflight);
     }
 
     mstring_append(preflight, ps->opts.msl ? psh_msl_tables : psh_glsl_tables);
@@ -1686,6 +1767,8 @@ static MString* psh_convert(struct PixelShader *ps)
         }
 
         if (sampler_type != NULL) {
+            bool blend_border = ps->state->blend_border[i];
+
             if (ps->opts.msl) {
                 int index = ps->opts.tex_binding + i;
                 const char *texture_type =
@@ -1698,9 +1781,20 @@ static MString* psh_convert(struct PixelShader *ps)
                                    ",\n    %s texSamp%d_t [[texture(%d)]]"
                                    ",\n    sampler texSamp%d_s [[sampler(%d)]]",
                                    texture_type, i, index, i, index);
-                mstring_append_fmt(
-                    preflight, "#define texSamp%d texSamp%d_t, texSamp%d_s\n",
-                    i, i, i);
+                if (blend_border) {
+                    mstring_append_fmt(
+                        ps->msl_params,
+                        ",\n    sampler texSamp%d_w [[sampler(%d)]]", i,
+                        index + 4);
+                }
+                mstring_append_fmt(preflight,
+                                   "#define texSamp%d texSamp%d_t, texSamp%d_s",
+                                   i, i, i);
+                if (blend_border) {
+                    mstring_append_fmt(preflight,
+                                       ", texSamp%d_w, borderColor[%d]", i, i);
+                }
+                mstring_append(preflight, "\n");
                 if (ps->opts.msl_sampler_types) {
                     ps->opts.msl_sampler_types[i] = sampler_type;
                 }
@@ -1709,8 +1803,20 @@ static MString* psh_convert(struct PixelShader *ps)
                     mstring_append_fmt(preflight, "layout(binding = %d) ",
                                        ps->opts.tex_binding + i);
                 }
-                mstring_append_fmt(preflight, "uniform %s texSamp%d;\n",
-                                   sampler_type, i);
+                mstring_append_fmt(preflight, "uniform %s texSamp%d%s;\n",
+                                   sampler_type, i, blend_border ? "_s" : "");
+                if (blend_border) {
+                    if (ps->opts.vulkan) {
+                        mstring_append_fmt(preflight, "layout(binding = %d) ",
+                                           ps->opts.tex_binding + 4 + i);
+                    }
+                    mstring_append_fmt(
+                        preflight,
+                        "uniform %s texSamp%d_w;\n"
+                        "#define texSamp%d texSamp%d_s, texSamp%d_w, "
+                        "borderColor[%d]\n",
+                        sampler_type, i, i, i, i, i);
+                }
             }
 
             /*
@@ -1778,17 +1884,18 @@ static MString* psh_convert(struct PixelShader *ps)
                 mstring_append(vars, "}\n");
             }
 
+            g_autofree char *size_args = psh_size_args(ps, i);
             if (ps->state->rect_tex[i] && ps->opts.msl) {
                 mstring_append_fmt(
                     preflight,
-                    "#define norm%d(c) psh_norm(c, texSamp%d, texScale[%d])\n",
-                    i, i, i);
+                    "#define norm%d(c) psh_norm(c, %s, texScale[%d])\n", i,
+                    size_args, i);
             } else if (ps->state->rect_tex[i]) {
                 mstring_append_fmt(preflight,
                 "vec2 norm%d(vec2 coord) {\n"
-                "    return coord / (textureSize(texSamp%d, 0) / texScale[%d]);\n"
+                "    return coord / (textureSize(%s, 0) / texScale[%d]);\n"
                 "}\n",
-                i, i, i);
+                i, size_args, i);
                 mstring_append_fmt(preflight,
                 "vec3 norm%d(vec3 coord) {\n"
                 "    return vec3(norm%d(coord.xy), coord.z);\n"
@@ -2021,6 +2128,22 @@ MString *pgraph_glsl_gen_psh(const PshState *state, GenPshGlslOptions opts)
     return psh_convert(&ps);
 }
 
+void pgraph_glsl_get_border_color(PGRAPHState *pg, int i, float rgba[4])
+{
+    uint32_t argb = pgraph_reg_r(pg, NV_PGRAPH_BORDERCOLOR0 + i * 4);
+    unsigned int color_format = GET_MASK(
+        pgraph_reg_r(pg, NV_PGRAPH_TEXFMT0 + i * 4), NV_PGRAPH_TEXFMT0_COLOR);
+    static const uint32_t sign_bits[4] = { 0x00800000, 0x00008000, 0x00000080,
+                                           0x80000000 };
+
+    for (int c = 0; c < 4; c++) {
+        if (pg->offset_tex[i] & (1 << c)) {
+            argb ^= sign_bits[c];
+        }
+    }
+    pgraph_texture_border_color_to_rgba_float(color_format, argb, rgba);
+}
+
 void pgraph_glsl_set_psh_uniform_values(PGRAPHState *pg,
                                         const PshUniformLocs locs,
                                         PshUniformValues *values)
@@ -2061,6 +2184,12 @@ void pgraph_glsl_set_psh_uniform_values(PGRAPHState *pg,
        for (int i = 0; i < NV2A_MAX_TEXTURES; i++) {
             values->colorKeyMask[i] =
                 get_color_key_mask_for_texture(pg, i);
+        }
+    }
+
+    if (locs[PshUniform_borderColor] != -1) {
+        for (int i = 0; i < NV2A_MAX_TEXTURES; i++) {
+            pgraph_glsl_get_border_color(pg, i, values->borderColor[i]);
         }
     }
 

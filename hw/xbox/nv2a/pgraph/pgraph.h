@@ -279,6 +279,11 @@ typedef struct PGRAPHState {
      * two's complement in memory, where -1 and 0 are the furthest apart.
      */
     uint8_t offset_tex[4];
+    /*
+     * Stages whose border color the renderer cannot give to a sampler: the
+     * pixel shader blends it in (PshState.blend_border)
+     */
+    bool blend_border[4];
 
     const PGRAPHRenderer *renderer;
     union {
