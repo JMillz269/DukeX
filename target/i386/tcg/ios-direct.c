@@ -17,7 +17,7 @@
  *   w20-w27  EAX ECX EDX EBX ESP EBP ESI EDI
  *   w9-w11   cc_dst, cc_src, cc_op
  *   x12      page map for writes, x15 lookup cache
- *   d8-d15   fpregs[0] to [7], see below
+ *   d8-d15   fpregs[0] to [7], see below; v16-v31 XMM and MMX registers
  *   x13 x14  host addresses of the shared checks
  *   others   temporary; x16 x17 x30 also in the shared code
  *
@@ -29,6 +29,13 @@
  * code always has two copies. In the first one, changes to fpstt and fptags[]
  * are only stored at the end, or on the way to the second one. The address of
  * the last x87 instruction and its operand (FIP, FDP) are not kept.
+ *
+ * SSE and MMX: v16-v23 are XMM0 to 7 and v24-v31 are MM0 to 7, loaded from env
+ * when a block first needs one. Such a block has two copies as well. The first
+ * one stores what it changed at the end, or on the way to the second one, which
+ * loads and stores around each instruction: its calls to C change v16-v31. Math
+ * is as in TCG's code (gen_hard_sse); no instruction here sets flags in MXCSR.
+ * MMX needs the x87 registers in env, so a block has x87 math or MMX, not both.
  *
  * Whatever can fault or look at the guest goes through shared code that stores
  * the registers to env first. An instruction changes guest state only after
@@ -101,6 +108,8 @@ enum {
     K_FWAIT,
     K_FNSTSW,
     K_FP,
+    K_VEC,
+    K_COMIS,
     K_STR,
     K_REP,
     /* The rest end the block */
@@ -143,6 +152,49 @@ enum {
     F_COS,
 };
 
+/*
+ * K_VEC. d and s are the registers vd and vs, and s may be memory. "low" is
+ * what an instruction for one float changes of its register.
+ */
+enum {
+    V_LOAD, /* d = memory, the rest 0 */
+    V_STORE, /* memory = the lowest part of s */
+    V_STOREH, /* memory = upper half of s */
+    V_MOV,
+    V_MOVLOW, /* low d = low s */
+    V_LOADL, /* lower half of d = memory */
+    V_LOADH,
+    V_MOVHL, /* lower half of d = upper half of s */
+    V_MOVLH,
+    V_OP3, /* d = d neon s */
+    V_OP3R, /* d = s neon d */
+    V_ZERO,
+    V_SQRT,
+    V_RCP,
+    V_RSQRT,
+    V_MIN,
+    V_MAX,
+    V_CMP,
+    V_SHUFPS,
+    V_PSHUFW,
+    V_PACK,
+    V_MULH,
+    V_MADD,
+    V_SAD,
+    V_SHIFTI, /* d = d neon (by an immediate) */
+    V_SHIFTR, /* d = d neon (by s) */
+    V_FROMGEN, /* d = general register */
+    V_TOGEN,
+    V_MOVMSKPS,
+    V_PMOVMSKB,
+    V_PINSRW,
+    V_PEXTRW,
+    V_CVTSI2SS,
+    V_CVTSS2SI,
+    V_CVTPI2PS,
+    V_CVTPS2PI,
+};
+
 /* Flags as the liveness pass sees them: carry, and all others */
 #define FC 1
 #define FO 2
@@ -168,6 +220,15 @@ typedef struct Insn {
     bool isint; /* the memory operand is an integer */
     uint32_t imm, target;
     Mem m;
+    /* K_VEC and K_COMIS; sz can also be 4 = 128 bits */
+    uint32_t neon; /* the instruction, without registers */
+    uint8_t vd, vs; /* XMM0 is 0, MM0 is 8 */
+    bool low; /* only the lowest float */
+    bool trunc; /* conversion: towards 0 */
+    bool aligned; /* the address has to be */
+    bool nt; /* store that need not wait for earlier ones */
+    bool xmm, mmx; /* works on these */
+    bool rounds;
     /* From the liveness pass */
     uint8_t live; /* flags read after it, other than through NZCV */
     bool fused; /* takes its condition from NZCV */
@@ -415,11 +476,355 @@ static bool decode_fp(Reader *r, Insn *i, int b)
     return false;
 }
 
-static bool decode_0f(Reader *r, Insn *i, int osz)
+/* A right operand @i->vs or memory of @msz; returns the other register field */
+static int modrm_vec(Reader *r, Insn *i, bool mmx, int msz)
+{
+    uint8_t reg = 0;
+    int x = modrm(r, i, &i->s, &reg);
+
+    i->vs = reg + (mmx ? 8 : 0);
+    i->sz = msz;
+    if (i->s == O_REG) {
+        i->s = O_NONE;
+    }
+    if (mmx) {
+        i->mmx = true;
+    } else {
+        i->xmm = true;
+    }
+    return x;
+}
+
+/* For those that write to memory, or the register there */
+static void to_mem(Insn *i, int from)
+{
+    if (i->s == O_MEM) {
+        i->s = O_NONE;
+        i->d = O_MEM;
+    } else {
+        i->vd = i->vs;
+    }
+    i->vs = from;
+}
+
+/* d = d neon s, on MMX registers; 0 if @op is not that simple */
+static uint32_t mmx_op3(int op)
+{
+    static const uint32_t neon[256] = {
+        [0x60] = 0x0e003800, [0x61] = 0x0e403800,
+        [0x62] = 0x0e803800, /* zip1 */
+        [0x64] = 0x0e203400, [0x65] = 0x0e603400,
+        [0x66] = 0x0ea03400, /* cmgt */
+        [0x68] = 0x0e007800, [0x69] = 0x0e407800,
+        [0x6a] = 0x0e807800, /* zip2 */
+        [0x74] = 0x2e208c00, [0x75] = 0x2e608c00,
+        [0x76] = 0x2ea08c00, /* cmeq */
+        [0xd5] = 0x0e609c00, /* mul */
+        [0xd8] = 0x2e202c00, [0xd9] = 0x2e602c00, /* uqsub */
+        [0xda] = 0x2e206c00, /* umin */
+        [0xdb] = 0x0e201c00, /* and */
+        [0xdc] = 0x2e200c00, [0xdd] = 0x2e600c00, /* uqadd */
+        [0xde] = 0x2e206400, /* umax */
+        [0xe0] = 0x2e201400, [0xe3] = 0x2e601400, /* urhadd */
+        [0xe8] = 0x0e202c00, [0xe9] = 0x0e602c00, /* sqsub */
+        [0xea] = 0x0e606c00, /* smin */
+        [0xeb] = 0x0ea01c00, /* orr */
+        [0xec] = 0x0e200c00, [0xed] = 0x0e600c00, /* sqadd */
+        [0xee] = 0x0e606400, /* smax */
+        [0xef] = 0x2e201c00, /* eor */
+        [0xf8] = 0x2e208400, [0xf9] = 0x2e608400,
+        [0xfa] = 0x2ea08400, /* sub */
+        [0xfc] = 0x0e208400, [0xfd] = 0x0e608400,
+        [0xfe] = 0x0ea08400, /* add */
+    };
+
+    return neon[op];
+}
+
+/* 0x71 to 0x73: shifts by an immediate. Too far is 0, or all sign bits. */
+static bool decode_shift(Reader *r, Insn *i, int op)
+{
+    int width = op == 0x71 ? 16 : op == 0x72 ? 32 : 64;
+    int x = modrm_vec(r, i, true, 3), n = rd8(r);
+
+    i->vd = i->vs;
+    i->op = V_SHIFTI;
+    if (i->s == O_MEM || (x != 2 && x != 6 && (x != 4 || width == 64))) {
+        return false;
+    }
+    if (x == 4) {
+        n = MIN(n, width - 1);
+    } else if (n >= width) {
+        i->op = V_ZERO;
+        return true;
+    }
+    if (!n) {
+        i->op = V_MOV;
+    }
+    /* shl, ushr, sshr; the ones for 64 bits are for scalars */
+    i->neon = x == 6 ? 0x0f005400 : x == 2 ? 0x2f000400 : 0x0f000400;
+    if (width == 64) {
+        i->neon |= 0x50000000;
+    }
+    i->neon |= (x == 6 ? width + n : 2 * width - n) << 16;
+    return true;
+}
+
+/* SSE and MMX as the Pentium III has them. @rep: prefix f3 */
+static bool decode_vec(Reader *r, Insn *i, int op, bool rep)
+{
+    static const uint32_t math[16] = {
+        [0x8] = 0x4e20d400, /* fadd */
+        [0x9] = 0x6e20dc00, /* fmul */
+        [0xc] = 0x4ea0d400, /* fsub */
+        [0xe] = 0x6e20fc00, /* fdiv */
+    };
+    uint8_t type, reg;
+    int x;
+
+    i->kind = K_VEC;
+    if (rep && op != 0x10 && op != 0x11 && op != 0x2a && op != 0x2c &&
+        op != 0x2d && (op < 0x51 || op > 0x53) && (op < 0x58 || op > 0x5f) &&
+        op != 0xc2) {
+        return false;
+    }
+    if (mmx_op3(op)) {
+        i->op = V_OP3;
+        i->neon = mmx_op3(op);
+        /* The lower half is all that punpckl needs */
+        i->vd = modrm_vec(r, i, true, op >= 0x60 && op <= 0x62 ? 2 : 3) + 8;
+        if (op == 0xef && i->s != O_MEM && i->vd == i->vs) {
+            i->op = V_ZERO;
+        }
+        return true;
+    }
+
+    switch (op) {
+    case 0x10: /* movups, movss */
+    case 0x28: /* movaps */
+        i->vd = modrm_vec(r, i, false, rep ? 2 : 4);
+        i->op = i->s == O_MEM ? V_LOAD : rep ? V_MOVLOW : V_MOV;
+        i->aligned = op == 0x28;
+        return true;
+    case 0x11:
+    case 0x29:
+    case 0x2b: /* movntps */
+        to_mem(i, modrm_vec(r, i, false, rep ? 2 : 4));
+        i->op = i->d == O_MEM ? V_STORE : rep ? V_MOVLOW : V_MOV;
+        i->aligned = op != 0x11;
+        i->nt = op == 0x2b;
+        return i->d == O_MEM || op != 0x2b;
+    case 0x12: /* movlps, movhlps */
+    case 0x16: /* movhps, movlhps */
+        i->vd = modrm_vec(r, i, false, 3);
+        i->op = op == 0x12 ? (i->s == O_MEM ? V_LOADL : V_MOVHL) :
+                             (i->s == O_MEM ? V_LOADH : V_MOVLH);
+        return true;
+    case 0x13:
+    case 0x17:
+        to_mem(i, modrm_vec(r, i, false, 3));
+        i->op = op == 0x13 ? V_STORE : V_STOREH;
+        return i->d == O_MEM;
+    case 0x14: /* unpcklps */
+    case 0x15: /* unpckhps */
+        i->op = V_OP3;
+        i->neon = op == 0x14 ? 0x4e803800 : 0x4e807800; /* zip1, zip2 */
+        break;
+    case 0x2a: /* cvtsi2ss, cvtpi2ps */
+        i->rounds = true;
+        if (rep) {
+            i->op = V_CVTSI2SS;
+            i->vd = modrm(r, i, &i->s, &i->sr);
+            i->sz = 2;
+        } else {
+            i->op = V_CVTPI2PS;
+            i->vd = modrm_vec(r, i, true, 3);
+        }
+        i->xmm = true;
+        return true;
+    case 0x2c: /* cvttss2si, cvttps2pi */
+    case 0x2d: /* cvtss2si, cvtps2pi */
+        i->trunc = op == 0x2c;
+        i->rounds = !i->trunc;
+        x = modrm_vec(r, i, false, rep ? 2 : 3);
+        if (rep) {
+            i->op = V_CVTSS2SI;
+            i->d = O_REG;
+            i->dr = x;
+        } else {
+            i->op = V_CVTPS2PI;
+            i->vd = x + 8;
+            i->mmx = true;
+        }
+        return true;
+    case 0x2e: /* ucomiss */
+    case 0x2f: /* comiss */
+        i->kind = K_COMIS;
+        i->vd = modrm_vec(r, i, false, 2);
+        return true;
+    case 0x50:
+        i->op = V_MOVMSKPS;
+        i->d = O_REG;
+        i->dr = modrm_vec(r, i, false, 2);
+        return i->s != O_MEM;
+    case 0x51:
+    case 0x52:
+    case 0x53:
+        i->op = op == 0x51 ? V_SQRT : op == 0x52 ? V_RSQRT : V_RCP;
+        i->rounds = true;
+        break;
+    case 0x54: /* andps */
+    case 0x55: /* andnps */
+    case 0x56: /* orps */
+    case 0x57: /* xorps */
+        i->op = op == 0x55 ? V_OP3R : V_OP3;
+        i->neon = op == 0x54 ? 0x4e201c00 :
+                  op == 0x55 ? 0x4e601c00 : /* bic */
+                  op == 0x56 ? 0x4ea01c00 :
+                               0x6e201c00;
+        break;
+    case 0x58:
+    case 0x59:
+    case 0x5c:
+    case 0x5e:
+        i->op = V_OP3;
+        i->neon = math[op & 15];
+        i->rounds = true;
+        break;
+    case 0x5d:
+    case 0x5f:
+        i->op = op == 0x5d ? V_MIN : V_MAX;
+        break;
+    case 0xc2:
+        i->op = V_CMP;
+        break;
+    case 0xc6:
+        i->op = V_SHUFPS;
+        break;
+    case 0x63: /* packsswb */
+    case 0x67: /* packuswb */
+    case 0x6b: /* packssdw */
+        i->op = V_PACK;
+        i->neon = op == 0x63 ? 0x0e214800 :
+                  op == 0x67 ? 0x2e212800 :
+                               0x0e614800;
+        i->vd = modrm_vec(r, i, true, 3) + 8;
+        return true;
+    case 0x6e: /* movd */
+    case 0x7e:
+        i->mmx = true;
+        i->sz = 2;
+        x = modrm(r, i, &type, &reg) + 8;
+        if (op == 0x6e) {
+            i->op = type == O_MEM ? V_LOAD : V_FROMGEN;
+            i->vd = x;
+            i->s = type;
+            i->sr = reg;
+        } else {
+            i->op = type == O_MEM ? V_STORE : V_TOGEN;
+            i->vs = x;
+            i->d = type;
+            i->dr = reg;
+        }
+        return true;
+    case 0x6f: /* movq */
+        i->vd = modrm_vec(r, i, true, 3) + 8;
+        i->op = i->s == O_MEM ? V_LOAD : V_MOV;
+        return true;
+    case 0x7f:
+    case 0xe7: /* movntq */
+        to_mem(i, modrm_vec(r, i, true, 3) + 8);
+        i->op = i->d == O_MEM ? V_STORE : V_MOV;
+        i->nt = op == 0xe7;
+        return i->d == O_MEM || op == 0x7f;
+    case 0x70:
+        i->op = V_PSHUFW;
+        i->vd = modrm_vec(r, i, true, 3) + 8;
+        i->imm = rd8(r);
+        return true;
+    case 0x71:
+    case 0x72:
+    case 0x73:
+        return decode_shift(r, i, op);
+    case 0xc4:
+        i->op = V_PINSRW;
+        i->mmx = true;
+        i->vd = modrm(r, i, &i->s, &i->sr) + 8;
+        i->sz = 1;
+        i->imm = rd8(r) & 3;
+        return true;
+    case 0xc5:
+        i->op = V_PEXTRW;
+        i->d = O_REG;
+        i->dr = modrm_vec(r, i, true, 2);
+        i->imm = rd8(r) & 3;
+        return i->s != O_MEM;
+    case 0xd7:
+        i->op = V_PMOVMSKB;
+        i->d = O_REG;
+        i->dr = modrm_vec(r, i, true, 2);
+        return i->s != O_MEM;
+    case 0xd1 ... 0xd3: /* psrlw, psrld, psrlq */
+    case 0xe1 ... 0xe2: /* psraw, psrad */
+    case 0xf1 ... 0xf3: /* psllw, pslld, psllq */
+        i->op = V_SHIFTR;
+        i->vd = modrm_vec(r, i, true, 3) + 8;
+        /* sshl or ushl; the one for 64 bits is for scalars */
+        i->neon = (op >> 4 == 0xe ? 0x0e204400 : 0x2e204400) | (op & 3) << 22 |
+                  ((op & 3) == 3 ? 0x50000000 : 0);
+        i->sign = op >> 4 != 0xf; /* to the right */
+        return true;
+    case 0xdf: /* pandn */
+        i->op = V_OP3R;
+        i->neon = 0x0e601c00; /* bic */
+        i->vd = modrm_vec(r, i, true, 3) + 8;
+        return true;
+    case 0xe4: /* pmulhuw */
+    case 0xe5: /* pmulhw */
+    case 0xf5: /* pmaddwd */
+        i->op = op == 0xf5 ? V_MADD : V_MULH;
+        i->neon = op == 0xe4 ? 0x2e60c000 : 0x0e60c000; /* umull, smull */
+        i->vd = modrm_vec(r, i, true, 3) + 8;
+        return true;
+    case 0xf6:
+        i->op = V_SAD;
+        i->vd = modrm_vec(r, i, true, 3) + 8;
+        return true;
+    default:
+        return false;
+    }
+
+    /* For one or four floats */
+    i->low = rep;
+    i->vd = modrm_vec(r, i, false, rep ? 2 : 4);
+    /* unpck*ps, the logic ones and shufps are not checked in QEMU either */
+    i->aligned =
+        !rep && (op & 0xfe) != 0x14 && (op & 0xfc) != 0x54 && op != 0xc6;
+    if (op == 0x57 && i->s != O_MEM && i->vd == i->vs) {
+        i->op = V_ZERO;
+    }
+    if (op == 0xc2 || op == 0xc6) {
+        i->imm = rd8(r);
+    }
+    return true;
+}
+
+static bool decode_0f(Reader *r, Insn *i, int osz, bool rep)
 {
     int op = rd8(r);
 
+    if (rep) {
+        return osz == 2 && decode_vec(r, i, op, true);
+    }
     switch (op) {
+    case 0x18: /* prefetch */
+        i->kind = K_NOP;
+        modrm(r, i, &i->s, &i->sr);
+        if (i->s != O_MEM) {
+            return false;
+        }
+        i->s = O_NONE;
+        return osz == 2;
     case 0x77:
         i->kind = K_EMMS;
         return osz == 2;
@@ -463,7 +868,7 @@ static bool decode_0f(Reader *r, Insn *i, int osz)
         i->dr = modrm(r, i, &i->s, &i->sr);
         return osz == 2;
     }
-    return false;
+    return osz == 2 && decode_vec(r, i, op, false);
 }
 
 /* False: not one of ours */
@@ -489,13 +894,13 @@ static bool decode_one(Reader *r, Insn *i)
         }
     }
     i->sz = op & 1 ? osz : 0;
-    if (rep && (op & 0xfe) != 0xa4 && (op & 0xfe) != 0xaa) {
+    if (rep && op != 0x0f && (op & 0xfe) != 0xa4 && (op & 0xfe) != 0xaa) {
         return false;
     }
 
     switch (op) {
     case 0x0f:
-        return decode_0f(r, i, osz);
+        return decode_0f(r, i, osz, rep);
     case 0x00 ... 0x05:
     case 0x08 ... 0x0d:
     case 0x10 ... 0x15:
@@ -813,6 +1218,8 @@ static uint8_t flags_written(const Insn *i)
         return i->by_cl ? 0 : FALL;
     case K_FP:
         return i->op == F_COMI ? FALL : 0;
+    case K_COMIS:
+        return FALL;
     }
     return 0;
 }
@@ -890,8 +1297,8 @@ static int fcom_test_cond(const Insn *j)
 /* Whether @c can use the NZCV that @p leaves */
 static bool can_fuse(const Insn *p, int c)
 {
-    if (p->kind == K_FP) {
-        return p->op == F_COMI && fcomi_cond(c);
+    if (p->kind == K_FP || p->kind == K_COMIS) {
+        return (p->kind == K_COMIS || p->op == F_COMI) && fcomi_cond(c);
     }
     if ((c & 14) == 10) {
         return !p->nzcv &&
@@ -973,6 +1380,8 @@ typedef struct Region {
     int8_t base;
     int32_t lo, hi;
     bool wr;
+    bool aligned; /* base + align has to be a multiple of 16 */
+    int32_t align;
     int uses;
 } Region;
 
@@ -981,15 +1390,20 @@ enum { SLOW_LD, SLOW_ST, SLOW_RMW, SLOW_DIV, SLOW_FWAIT, SLOW_REP };
 typedef struct Slow {
     uint8_t what, sz, rt, ra;
     bool sign;
+    bool aligned; /* as Insn's */
     bool checked; /* not here because of the alignment */
     uint8_t insn;
     uint32_t *from, *access, *back;
 } Slow;
 
-/* fpstt, and what of the x87 state is not in env yet */
+/* fpstt, and what of the x87, SSE and MMX state is not in env yet */
 typedef struct FpState {
     uint8_t top, env_top;
     uint8_t tags, tag_values; /* fptags[] to store, and what */
+    bool mmx; /* top is 0 and all are in use, as MMX leaves it */
+    /* By number of Insn's vd */
+    uint16_t vec_loaded; /* is in its register */
+    uint16_t vec_changed; /* is not in env yet */
 } FpState;
 
 #define MAX_SLOW (MAX_INSNS * 6)
@@ -1023,7 +1437,9 @@ typedef struct DC {
     /* x87 */
     uint32_t fp_key; /* state at the start (IOS_FP_*) */
     bool dbl; /* registers are double, not float */
-    bool has_fp; /* any x87 instruction */
+    bool has_fp; /* any x87, SSE or MMX instruction */
+    bool x87, mmx; /* works on the registers of ... */
+    bool sse; /* the CPU has it, and MMX */
     bool fp_regs; /* registers are in d8-d15 behind the start */
     FpState fp; /* at this point */
     FpState fp_at[MAX_INSNS]; /* in the first copy, before each instruction */
@@ -1048,8 +1464,9 @@ static bool lookup_cache_used;
 
 /* Shared code, as addresses to run */
 static struct {
-    const void *ld[4], *st[4], *rep[2][3], *cc, *spin, *miss, *div, *fp_regs,
-        *fldcw, *fwait, *sin, *cos;
+    /* [4]: 16 bytes, [5]: aligned */
+    const void *ld[6], *st[6], *rep[2][3], *cc, *spin, *miss, *div, *fp_regs,
+        *fp_mem, *fldcw, *fwait, *sin, *cos;
 } thunk;
 static bool have_thunks;
 
@@ -1295,6 +1712,9 @@ static void csel(DC *c, int rd, int rn, int rm, int cond)
 
 static uint32_t ldst_op(bool store, int sz, bool sign, int rt)
 {
+    if (sz == 4) {
+        return 1 << 26 | (store ? 2 : 3) << 22 | (rt & 31);
+    }
     return (uint32_t)sz << 30 |
            (store ? 0 :
             sign  ? 3 << 22 :
@@ -1353,6 +1773,32 @@ static void ldenv(DC *c, int rt, int off)
 static void stenv(DC *c, int rt, int off)
 {
     ldst(c, true, 2, false, rt, W_ENV, off);
+}
+
+/* vd = vn op vm; the same without vm */
+static void v3(DC *c, uint32_t op, int vd, int vn, int vm)
+{
+    w(c, op | vm << 16 | vn << 5 | vd);
+}
+
+static void vmov(DC *c, int vd, int vn)
+{
+    if (vd != vn) {
+        v3(c, 0x4ea01c00, vd, vn, vn); /* orr v.16b */
+    }
+}
+
+/* vd.s[to] = vn.s[from], or with h or d. @sz as in Insn */
+static void vins(DC *c, int sz, int vd, int to, int vn, int from)
+{
+    w(c, 0x6e000400 | (to << (sz + 1) | 1 << sz) << 16 | (from << sz) << 11 |
+             vn << 5 | vd);
+}
+
+/* All of vd = vn.s[from], or .h */
+static void vdup(DC *c, int sz, int vd, int vn, int from)
+{
+    w(c, 0x4e000400 | (from << (sz + 1) | 1 << sz) << 16 | vn << 5 | vd);
 }
 
 /* fd = fn op fm, on double or float */
@@ -1542,7 +1988,12 @@ static void ret(DC *c)
 static const void *thunk_mem(DC *c, bool store, int sz, const void *fn)
 {
     const void *start = rx(c->p);
-    MemOpIdx oi = make_memop_idx(sz | MO_LE, TCG_IOS_PAGE_MAP_MMU_IDX);
+    /* 16 bytes are in v0 */
+    MemOpIdx oi =
+        make_memop_idx(sz < 4 ? sz | MO_LE :
+                                MO_128 | MO_LE | MO_ATOM_IFALIGN_PAIR |
+                                    (sz == 5 ? MO_ALIGN_16 : 0),
+                       TCG_IOS_PAGE_MAP_MMU_IDX);
 
     save_temps(c);
     spill(c);
@@ -1550,7 +2001,12 @@ static const void *thunk_mem(DC *c, bool store, int sz, const void *fn)
     /* As after a helper that may do I/O in TCG's code */
     movi(c, 1, 1);
     ldst(c, true, 0, false, 1, W_ENV, CPUOFF(neg.can_do_io));
-    if (store) {
+    if (store && sz >= 4) {
+        rrr(c, ORR | X, 5, WZR, 0, 0);
+        fmov_to_gen(c, true, 2, 0);
+        w(c, 0x9eae0000 | 0 << 5 | 3); /* fmov x3, v0.d[1] */
+        movi(c, 4, oi);
+    } else if (store) {
         rrr(c, ORR | X, 4, WZR, 0, 0);
         rrr(c, ORR | X, 2, WZR, 17, 0);
         movi(c, 3, oi);
@@ -1561,6 +2017,10 @@ static const void *thunk_mem(DC *c, bool store, int sz, const void *fn)
     mov(c, 1, 16);
     rrr(c, ORR | X, 0, WZR, W_ENV, 0);
     call(c, fn);
+    if (!store && sz >= 4) {
+        fmov_from_gen(c, true, 0, 0);
+        w(c, 0x9eaf0000 | 1 << 5 | 0); /* fmov v0.d[1], x1 */
+    }
     reload_cc(c);
     reload_constants(c);
     restore_temps(c);
@@ -1594,7 +2054,7 @@ static const void *thunk_rep(DC *c, bool stos, int sz)
     uint32_t *slow[8], *loop, *small, *none;
     int n = 0;
 
-    none = br_later(c, CBZX & ~X | G(R_ECX));
+    none = br_later(c, (CBZX & ~X) | G(R_ECX));
     subsi(c, WZR, G(R_ECX), TARGET_PAGE_SIZE >> sz);
     slow[n++] = br_later(c, BCOND | HI);
     ldenv(c, T_X, ENV(df));
@@ -1797,6 +2257,23 @@ static const void *thunk_fp_regs(DC *c)
     return start;
 }
 
+/* The opposite */
+static const void *thunk_fp_mem(DC *c)
+{
+    const void *start = rx(c->p);
+
+    stp(c, true, W_DST, W_SRC, SP, FRAME);
+    stp(c, true, W_OP, 30, SP, FRAME + 16);
+    ldst_fpd(c, true);
+    rrr(c, ORR | X, 0, WZR, W_ENV, 0);
+    call(c, ios_fp_to_mem);
+    ldp(c, true, W_DST, W_SRC, SP, FRAME);
+    ldp(c, true, W_OP, 30, SP, FRAME + 16);
+    reload_constants(c);
+    ret(c);
+    return start;
+}
+
 /* w16 = pc. If this raises an exception, env is right already. */
 static const void *thunk_fwait(DC *c)
 {
@@ -1875,10 +2352,14 @@ void ios_direct_prepare(CPUState *cs)
     thunk.ld[1] = thunk_mem(c, false, 1, helper_lduw_mmu);
     thunk.ld[2] = thunk_mem(c, false, 2, helper_ldul_mmu);
     thunk.ld[3] = thunk_mem(c, false, 3, helper_ldq_mmu);
+    thunk.ld[4] = thunk_mem(c, false, 4, helper_ld16_mmu);
+    thunk.ld[5] = thunk_mem(c, false, 5, helper_ld16_mmu);
     thunk.st[0] = thunk_mem(c, true, 0, helper_stb_mmu);
     thunk.st[1] = thunk_mem(c, true, 1, helper_stw_mmu);
     thunk.st[2] = thunk_mem(c, true, 2, helper_stl_mmu);
     thunk.st[3] = thunk_mem(c, true, 3, helper_stq_mmu);
+    thunk.st[4] = thunk_mem(c, true, 4, helper_st16_mmu);
+    thunk.st[5] = thunk_mem(c, true, 5, helper_st16_mmu);
     for (int sz = 0; sz < 3; sz++) {
         thunk.rep[STR_MOVS][sz] = thunk_rep(c, false, sz);
         thunk.rep[STR_STOS][sz] = thunk_rep(c, true, sz);
@@ -1888,6 +2369,7 @@ void ios_direct_prepare(CPUState *cs)
     thunk.miss = thunk_miss(c);
     thunk.div = thunk_div(c);
     thunk.fp_regs = thunk_fp_regs(c);
+    thunk.fp_mem = thunk_fp_mem(c);
     thunk.fldcw = thunk_fldcw(c);
     thunk.fwait = thunk_fwait(c);
     thunk.sin = thunk_math(c, sin);
@@ -2084,7 +2566,9 @@ static Region *find_region(DC *c, const Mem *m, int sz, int *off)
         int32_t o = s.off;
 
         if (g->uses && g->base == s.base && o >= g->lo &&
-            o + (1 << sz) <= g->hi) {
+            o + (1 << sz) <= g->hi &&
+            (!c->in[c->cur].aligned ||
+             (g->aligned && !((o - g->align) & 15)))) {
             *off = o - g->lo;
             return g;
         }
@@ -2130,17 +2614,21 @@ static Slow *check(DC *c, const Mem *m, int what, int sz, bool sign, int rt,
 {
     Slow *s = &c->slow[c->nslow++];
     bool store = what != SLOW_LD;
-    /* Known not to run into the next page */
+    bool aligned = c->in[c->cur].aligned;
+    /* Known not to run into the next page, and to be aligned if it has to be */
     bool fits = m->base < 0 && m->index < 0 && !m->fs &&
-                (m->disp & 0xfff) <= 0x1000 - (1 << sz);
+                (m->disp & 0xfff) <= 0x1000 - (1 << sz) &&
+                !(aligned && (m->disp & 15));
 
     lsri(c, 16, ra, TARGET_PAGE_BITS);
     /* ldr x17, [map, x16, lsl #3] */
     w(c, 0xf8607800 | 16 << 16 | (store ? W_WMAP : W_RMAP) << 5 | 17);
-    if (sz == 3 && !fits) {
-        /* Often not aligned: the last 8 bytes of a page need another look */
-        logici(c, AND, 16, ra, 0xff8);
-        w(c, 0x71000000 | 0xff8 << 10 | 16 << 5 | WZR);
+    if (sz >= 3 && !fits && !aligned) {
+        /* Often not aligned: the last bytes of a page need another look */
+        uint32_t last = 0x1000 - (1 << sz);
+
+        logici(c, AND, 16, ra, last);
+        w(c, 0x71000000 | last << 10 | 16 << 5 | WZR);
         /* ccmp x17, #0, #Z, ne */
         w(c, 0xfa400800 | NE << 12 | 17 << 5 | 4);
         s->from = br_later(c, BCOND | EQ);
@@ -2153,7 +2641,8 @@ static Slow *check(DC *c, const Mem *m, int what, int sz, bool sign, int rt,
         s->from = br_later(c, CBZX | 17);
     }
     s->what = what;
-    s->checked = fits;
+    s->checked = fits || aligned;
+    s->aligned = aligned;
     s->sz = sz;
     s->sign = sign;
     s->rt = rt;
@@ -2169,14 +2658,17 @@ static void barrier_load(DC *c)
     }
 }
 
-/* @m: only the CPU itself looks at the stack */
+/*
+ * @m: only the CPU itself looks at the stack. The stores that go past the cache
+ * are in no order on the Xbox either, up to the next SFENCE or device access.
+ */
 static void barrier_store(DC *c, const Mem *m)
 {
     Sym s;
 
     if (!c->light) {
         w(c, 0xd5033bbf); /* dmb ish */
-    } else if (!mem_sym(c, m, &s) || s.base != R_ESP) {
+    } else if (!c->in[c->cur].nt && (!mem_sym(c, m, &s) || s.base != R_ESP)) {
         w(c, 0xd5033abf); /* dmb ishst */
     }
 }
@@ -2262,6 +2754,7 @@ static void store_rmw(DC *c, int rt, const Mem *m, int sz, int ra)
     s->back = c->p;
     s->what = SLOW_ST;
     s->checked = true;
+    s->aligned = false;
     s->sz = sz;
     s->sign = false;
     s->rt = rt;
@@ -2271,12 +2764,36 @@ static void store_rmw(DC *c, int rt, const Mem *m, int sz, int ra)
 
 static bool fp_pending(const FpState *fp)
 {
-    return fp->top != fp->env_top || fp->tags;
+    return fp->top != fp->env_top || fp->tags || fp->vec_changed;
 }
 
-/* Bring fpstt and fptags[] in env up to date. Leaves NZCV alone. */
+/* Load or store XMM register @r, or MMX register @r - 8 */
+static void ldst_vec(DC *c, bool store, int r)
+{
+    if (r < 8) {
+        ldst(c, store, 4, false, FP(16 + r), W_ENV, ENV(xmm_regs[r]));
+    } else {
+        ldst(c, store, 3, false, FP(16 + r), W_ENV, ENV(fpregs[r - 8]));
+    }
+}
+
+static void vec_commit(DC *c, FpState *fp)
+{
+    for (int r = 0; r < 16; r++) {
+        if (fp->vec_changed & 1 << r) {
+            ldst_vec(c, true, r);
+        }
+    }
+    fp->vec_changed = 0;
+}
+
+/*
+ * Bring env up to date: fpstt, fptags[], the XMM and MMX registers. Leaves NZCV
+ * alone.
+ */
 static void fp_commit(DC *c, FpState *fp)
 {
+    vec_commit(c, fp);
     if (fp->top != fp->env_top) {
         movi(c, T_K, fp->top);
         stenv(c, T_K, ENV(fpstt));
@@ -2284,6 +2801,11 @@ static void fp_commit(DC *c, FpState *fp)
     }
     if (fp->tags & fp->tag_values) {
         movi(c, T_K, 1);
+    }
+    if (fp->tags == 0xff && !fp->tag_values) {
+        stenv(c, WZR, ENV(fptags));
+        stenv(c, WZR, ENV(fptags) + 4);
+        fp->tags = 0;
     }
     for (int i = 0; i < 8; i++) {
         if (fp->tags & 1 << i) {
@@ -2328,7 +2850,12 @@ static void slow_paths(DC *c, int first)
             continue;
         }
         mov(c, 16, s->ra);
-        if (s->what == SLOW_ST) {
+        if (sz == 4) {
+            if (s->what == SLOW_ST) {
+                vmov(c, 0, s->rt - FP(0));
+            }
+            sz += s->aligned;
+        } else if (s->what == SLOW_ST) {
             if (s->rt >= FP(0)) {
                 fmov_to_gen(c, sz == 3, 17, s->rt - FP(0));
             } else {
@@ -2342,7 +2869,9 @@ static void slow_paths(DC *c, int first)
         }
         far_branch(c, s->what == SLOW_ST ? thunk.st[sz] : thunk.ld[sz], true);
         if (s->what != SLOW_ST) {
-            if (s->rt >= FP(0)) {
+            if (sz >= 4) {
+                vmov(c, s->rt - FP(0), 0);
+            } else if (s->rt >= FP(0)) {
                 fmov_from_gen(c, sz == 3, s->rt - FP(0), 0);
             } else if (s->sign) {
                 sbfx(c, s->rt, 0, 0, 8 << sz);
@@ -3109,6 +3638,7 @@ static void fp_free(DC *c, int n)
 {
     int reg = (c->fp.top + n) & 7;
 
+    c->fp.mmx = false;
     c->fp.tags |= 1 << reg;
     c->fp.tag_values |= 1 << reg;
 }
@@ -3135,6 +3665,32 @@ static void fp_load(DC *c, const Insn *i, int fd)
     }
 }
 
+/* T_V = fd as an integer; @op converts it to 64 bits */
+static void fp_to_int(DC *c, uint32_t op, bool dbl, int fd, int sz)
+{
+    w(c, op | dbl << 22 | fd << 5 | T_V);
+    if (sz == 3) {
+        /* INT64_MAX is only the result of an overflow */
+        w(c, 0xb1000400 | T_V << 5 | WZR);
+    } else {
+        /* cmp x, w, sxth or sxtw */
+        w(c, 0xeb200000 | (sz == 2 ? 0xc000 : 0xa000) | T_V << 16 | T_V << 5 |
+                 WZR);
+    }
+    /* fccmp: not a number? */
+    w(c, 0x1e200400 | dbl << 22 | fd << 16 | (sz == 3 ? VC : EQ) << 12 |
+             fd << 5 | (sz == 3 ? 1 : 0));
+    /* Then or if it does not fit, the lowest number */
+    if (sz == 3) {
+        w(c, 0xd2f00000 | T_B); /* mov x, #1 << 63 */
+        csel(c, T_V, T_V, T_B, VC);
+        c->p[-1] |= X;
+    } else {
+        movi(c, T_B, sz == 2 ? 0x80000000 : 0x8000);
+        csel(c, T_V, T_V, T_B, EQ);
+    }
+}
+
 static void fp_store(DC *c, const Insn *i)
 {
     int from = st(c, 0);
@@ -3149,28 +3705,7 @@ static void fp_store(DC *c, const Insn *i)
         };
         int rc = (c->fp_key & IOS_FP_RC) >> IOS_FP_RC_SHIFT;
 
-        w(c, op[rc] | c->dbl << 22 | from << 5 | T_V);
-        if (i->sz == 3) {
-            /* INT64_MAX is only the result of an overflow */
-            w(c, 0xb1000400 | T_V << 5 | WZR);
-        } else {
-            /* cmp x, w, sxth or sxtw */
-            w(c, 0xeb200000 | (i->sz == 2 ? 0xc000 : 0xa000) | T_V << 16 |
-                     T_V << 5 | WZR);
-        }
-        /* fccmp: not a number? */
-        w(c, 0x1e200400 | c->dbl << 22 | from << 16 |
-                 (i->sz == 3 ? VC : EQ) << 12 | from << 5 |
-                 (i->sz == 3 ? 1 : 0));
-        /* Then or if it does not fit, the lowest number */
-        if (i->sz == 3) {
-            w(c, 0xd2f00000 | T_B); /* mov x, #1 << 63 */
-            csel(c, T_V, T_V, T_B, VC);
-            c->p[-1] |= X;
-        } else {
-            movi(c, T_B, i->sz == 2 ? 0x80000000 : 0x8000);
-            csel(c, T_V, T_V, T_B, EQ);
-        }
+        fp_to_int(c, op[rc], c->dbl, from, i->sz);
         store(c, T_V, &i->m, i->sz);
     } else if ((i->sz == 3) == c->dbl) {
         store(c, FP(from), &i->m, i->sz);
@@ -3207,6 +3742,18 @@ static void fp_codes(DC *c)
     w(c, 0x1a800400 | WZR << 16 | NE << 12 | T_B << 5 | T_R);
     rrr(c, ORR, T_V, T_V, T_B, 2);
     rrr(c, ORR, T_V, T_V, T_R, 6);
+}
+
+/* The x86 flags of @i from there, if something needs them */
+static void fcom_flags(DC *c, const Insn *i)
+{
+    if (i->live) {
+        fp_codes(c);
+        mov(c, W_SRC, T_V);
+        movi(c, W_DST, 0);
+        movi(c, W_OP, CC_OP_EFLAGS);
+        c->cc = CC_OP_EFLAGS;
+    }
 }
 
 static void fp_const(DC *c, int fd, int n)
@@ -3306,13 +3853,7 @@ static void emit_fp(DC *c, const Insn *i)
         break;
     case F_COMI:
         fp3(c, FCMP, c->dbl, 0, st(c, 0), st(c, i->st));
-        if (i->live) {
-            fp_codes(c);
-            mov(c, W_SRC, T_V);
-            movi(c, W_DST, 0);
-            movi(c, W_OP, CC_OP_EFLAGS);
-            c->cc = CC_OP_EFLAGS;
-        }
+        fcom_flags(c, i);
         break;
     case F_CMOV:
         a = condition(c, i);
@@ -3371,6 +3912,395 @@ static void emit_fp(DC *c, const Insn *i)
     for (int k = 0; k < i->pops; k++) {
         fp_pop(c);
     }
+}
+
+/* ---- SSE and MMX ---- */
+
+/* The register that has XMM register @r, or MMX register @r - 8 */
+static int vec_get(DC *c, int r)
+{
+    if (!(c->fp.vec_loaded & 1 << r)) {
+        ldst_vec(c, false, r);
+        c->fp.vec_loaded |= 1 << r;
+    }
+    return 16 + r;
+}
+
+/* The same to write all of it, or part of it after vec_get() */
+static int vec_set(DC *c, int r)
+{
+    c->fp.vec_loaded |= 1 << r;
+    c->fp.vec_changed |= 1 << r;
+    return 16 + r;
+}
+
+/*
+ * The right operand: a guest register, or memory in v0. As this may call C
+ * code, it has to come before anything that uses temporaries.
+ */
+static int vec_src(DC *c, const Insn *i)
+{
+    if (i->s == O_MEM) {
+        load(c, FP(0), &i->m, i->sz, false);
+        return 0;
+    }
+    return vec_get(c, i->vs);
+}
+
+/* What every MMX instruction does to the x87 state */
+static void enter_mmx(DC *c)
+{
+    if (!c->fp.mmx) {
+        c->fp.top = 0;
+        c->fp.tags = 0xff;
+        c->fp.tag_values = 0;
+        c->fp.mmx = true;
+    }
+}
+
+/* d = the floats of a and b that @imm asks for */
+static void vec_shuffle(DC *c, int d, int a, int b, int imm)
+{
+    int n[4] = { imm & 3, imm >> 2 & 3, imm >> 4 & 3, imm >> 6 & 3 };
+    uint32_t op = 0;
+
+    if (a == b && n[0] == n[1] && n[0] == n[2] && n[0] == n[3]) {
+        vdup(c, 2, d, a, n[0]);
+        return;
+    }
+    switch (imm) {
+    case 0x44:
+        op = 0x4ec03800; /* zip1 v.2d */
+        break;
+    case 0xee:
+        op = 0x4ec07800; /* zip2 v.2d */
+        break;
+    case 0x88:
+        op = 0x4e801800; /* uzp1 v.4s */
+        break;
+    case 0xdd:
+        op = 0x4e805800; /* uzp2 v.4s */
+        break;
+    case 0x4e:
+        op = 0x6e004000; /* ext, by 8 bytes */
+        break;
+    case 0xe4:
+        if (d != a) {
+            break;
+        }
+        if (a != b) {
+            vins(c, 3, d, 1, b, 1);
+        }
+        return;
+    }
+    if (a == b) {
+        switch (imm) {
+        case 0x50:
+            op = 0x4e803800; /* zip1 v.4s */
+            break;
+        case 0xfa:
+            op = 0x4e807800; /* zip2 v.4s */
+            break;
+        case 0x39:
+            op = 0x6e002000; /* ext, by 4 bytes */
+            break;
+        case 0x93:
+            op = 0x6e006000; /* ext, by 12 bytes */
+            break;
+        case 0xb1:
+            w(c, 0x4ea00800 | a << 5 | d); /* rev64 v.4s */
+            return;
+        }
+    }
+    if (op) {
+        v3(c, op, d, a, b);
+        return;
+    }
+    vdup(c, 2, 1, a, n[0]);
+    if (n[1] != n[0]) {
+        vins(c, 2, 1, 1, a, n[1]);
+    }
+    if (a != b || n[2] != n[0]) {
+        vins(c, 2, 1, 2, b, n[2]);
+    }
+    if (a != b || n[3] != n[0]) {
+        vins(c, 2, 1, 3, b, n[3]);
+    }
+    vmov(c, d, 1);
+}
+
+/* v1 = all bits where @imm is true for the floats of a and b */
+static void vec_compare(DC *c, int imm, int a, int b)
+{
+    enum { FCMEQ = 0x4e20e400, FCMGE = 0x6e20e400, FCMGT = 0x6ea0e400 };
+
+    switch (imm & 3) {
+    case 0:
+        v3(c, FCMEQ, 1, a, b);
+        break;
+    case 1:
+        v3(c, FCMGT, 1, b, a);
+        break;
+    case 2:
+        v3(c, FCMGE, 1, b, a);
+        break;
+    case 3:
+        /* Both are numbers; the opposite is asked for with 3, not with 7 */
+        v3(c, FCMEQ, 1, a, a);
+        v3(c, FCMEQ, 2, b, b);
+        v3(c, 0x4e201c00, 1, 1, 2); /* and */
+        imm ^= 4;
+        break;
+    }
+    if (imm & 4) {
+        w(c, 0x6e205800 | 1 << 5 | 1); /* mvn */
+    }
+}
+
+/* d = v1, or only its lowest float */
+static void vec_result(DC *c, const Insn *i)
+{
+    if (i->low) {
+        vec_get(c, i->vd);
+        vins(c, 2, vec_set(c, i->vd), 0, 1, 0);
+    } else {
+        vmov(c, vec_set(c, i->vd), 1);
+    }
+}
+
+static void emit_vec(DC *c, const Insn *i)
+{
+    int a, b, d;
+
+    if (i->mmx) {
+        enter_mmx(c);
+    }
+    switch (i->op) {
+    case V_LOAD:
+        load(c, FP(vec_set(c, i->vd)), &i->m, i->sz, false);
+        break;
+    case V_STORE:
+        store(c, FP(vec_get(c, i->vs)), &i->m, i->sz);
+        break;
+    case V_STOREH:
+        vdup(c, 3, 1, vec_get(c, i->vs), 1);
+        store(c, FP(1), &i->m, 3);
+        break;
+    case V_MOV:
+        b = vec_get(c, i->vs);
+        vmov(c, vec_set(c, i->vd), b);
+        break;
+    case V_MOVLOW:
+        b = vec_get(c, i->vs);
+        vec_get(c, i->vd);
+        vins(c, 2, vec_set(c, i->vd), 0, b, 0);
+        break;
+    case V_LOADL:
+    case V_LOADH:
+    case V_MOVHL:
+    case V_MOVLH:
+        b = vec_src(c, i);
+        vec_get(c, i->vd);
+        vins(c, 3, vec_set(c, i->vd), i->op == V_LOADH || i->op == V_MOVLH, b,
+             i->op == V_MOVHL);
+        break;
+    case V_OP3:
+    case V_OP3R:
+        b = vec_src(c, i);
+        a = vec_get(c, i->vd);
+        d = i->low ? 1 : vec_set(c, i->vd);
+        if (i->op == V_OP3) {
+            v3(c, i->neon, d, a, b);
+        } else {
+            v3(c, i->neon, d, b, a);
+        }
+        if (i->low) {
+            vec_result(c, i);
+        }
+        break;
+    case V_ZERO:
+        w(c, 0x6f00e400 | vec_set(c, i->vd)); /* movi v.2d, #0 */
+        break;
+    case V_SQRT:
+    case V_RSQRT:
+    case V_RCP:
+        a = b = vec_src(c, i);
+        if (i->op != V_RCP) {
+            w(c, 0x6ea1f800 | b << 5 | 1); /* fsqrt */
+            b = 1;
+        }
+        if (i->op != V_SQRT) {
+            w(c, 0x4f03f600 | 2); /* fmov v.4s, #1.0 */
+            v3(c, 0x6e20fc00, 1, 2, b); /* fdiv */
+        }
+        if (i->op == V_RSQRT) {
+            /* The sign is always that of the operand; ARM has a NaN without */
+            w(c, 0x4f046400 | 2); /* movi v.4s, #0x80, lsl #24 */
+            v3(c, 0x6ea01c00, 1, a, 2); /* bit */
+        }
+        vec_result(c, i);
+        break;
+    case V_MIN:
+    case V_MAX:
+        /* d if it is really less or greater, else s: also for NaN, 0 and -0 */
+        b = vec_src(c, i);
+        a = vec_get(c, i->vd);
+        if (i->op == V_MIN) {
+            v3(c, 0x6ea0e400, 1, b, a); /* fcmgt */
+        } else {
+            v3(c, 0x6ea0e400, 1, a, b);
+        }
+        v3(c, 0x6e601c00, 1, a, b); /* bsl */
+        vec_result(c, i);
+        break;
+    case V_CMP:
+        b = vec_src(c, i);
+        a = vec_get(c, i->vd);
+        vec_compare(c, i->imm, a, b);
+        vec_result(c, i);
+        break;
+    case V_SHUFPS:
+        b = vec_src(c, i);
+        a = vec_get(c, i->vd);
+        vec_shuffle(c, vec_set(c, i->vd), a, b, i->imm);
+        break;
+    case V_PSHUFW:
+        b = vec_src(c, i);
+        vdup(c, 1, 1, b, i->imm & 3);
+        for (int k = 1; k < 4; k++) {
+            if ((i->imm >> 2 * k & 3) != (i->imm & 3)) {
+                vins(c, 1, 1, k, b, i->imm >> 2 * k & 3);
+            }
+        }
+        vmov(c, vec_set(c, i->vd), 1);
+        break;
+    case V_PACK:
+        b = vec_src(c, i);
+        a = vec_get(c, i->vd);
+        v3(c, 0x4ec03800, 1, a, b); /* zip1 v.2d */
+        w(c, i->neon | 1 << 5 | vec_set(c, i->vd));
+        break;
+    case V_MULH:
+    case V_MADD:
+        b = vec_src(c, i);
+        a = vec_get(c, i->vd);
+        d = vec_set(c, i->vd);
+        v3(c, i->neon, 1, a, b);
+        if (i->op == V_MULH) {
+            w(c, 0x0f108400 | 1 << 5 | d); /* shrn v.4h, v.4s, #16 */
+        } else {
+            v3(c, 0x4ea0bc00, d, 1, 1); /* addp v.4s */
+        }
+        break;
+    case V_SAD:
+        b = vec_src(c, i);
+        a = vec_get(c, i->vd);
+        v3(c, 0x2e207400, 1, a, b); /* uabd v.8b */
+        w(c, 0x2e303800 | 1 << 5 | vec_set(c, i->vd)); /* uaddlv h, v.8b */
+        break;
+    case V_SHIFTI:
+        a = vec_get(c, i->vd);
+        w(c, i->neon | a << 5 | vec_set(c, i->vd));
+        break;
+    case V_SHIFTR:
+        b = vec_src(c, i);
+        a = vec_get(c, i->vd);
+        /* 64 is as good as anything above it, and fits the byte it is taken
+         * from. To the right is a negative one. */
+        fmov_to_gen(c, true, T_V, b);
+        movi(c, T_B, 64);
+        rrr(c, SUBS | X, WZR, T_V, T_B, 0);
+        csel(c, T_V, T_V, T_B, LO);
+        if (i->sign) {
+            rrr(c, SUB, T_V, WZR, T_V, 0);
+        }
+        w(c, 0x4e020c00 | T_V << 5 | 1); /* dup v.8h, w */
+        v3(c, i->neon, vec_set(c, i->vd), a, 1);
+        break;
+    case V_FROMGEN:
+        fmov_from_gen(c, false, vec_set(c, i->vd), G(i->sr));
+        break;
+    case V_TOGEN:
+        fmov_to_gen(c, false, G(i->dr), vec_get(c, i->vs));
+        break;
+    case V_MOVMSKPS:
+        w(c, 0x6f210400 | vec_get(c, i->vs) << 5 | 1); /* ushr v.4s, #31 */
+        fmov_to_gen(c, true, T_V, 1);
+        w(c, 0x9eae0000 | 1 << 5 | T_B); /* fmov x, v.d[1] */
+        /* orr x, x, x, lsr #31 */
+        w(c, ORR | X | 1 << 22 | T_V << 16 | 31 << 10 | T_V << 5 | T_V);
+        w(c, ORR | X | 1 << 22 | T_B << 16 | 31 << 10 | T_B << 5 | T_B);
+        ubfx(c, G(i->dr), T_V, 0, 2);
+        bfi(c, G(i->dr), T_B, 2, 2);
+        break;
+    case V_PMOVMSKB:
+        fmov_to_gen(c, true, T_V, vec_get(c, i->vs));
+        w(c, 0xd347fc00 | T_V << 5 | T_V); /* lsr x, x, #7 */
+        /* and x, x, #0x0101010101010101 */
+        w(c, 0x9200c000 | T_V << 5 | T_V);
+        movi64(c, T_B, 0x0102040810204080);
+        w(c, 0x9b007c00 | T_B << 16 | T_V << 5 | T_V); /* mul */
+        w(c, 0xd378fc00 | T_V << 5 | G(i->dr)); /* lsr x, x, #56 */
+        break;
+    case V_PINSRW:
+        a = i->sr;
+        if (i->s == O_MEM) {
+            load(c, T_V, &i->m, 1, false);
+            a = T_V;
+        } else {
+            a = G(a);
+        }
+        vec_get(c, i->vd);
+        /* ins v.h[], w */
+        w(c, 0x4e001c00 | (i->imm << 2 | 2) << 16 | a << 5 | vec_set(c, i->vd));
+        break;
+    case V_PEXTRW:
+        /* umov w, v.h[] */
+        w(c, 0x0e003c00 | (i->imm << 2 | 2) << 16 | vec_get(c, i->vs) << 5 |
+                 G(i->dr));
+        break;
+    case V_CVTSI2SS:
+        a = G(i->sr);
+        if (i->s == O_MEM) {
+            load(c, T_V, &i->m, 2, false);
+            a = T_V;
+        }
+        vec_get(c, i->vd);
+        w(c, 0x1e220000 | a << 5 | 1); /* scvtf s, w */
+        vins(c, 2, vec_set(c, i->vd), 0, 1, 0);
+        break;
+    case V_CVTSS2SI:
+        /* fcvtzs or fcvtns x, s */
+        fp_to_int(c, i->trunc ? 0x9e380000 : 0x9e200000, false, vec_src(c, i),
+                  2);
+        mov(c, G(i->dr), T_V);
+        break;
+    case V_CVTPI2PS:
+        b = vec_src(c, i);
+        vec_get(c, i->vd);
+        w(c, 0x0e21d800 | b << 5 | 1); /* scvtf v.2s */
+        vins(c, 3, vec_set(c, i->vd), 0, 1, 0);
+        break;
+    case V_CVTPS2PI:
+        b = vec_src(c, i);
+        /* fcvtzs or fcvtns v.2s. 0x80000000 unless it is less than 2^31. */
+        w(c, (i->trunc ? 0x0ea1b800 : 0x0e21a800) | b << 5 | 1);
+        w(c, 0x0f0265e0 | 2); /* movi v.2s, #0x4f, lsl #24 */
+        w(c, 0x0f046400 | 3); /* movi v.2s, #0x80, lsl #24 */
+        v3(c, 0x2ea0e400, 2, 2, b); /* fcmgt v.2s */
+        v3(c, 0x2e601c00, 2, 1, 3); /* bsl */
+        vmov(c, vec_set(c, i->vd), 2);
+        break;
+    }
+}
+
+/* COMISS and UCOMISS: the flags are as after fcomi */
+static void emit_comis(DC *c, const Insn *i)
+{
+    int b = vec_src(c, i);
+
+    fp3(c, FCMP, false, 0, vec_get(c, i->vd), b);
+    fcom_flags(c, i);
 }
 
 static void emit_fnstsw(DC *c, const Insn *i)
@@ -3691,7 +4621,8 @@ static void sym_reset(DC *c)
     }
 }
 
-static void region_use(DC *c, Region *by_base, const Mem *m, int sz, bool wr)
+static void region_use(DC *c, Region *by_base, const Mem *m, int sz, bool wr,
+                       bool aligned)
 {
     Sym s;
     Region *g;
@@ -3706,6 +4637,9 @@ static void region_use(DC *c, Region *by_base, const Mem *m, int sz, bool wr)
     if (lo < -2048 || hi > 2048) {
         return;
     }
+    if (aligned && g->aligned && ((lo - g->align) & 15)) {
+        return; /* only one of them can be right */
+    }
     if (g->uses) {
         lo = MIN(lo, g->lo);
         hi = MAX(hi, g->hi);
@@ -3717,6 +4651,10 @@ static void region_use(DC *c, Region *by_base, const Mem *m, int sz, bool wr)
     g->hi = hi;
     g->base = s.base;
     g->wr |= wr;
+    if (aligned && !g->aligned) {
+        g->aligned = true;
+        g->align = s.off;
+    }
     g->uses++;
 }
 
@@ -3732,38 +4670,38 @@ static void find_regions(DC *c)
 
         if (i->s == O_MEM && i->kind != K_LEA) {
             region_use(c, by_base, &i->m, i->kind == K_MOVX ? i->ssz : i->sz,
-                       false);
+                       false, i->aligned);
         }
         if (i->kind == K_STR) {
             Mem from = { .base = R_ESI, .index = -1 };
             Mem to = { .base = R_EDI, .index = -1 };
 
             if (i->op != STR_STOS) {
-                region_use(c, by_base, &from, i->sz, false);
+                region_use(c, by_base, &from, i->sz, false, false);
             }
             if (i->op != STR_LODS) {
-                region_use(c, by_base, &to, i->sz, true);
+                region_use(c, by_base, &to, i->sz, true, false);
             }
         }
         if (i->d == O_MEM) {
             bool wr =
                 !(i->kind == K_TEST || (i->kind == K_ALU && i->op == ALU_CMP));
 
-            region_use(c, by_base, &i->m, i->sz, wr);
+            region_use(c, by_base, &i->m, i->sz, wr, i->aligned);
         }
         switch (i->kind) {
         case K_PUSH:
         case K_CALL:
         case K_CALLI:
-            region_use(c, by_base, &push, 2, true);
+            region_use(c, by_base, &push, 2, true, false);
             break;
         case K_POP:
         case K_RET:
-            region_use(c, by_base, &pop, 2, false);
+            region_use(c, by_base, &pop, 2, false, false);
             break;
         case K_LEAVE:
             pop.base = R_EBP;
-            region_use(c, by_base, &pop, 2, false);
+            region_use(c, by_base, &pop, 2, false, false);
             break;
         }
         sym_step(c, i);
@@ -3796,6 +4734,16 @@ static uint32_t *region_check(DC *c, int n)
     lsri(c, T_B, T_A, TARGET_PAGE_BITS);
     w(c, 0xf8607800 | T_B << 16 | (g->wr ? W_WMAP : W_RMAP) << 5 | x);
     ubfx(c, T_V, T_A, 0, TARGET_PAGE_BITS);
+    if (g->aligned) {
+        /* The bits that have to be 0 go above those of the page */
+        int by = (g->align - g->lo) & 15, r = T_A;
+
+        if (by) {
+            r = T_B;
+            addi(c, r, T_A, by, false);
+        }
+        bfi(c, T_V, r, TARGET_PAGE_BITS, 4);
+    }
     w(c, 0x71000000 | (0x1000 - (g->hi - g->lo)) << 10 | T_V << 5 | WZR);
     w(c, 0xfa400800 | LS << 12 | x << 5 | 4);
     fail = br_later(c, BCOND | EQ);
@@ -3869,6 +4817,7 @@ static void emit_insn(DC *c, const Insn *i)
         stenv(c, T_V, ENV(fptags));
         stenv(c, T_V, ENV(fptags) + 4);
         c->fp.tags = 0;
+        c->fp.mmx = false;
         break;
     case K_FWAIT:
         emit_fwait(c, i);
@@ -3878,6 +4827,12 @@ static void emit_insn(DC *c, const Insn *i)
         break;
     case K_FP:
         emit_fp(c, i);
+        break;
+    case K_VEC:
+        emit_vec(c, i);
+        break;
+    case K_COMIS:
+        emit_comis(c, i);
         break;
     case K_STR:
         emit_str(c, i);
@@ -3985,6 +4940,25 @@ static bool may_leave(const Insn *i)
            i->kind == K_FWAIT || i->kind == K_STR || i->kind == K_REP;
 }
 
+/* Whether @i can call C code in the first copy, which changes v16-v31 */
+static bool may_call(const Insn *i)
+{
+    switch (i->kind) {
+    case K_ALU:
+        return i->op == ALU_ADC || i->op == ALU_SBB;
+    case K_INC:
+    case K_DEC:
+        return i->live & FC;
+    case K_SETCC:
+    case K_CMOV:
+    case K_SHIFT:
+        return true;
+    case K_FP:
+        return i->op == F_CMOV || i->op == F_SIN || i->op == F_COS;
+    }
+    return false;
+}
+
 static void body(DC *c, bool first)
 {
     sym_reset(c);
@@ -3998,6 +4972,10 @@ static void body(DC *c, bool first)
         if (i->kind >= K_JCC || i->kind == K_REP || (!c->hot && may_leave(i))) {
             fp_commit(c, &c->fp);
         }
+        if (may_call(i)) {
+            vec_commit(c, &c->fp);
+            c->fp.vec_loaded = 0;
+        }
         if (first) {
             c->fp_at[c->cur] = c->fp;
         }
@@ -4006,6 +4984,10 @@ static void body(DC *c, bool first)
             c->start[c->cur] = c->p;
         }
         emit_insn(c, i);
+        if (!c->hot) {
+            vec_commit(c, &c->fp);
+            c->fp.vec_loaded = 0;
+        }
         sym_step(c, i);
         if (first) {
             tcg_ctx->gen_insn_end_off[c->cur] =
@@ -4087,7 +5069,7 @@ static void find_flags(DC *c)
             p->nzcv = true;
             p->need_c |= cond_reads(i->cond) & FC;
             p->need_s |= (i->cond & 14) != 4 && (i->cond & 14) != 10;
-            if (p->kind == K_FP) {
+            if (p->kind == K_FP || p->kind == K_COMIS) {
                 i->after_fcmp = fcomi_cond(i->cond);
             } else {
                 p->parity = (i->cond & 14) == 10;
@@ -4153,6 +5135,14 @@ static bool fp_allowed(DC *c, const Insn *i)
 {
     bool nearest = !(c->fp_key & (IOS_FP_RC | IOS_FP_SSE_RC));
 
+    if (i->kind == K_VEC || i->kind == K_COMIS) {
+        return !(c->tb->flags & (HF_EM_MASK | HF_TS_MASK)) && c->sse &&
+               (!i->xmm || (c->tb->flags & HF_OSFXSR_MASK)) &&
+               (!i->rounds || (nearest && ios_hard_sse)) && !(i->mmx && c->x87);
+    }
+    if (needs_fp_regs(i) && c->mmx) {
+        return false;
+    }
     if (i->kind == K_FWAIT) {
         return ~c->tb->flags & (HF_MP_MASK | HF_TS_MASK);
     }
@@ -4245,7 +5235,8 @@ int ios_direct_translate(CPUState *cs, TranslationBlock *tb, vaddr pc,
     c->fp_key = tb->cs_base >> 32;
     c->fp_regs = c->fp_key & IOS_FP_REGS;
     c->dbl = tb->flags & HF_FPU_PC_MASK;
-    c->has_fp = false;
+    c->has_fp = c->x87 = c->mmx = false;
+    c->sse = !(~cpu_env(cs)->features[FEAT_1_EDX] & (CPUID_SSE | CPUID_MMX));
     while (c->n < MIN(MAX_INSNS, max_insns)) {
         Insn *i = &c->in[c->n];
 
@@ -4263,7 +5254,14 @@ int ios_direct_translate(CPUState *cs, TranslationBlock *tb, vaddr pc,
         c->n++;
         if (i->kind == K_FP || i->kind == K_FNSTSW || i->kind == K_EMMS) {
             c->has_fp = true;
+            c->x87 |= needs_fp_regs(i);
             c->fp_regs |= needs_fp_regs(i);
+        } else if (i->kind == K_VEC || i->kind == K_COMIS) {
+            c->has_fp = true;
+            if (i->mmx) {
+                c->mmx = true;
+                c->fp_regs = false;
+            }
         }
         if (i->kind >= K_JCC) {
             break;
@@ -4305,6 +5303,8 @@ int ios_direct_translate(CPUState *cs, TranslationBlock *tb, vaddr pc,
 
     if (c->fp_regs && !(c->fp_key & IOS_FP_REGS)) {
         far_branch(c, thunk.fp_regs, true);
+    } else if (c->mmx && (c->fp_key & IOS_FP_REGS)) {
+        far_branch(c, thunk.fp_mem, true);
     }
     for (int n = 0; n < 2; n++) {
         if (c->rg[n].uses) {

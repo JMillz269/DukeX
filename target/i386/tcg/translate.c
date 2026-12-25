@@ -42,7 +42,7 @@ static int g_use_hard_fpu;
 /* iOS: SSE float math as host ops in the JIT (gen_hard_sse in emit.c.inc) */
 static int g_ios_hard_sse;
 #ifdef CONFIG_IOS
-bool ios_hard_fpu;
+bool ios_hard_fpu, ios_hard_sse;
 #endif
 
 #if defined(XBOX) && defined(__x86_64__)
@@ -4597,6 +4597,7 @@ void tcg_x86_init(void)
          */
         v = getenv("XEMU_IOS_HARD_SSE");
         g_ios_hard_sse = !(v && v[0] == '0');
+        ios_hard_sse = g_ios_hard_sse;
         fprintf(stderr, "xemu_ios: sse: hard SSE (JIT) %s\n",
                 g_ios_hard_sse ? "on" : "off");
     }

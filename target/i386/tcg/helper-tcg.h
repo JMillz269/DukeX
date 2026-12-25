@@ -166,6 +166,8 @@ void ios_fp_to_regs(CPUX86State *env);
 void ios_fp_rounding(CPUX86State *env);
 /* TCG does x87 math on the host's FPU too (XEMU_IOS_HARD_FPU) */
 extern bool ios_hard_fpu;
+/* The same for SSE math (XEMU_IOS_HARD_SSE) */
+extern bool ios_hard_sse;
 #endif
 
 static inline void x86_tb_state(CPUX86State *env, vaddr *pc,
