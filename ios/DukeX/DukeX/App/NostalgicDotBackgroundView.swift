@@ -4,7 +4,9 @@ import SwiftUI
 struct NostalgicDotBackgroundView: View {
     @Environment(\.dukeXTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.isGameRunning) private var isGameRunning
     @StateObject private var tiltObserver = BackgroundTiltObserver()
+    @State private var hasAppeared = false
 
     private let parallaxInset: CGFloat = 36
 
@@ -31,9 +33,21 @@ struct NostalgicDotBackgroundView: View {
         .ignoresSafeArea()
         .allowsHitTesting(false)
         .onAppear {
-            tiltObserver.start()
+            hasAppeared = true
+            if !isGameRunning {
+                tiltObserver.start()
+            }
+        }
+        // A game has its own window on top, which is no reason for onDisappear.
+        .onChange(of: isGameRunning) { running in
+            if running {
+                tiltObserver.stop()
+            } else if hasAppeared {
+                tiltObserver.start()
+            }
         }
         .onDisappear {
+            hasAppeared = false
             tiltObserver.stop()
         }
     }

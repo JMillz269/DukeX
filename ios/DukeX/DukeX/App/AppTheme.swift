@@ -602,10 +602,20 @@ private struct DukeXThemeEnvironmentKey: EnvironmentKey {
     static let defaultValue = DukeXTheme()
 }
 
+private struct GameRunningEnvironmentKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
 extension EnvironmentValues {
     var dukeXTheme: DukeXTheme {
         get { self[DukeXThemeEnvironmentKey.self] }
         set { self[DukeXThemeEnvironmentKey.self] = newValue }
+    }
+
+    /// A game covers the app's own screens, which stay loaded behind it.
+    var isGameRunning: Bool {
+        get { self[GameRunningEnvironmentKey.self] }
+        set { self[GameRunningEnvironmentKey.self] = newValue }
     }
 }
 

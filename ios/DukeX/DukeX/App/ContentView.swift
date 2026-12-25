@@ -343,6 +343,7 @@ struct ContentView: View {
             controllerLandscapeFooterOverlay
         }
         .environment(\.dukeXTheme, theme)
+        .environment(\.isGameRunning, runtime.state.isRunning)
         .tint(theme.accentColor)
         .accentColor(theme.accentColor)
         .onAppear {
