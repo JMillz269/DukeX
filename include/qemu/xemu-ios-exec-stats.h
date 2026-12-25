@@ -23,6 +23,7 @@ typedef struct XemuIosExecStats {
     uint64_t jc_flush;         /* jump cache flushes */
     uint64_t jc_scan;          /* TB invalidations handled by entry scan */
     uint64_t tlb_reset_dirty;  /* tlb_reset_dirty calls */
+    uint64_t tlb_reset_dirty_all; /* those that looked at the whole TLB */
     uint64_t tlb_fill;         /* TLB entries filled (page table walks) */
     uint64_t tlb_victim_hit;   /* entries swapped back from the victim TLB */
     uint64_t tlb_flush_page;   /* page or range TLB flushes */

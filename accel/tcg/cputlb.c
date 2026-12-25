@@ -1066,6 +1066,115 @@ static bool tlb_reset_dirty_range_locked(CPUTLBEntryFull *full, CPUTLBEntry *ent
     return false;
 }
 
+#ifdef CONFIG_IOS
+/*
+ * For each page of RAM, the guest page that the vCPU writes it through without
+ * a TLB_NOTDIRTY mark, so that tlb_reset_dirty() can go straight to that entry
+ * of the main TLB. It runs 1500 times a second, mostly for a few pages, and
+ * the TLB has 8192 entries.
+ *
+ * Every such entry is noted here when it is filled or loses its mark. Nothing
+ * is done when one goes away: what is noted is only where to look. A page with
+ * more than one writer, or that shares its slot with other memory, makes
+ * tlb_reset_dirty() look at all entries. With the TLB lock held; for the main
+ * TLB of one MMU index of the only vCPU.
+ */
+#define WRITER_BITS 15 /* 128 MB, all the RAM an Xbox can have */
+#define WRITER_NONE 0
+#define WRITER_MANY UINT32_MAX /* of this page of RAM */
+#define WRITER_MIXED (UINT32_MAX - 1) /* of other pages too */
+
+typedef struct Writer {
+    uint32_t tag; /* host address above the slot number */
+    uint32_t page; /* guest page + 1, or one of the above */
+} Writer;
+static Writer writers[1 << WRITER_BITS];
+
+static inline Writer *find_writer(uintptr_t host, uint32_t *tag)
+{
+    *tag = host >> (TARGET_PAGE_BITS + WRITER_BITS);
+    return &writers[(host >> TARGET_PAGE_BITS) & ((1 << WRITER_BITS) - 1)];
+}
+
+static inline bool has_writers(CPUState *cpu, int mmu_idx)
+{
+    return mmu_idx == TCG_IOS_PAGE_MAP_MMU_IDX && cpu->cpu_index == 0;
+}
+
+/* Main TLB entry @ent was filled, or its flags changed */
+static void note_writer_locked(CPUState *cpu, int mmu_idx,
+                               const CPUTLBEntryFull *full,
+                               const CPUTLBEntry *ent)
+{
+    int flags = ent->addr_write | full->slow_flags[MMU_DATA_STORE];
+    uint32_t page = ((uint32_t)ent->addr_write >> TARGET_PAGE_BITS) + 1;
+    uint32_t tag;
+    Writer *w;
+
+    if (!has_writers(cpu, mmu_idx) ||
+        (flags &
+         (TLB_INVALID_MASK | TLB_MMIO | TLB_DISCARD_WRITE | TLB_NOTDIRTY))) {
+        return;
+    }
+    w = find_writer((ent->addr_write & TARGET_PAGE_MASK) + ent->addend, &tag);
+    if (w->page == WRITER_NONE) {
+        w->tag = tag;
+        w->page = page;
+    } else if (w->page == WRITER_MIXED || w->tag != tag) {
+        w->page = WRITER_MIXED;
+    } else if (w->page != page) {
+        w->page = WRITER_MANY;
+    }
+}
+
+/*
+ * Mark the entries of the main TLB that write to [start, start + length).
+ * False if all of them have to be looked at for that.
+ */
+static bool reset_dirty_writers_locked(CPUState *cpu, int mmu_idx,
+                                       uintptr_t start, uintptr_t length)
+{
+    CPUTLBDesc *desc = &cpu->neg.tlb.d[mmu_idx];
+    bool all = true;
+
+    if (!has_writers(cpu, mmu_idx) || (start & ~TARGET_PAGE_MASK) ||
+        length >> TARGET_PAGE_BITS >
+            tlb_n_entries(cpu_tlb_fast(cpu, mmu_idx))) {
+        return false;
+    }
+    for (uintptr_t off = 0; off < length; off += TARGET_PAGE_SIZE) {
+        uint32_t tag;
+        Writer *w = find_writer(start + off, &tag);
+
+        if (w->page == WRITER_NONE ||
+            (w->page != WRITER_MIXED && w->tag != tag)) {
+            continue;
+        }
+        if (w->page < WRITER_MIXED) {
+            vaddr addr = (vaddr)(w->page - 1) << TARGET_PAGE_BITS;
+            CPUTLBEntry *te = tlb_entry(cpu, mmu_idx, addr);
+
+            if (tlb_reset_dirty_range_locked(
+                    &desc->fulltlb[tlb_index(cpu, mmu_idx, addr)], te, start,
+                    length)) {
+                page_map_sync_locked(mmu_idx, te);
+            }
+        } else {
+            all = false;
+        }
+        if (w->page != WRITER_MIXED) {
+            /* After this, or after looking at all entries, there is none */
+            w->page = WRITER_NONE;
+        }
+    }
+    return all;
+}
+#else
+#define note_writer_locked(cpu, mmu_idx, full, ent) \
+    do {                                            \
+    } while (0)
+#endif
+
 /*
  * Called with tlb_c.lock held.
  * Called only from the vCPU context, i.e. the TLB's owner thread.
@@ -1160,6 +1269,11 @@ void tlb_reset_dirty(CPUState *cpu, uintptr_t start, uintptr_t length)
         if (!(cpu->neg.tlb.c.dirty & (1 << mmu_idx))) {
             continue;
         }
+        if (reset_dirty_writers_locked(cpu, mmu_idx, start, length)) {
+            n = 0; /* done */
+        } else if (has_writers(cpu, mmu_idx)) {
+            XEMU_IOS_EXEC_STAT(tlb_reset_dirty_all);
+        }
 #endif
 
         for (i = 0; i < n; i++) {
@@ -1201,6 +1315,10 @@ static void tlb_set_dirty(CPUState *cpu, vaddr addr)
 
         tlb_set_dirty1_locked(te, addr);
         page_map_sync_locked(mmu_idx, te);
+        note_writer_locked(
+            cpu, mmu_idx,
+            &cpu->neg.tlb.d[mmu_idx].fulltlb[tlb_index(cpu, mmu_idx, addr)],
+            te);
     }
 
     for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
@@ -1432,6 +1550,7 @@ void tlb_set_page_full(CPUState *cpu, int mmu_idx,
 
     copy_tlb_helper_locked(te, &tn);
     page_map_sync_locked(mmu_idx, te);
+    note_writer_locked(cpu, mmu_idx, full, te);
     tlb_n_used_entries_inc(cpu, mmu_idx);
     qemu_spin_unlock(&tlb->c.lock);
 }
@@ -1576,6 +1695,8 @@ static bool victim_tlb_hit(CPUState *cpu, size_t mmu_idx, size_t index,
             copy_tlb_helper_locked(tlb, vtlb);
             copy_tlb_helper_locked(vtlb, &tmptlb);
             page_map_sync_locked(mmu_idx, tlb);
+            note_writer_locked(cpu, mmu_idx,
+                               &cpu->neg.tlb.d[mmu_idx].vfulltlb[vidx], tlb);
             if (tlb_entry_is_empty(vtlb)) {
                 /* It went into an empty slot rather than swapping places */
                 tlb_n_used_entries_inc(cpu, mmu_idx);

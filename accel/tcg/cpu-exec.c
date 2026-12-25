@@ -1552,12 +1552,14 @@ void xemu_ios_exec_stats_report(double seconds)
             "xemu_ios: exec: tb_exec=%.0f/s lookup_helper=%.0f/s "
             "(to_epilogue=%.0f/s) tb_lookup=%.0f/s jc_miss=%.0f/s "
             "ht_miss=%.0f/s tlb_flush=%.0f/s jc_flush=%.0f/s jc_scan=%.0f/s "
-            "tlb_reset_dirty=%.0f/s cc_compute_all=%.0f/s |%s\n",
+            "tlb_reset_dirty=%.0f/s (whole tlb %.0f/s) "
+            "cc_compute_all=%.0f/s |%s\n",
             st.tb_exec / seconds, st.lookup_helper / seconds,
             st.lookup_helper_miss / seconds, st.tb_lookup / seconds,
-            st.jc_miss / seconds, st.ht_miss / seconds,
-            st.tlb_flush / seconds, st.jc_flush / seconds, st.jc_scan / seconds,
-            st.tlb_reset_dirty / seconds, st.cc_all / seconds, ops);
+            st.jc_miss / seconds, st.ht_miss / seconds, st.tlb_flush / seconds,
+            st.jc_flush / seconds, st.jc_scan / seconds,
+            st.tlb_reset_dirty / seconds, st.tlb_reset_dirty_all / seconds,
+            st.cc_all / seconds, ops);
     fprintf(stderr,
             "xemu_ios: exec: lookups by kind: direct=%.0f/s ret=%.0f/s "
             "indirect=%.0f/s far=%.0f/s other=%.0f/s | tlb_flush_page=%.0f/s "
