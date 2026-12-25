@@ -151,6 +151,7 @@ final class EmulatorCoreRuntime: ObservableObject {
         state = Self.resolveCoreURL(in: bundle).map(RunState.ready) ??
             .unavailable("libxemu-ios-core.dylib is not embedded.")
         NSLog("Xemu core runtime initialized: %@", String(describing: state))
+        XemuFrameTraceBridge.shared.start()
     }
 
     func refresh(bundle: Bundle = .main) {

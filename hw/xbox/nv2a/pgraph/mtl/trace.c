@@ -19,6 +19,16 @@
 #define TRACE_MIN_DRAWS 600
 /* Draws this small are likely full screen passes or quads */
 #define TRACE_SMALL_DRAW 8
+/* For a frame asked for by a screenshot */
+#define TRACE_MAX_FULL_FRAMES 8
+#define TRACE_MAX_FULL_LINES 5000
+
+static bool trace_requested;
+
+void xemu_ios_trace_frame(void)
+{
+    qatomic_set(&trace_requested, true);
+}
 
 static void write_line(MtlTrace *trace)
 {
@@ -40,7 +50,8 @@ void pgraph_mtl_trace(PGRAPHMtlState *r, const char *format, ...)
 {
     MtlTrace *trace = &r->trace;
 
-    if (!trace->active || trace->lines >= TRACE_MAX_LINES) {
+    if (!trace->active || trace->lines >= (trace->full ? TRACE_MAX_FULL_LINES :
+                                                         TRACE_MAX_LINES)) {
         return;
     }
 
@@ -90,6 +101,60 @@ static bool touches_target(PGRAPHMtlState *r, hwaddr addr, size_t length)
     return false;
 }
 
+/*
+ * The number of a draw's pixel shader. The first time, also log the state it
+ * was made from, with the constants of this draw.
+ */
+static unsigned int trace_shader(PGRAPHMtlState *r, PGRAPHState *pg,
+                                 const MtlProgram *program)
+{
+    MtlTrace *trace = &r->trace;
+    const PshState *psh = &program->state.psh;
+
+    unsigned int number =
+        GPOINTER_TO_UINT(g_hash_table_lookup(trace->shaders, program->psh));
+    if (number) {
+        return number;
+    }
+    number = g_hash_table_size(trace->shaders) + 1;
+    g_hash_table_insert(trace->shaders, program->psh, GUINT_TO_POINTER(number));
+
+    GString *text = g_string_new(NULL);
+    for (int i = 0; i < 4; i++) {
+        g_string_append_printf(text, "%s%u", i ? "," : "",
+                               (psh->shader_stage_program >> (i * 5)) & 0x1f);
+    }
+    g_string_append_printf(text, " inputs %08x control %08x final %08x %08x",
+                           psh->other_stage_input, psh->combiner_control,
+                           psh->final_inputs_0, psh->final_inputs_1);
+    unsigned int stages = MIN(psh->combiner_control & 0xff, 8);
+    for (unsigned int i = 0; i < stages; i++) {
+        g_string_append_printf(
+            text, " | rgb %08x>%08x a %08x>%08x c %08x %08x",
+            psh->rgb_inputs[i], psh->rgb_outputs[i], psh->alpha_inputs[i],
+            psh->alpha_outputs[i],
+            pgraph_reg_r(pg, NV_PGRAPH_COMBINEFACTOR0 + i * 4),
+            pgraph_reg_r(pg, NV_PGRAPH_COMBINEFACTOR1 + i * 4));
+    }
+    g_string_append_printf(text, " | c %08x %08x fog %08x bump",
+                           pgraph_reg_r(pg, NV_PGRAPH_SPECFOGFACTOR0),
+                           pgraph_reg_r(pg, NV_PGRAPH_SPECFOGFACTOR0 + 4),
+                           pgraph_reg_r(pg, NV_PGRAPH_FOGCOLOR));
+    for (int i = 0; i < 3; i++) {
+        uint32_t m[4];
+        float f[4];
+        m[0] = pgraph_reg_r(pg, NV_PGRAPH_BUMPMAT00 + 4 * i);
+        m[1] = pgraph_reg_r(pg, NV_PGRAPH_BUMPMAT01 + 4 * i);
+        m[2] = pgraph_reg_r(pg, NV_PGRAPH_BUMPMAT10 + 4 * i);
+        m[3] = pgraph_reg_r(pg, NV_PGRAPH_BUMPMAT11 + 4 * i);
+        memcpy(f, m, sizeof(f));
+        g_string_append_printf(text, " %g,%g,%g,%g", f[0], f[1], f[2], f[3]);
+    }
+    pgraph_mtl_trace(r, "  shader %u: modes %s", number, text->str);
+    g_string_free(text, TRUE);
+    return number;
+}
+
 void pgraph_mtl_trace_draw(NV2AState *d, const MtlProgram *program,
                            const MtlSurface *color, bool depth,
                            const MtlDraw *draw, unsigned int vertices)
@@ -118,7 +183,8 @@ void pgraph_mtl_trace_draw(NV2AState *d, const MtlProgram *program,
     r->trace.pass_draws++;
 
     /* Every draw of the second traced frame, the notable ones otherwise */
-    bool listed = r->trace.frames == 2 || vertices <= TRACE_SMALL_DRAW;
+    bool listed =
+        r->trace.full || r->trace.frames == 2 || vertices <= TRACE_SMALL_DRAW;
     GString *textures = g_string_new(NULL);
 
     for (int i = 0; i < NV2A_MAX_TEXTURES; i++) {
@@ -161,9 +227,16 @@ void pgraph_mtl_trace_draw(NV2AState *d, const MtlProgram *program,
         }
     }
 
+    char shader[16] = "";
+    if (r->trace.full) {
+        snprintf(shader, sizeof(shader), " s%u", trace_shader(r, pg, program));
+    }
+
     pgraph_mtl_trace(
-        r, "  draw v%u p%u c0 %08x c3 %08x blend %08x at %u,%u %ux%u%s |%s "
-        "const %04x", vertices, pg->primitive_mode,
+        r,
+        "  draw v%u p%u%s c0 %08x c3 %08x blend %08x at %u,%u %ux%u%s |%s "
+        "const %04x",
+        vertices, pg->primitive_mode, shader,
         pgraph_reg_r(pg, NV_PGRAPH_CONTROL_0),
         pgraph_reg_r(pg, NV_PGRAPH_CONTROL_3),
         pgraph_reg_r(pg, NV_PGRAPH_BLEND), draw->scissor_x, draw->scissor_y,
@@ -189,7 +262,10 @@ void pgraph_mtl_trace_flip(NV2AState *d)
                 "display start %08x\n", trace->frames, draws,
                 (unsigned)d->pcrtc.start);
         trace->active = false;
-        if (draws < TRACE_MIN_DRAWS) {
+        if (trace->full) {
+            trace->full = false;
+            g_hash_table_remove_all(trace->shaders);
+        } else if (draws < TRACE_MIN_DRAWS) {
             /* A loading screen or menu after all: try another frame soon */
             trace->frames--;
             trace->next_us = now + G_USEC_PER_SEC;
@@ -197,17 +273,31 @@ void pgraph_mtl_trace_flip(NV2AState *d)
         return;
     }
 
-    if (trace->frames >= TRACE_FRAMES || draws < TRACE_MIN_DRAWS ||
-        now < trace->next_us) {
+    bool requested = qatomic_xchg(&trace_requested, false) &&
+                     trace->full_frames < TRACE_MAX_FULL_FRAMES;
+    if (!requested && (trace->frames >= TRACE_FRAMES ||
+                       draws < TRACE_MIN_DRAWS || now < trace->next_us)) {
         return;
     }
 
     trace->active = true;
-    trace->frames++;
     trace->lines = 0;
-    trace->next_us = now + TRACE_INTERVAL_US;
-    pgraph_mtl_trace(r, "start of frame %u, display start %08x", trace->frames,
-                     (unsigned)d->pcrtc.start);
+    if (requested) {
+        trace->full = true;
+        if (!trace->shaders) {
+            trace->shaders = g_hash_table_new(NULL, NULL);
+        }
+        trace->full_frames++;
+        pgraph_mtl_trace(r,
+                         "start of frame for screenshot %u, display start "
+                         "%08x",
+                         trace->full_frames, (unsigned)d->pcrtc.start);
+    } else {
+        trace->frames++;
+        trace->next_us = now + TRACE_INTERVAL_US;
+        pgraph_mtl_trace(r, "start of frame %u, display start %08x",
+                         trace->frames, (unsigned)d->pcrtc.start);
+    }
 
     MtlSurface *color;
     QTAILQ_FOREACH(color, &r->surfaces, entry) {
@@ -228,4 +318,6 @@ void pgraph_mtl_trace_finalize(PGRAPHMtlState *r)
 {
     write_line(&r->trace);
     r->trace.active = false;
+    r->trace.full = false;
+    g_clear_pointer(&r->trace.shaders, g_hash_table_destroy);
 }

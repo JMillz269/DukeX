@@ -1,6 +1,7 @@
 import Darwin
 import CoreGraphics
 import Foundation
+import UIKit
 
 final class XemuDisplayStatsBridge {
     static let shared = XemuDisplayStatsBridge()
@@ -126,5 +127,41 @@ final class XemuDisplayFramingBridge {
         if let videoModeSymbol = dlsym(handle, "xemu_ios_set_console_video_mode") {
             setConsoleVideoMode = unsafeBitCast(videoModeSymbol, to: SetMode.self)
         }
+    }
+}
+
+/// When a screenshot is taken, has the core log how it draws the next frame, so
+/// that a picture of something drawn wrong comes with what is needed to find it.
+final class XemuFrameTraceBridge {
+    static let shared = XemuFrameTraceBridge()
+
+    private typealias TraceFrame = @convention(c) () -> Void
+    private var observer: NSObjectProtocol?
+
+    func start() {
+        guard observer == nil else {
+            return
+        }
+        observer = NotificationCenter.default.addObserver(
+            forName: UIApplication.userDidTakeScreenshotNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            XemuFrameTraceBridge.traceFrame()
+        }
+    }
+
+    private static func traceFrame() {
+        guard let frameworksURL = Bundle.main.privateFrameworksURL else {
+            return
+        }
+
+        // Only a core that is already loaded: never load it from here.
+        let coreURL = frameworksURL.appendingPathComponent("libxemu-ios-core.dylib")
+        guard let handle = dlopen(coreURL.path, RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD),
+              let symbol = dlsym(handle, "xemu_ios_trace_frame") else {
+            return
+        }
+        unsafeBitCast(symbol, to: TraceFrame.self)()
     }
 }

@@ -257,6 +257,10 @@ typedef struct MtlTrace {
     unsigned int repeats;
     char pass[128];
     unsigned int pass_draws;
+    /* A frame asked for by a screenshot: every draw, and its pixel shader */
+    bool full;
+    unsigned int full_frames;
+    GHashTable *shaders; /* Those described so far, numbered from 1 */
 } MtlTrace;
 
 /*
@@ -456,6 +460,8 @@ void pgraph_mtl_note(PGRAPHMtlState *r, const char *format, ...)
 void pgraph_mtl_trace(PGRAPHMtlState *r, const char *format, ...)
     G_GNUC_PRINTF(2, 3);
 void pgraph_mtl_trace_flip(NV2AState *d);
+/* Called by the app, on any thread: log the next whole frame in detail */
+void xemu_ios_trace_frame(void);
 void pgraph_mtl_trace_draw(NV2AState *d, const MtlProgram *program,
                            const MtlSurface *color, bool depth,
                            const MtlDraw *draw, unsigned int vertices);
