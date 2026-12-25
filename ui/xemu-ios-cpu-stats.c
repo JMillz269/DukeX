@@ -75,18 +75,32 @@ static int compare_names(const void *a, const void *b)
     return x->us > y->us ? -1 : x->us < y->us;
 }
 
+static id process_info(void)
+{
+    return ((id(*)(Class, SEL))objc_msgSend)(objc_getClass("NSProcessInfo"),
+                                             sel_registerName("processInfo"));
+}
+
 static const char *thermal_state(void)
 {
     static const char * const states[] = {
         "nominal", "fair", "serious", "critical",
     };
-    id info = ((id (*)(Class, SEL))objc_msgSend)(
-        objc_getClass("NSProcessInfo"), sel_registerName("processInfo"));
+    id info = process_info();
     long state = info ? ((long (*)(id, SEL))objc_msgSend)(
                             info, sel_registerName("thermalState"))
                       : -1;
 
     return state >= 0 && state < ARRAY_SIZE(states) ? states[state] : "unknown";
+}
+
+/* Low Power Mode lowers the clocks, so numbers with and without it differ */
+static bool low_power_mode(void)
+{
+    id info = process_info();
+
+    return info && ((bool (*)(id, SEL))objc_msgSend)(
+                       info, sel_registerName("isLowPowerModeEnabled"));
 }
 
 typedef struct Power {
@@ -190,8 +204,9 @@ void xemu_ios_cpu_stats_tick(void)
         double elapsed = now - window_start;
         GString *line = g_string_new(NULL);
 
-        g_string_printf(line, "xemu_ios: cpu: total=%.0f%% thermal=%s",
-                        total_us * 100.0 / elapsed, thermal_state());
+        g_string_printf(
+            line, "xemu_ios: cpu: total=%.0f%% thermal=%s low_power=%d",
+            total_us * 100.0 / elapsed, thermal_state(), low_power_mode());
         if (power.energy_nj > window_power.energy_nj &&
             window_power.energy_nj) {
             /* Nanojoules per microsecond are milliwatts */
