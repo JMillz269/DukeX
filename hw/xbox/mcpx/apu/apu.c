@@ -21,6 +21,7 @@
 
 #include "apu_int.h"
 #ifdef CONFIG_IOS
+#include "ui/xemu-ios-qos.h"
 #include "ui/xemu-ios-tcg-profile.h"
 #endif
 
@@ -190,11 +191,100 @@ static void throttle_record_queue(MCPXAPUState *d, int queued_bytes)
     }
 }
 
+#ifdef CONFIG_IOS
+/*
+ * "CPU: Efficiency Threads" = Audio: this thread runs at utility priority, so
+ * that iOS can use the efficiency cores for it. If the emulated CPU waits for
+ * d->lock, the kernel lends this thread its priority meanwhile.
+ *
+ * An EP frame, 8 frames of this thread, has to be done in 5.3 ms. Add up what
+ * they take beyond APU_QOS_BUDGET_NS. A single late one does not matter, some
+ * sound is queued. If it gets too much (new DSP code to translate, slow or busy
+ * cores), go back to normal priority for a while.
+ */
+#define APU_QOS_BUDGET_NS (4 * SCALE_MS)
+#define APU_QOS_LATE_MAX_NS (8 * SCALE_MS)
+#define APU_QOS_NORMAL_EP_FRAMES 1875 /* 10 s */
+
+static struct {
+    int timer_kq; /* -1: leave the priority alone */
+    bool low;
+    int64_t work_ns; /* since the last EP frame, without waits */
+    int64_t late_ns;
+    int normal_ep_frames; /* left at normal priority */
+    int low_ep_frames; /* for the log */
+    int raised;
+} apu_qos = { .timer_kq = -1 };
+
+static void apu_qos_init(void)
+{
+    apu_qos.low = false;
+    apu_qos.work_ns = 0;
+    apu_qos.late_ns = 0;
+    apu_qos.normal_ep_frames = APU_QOS_NORMAL_EP_FRAMES;
+    apu_qos.timer_kq = xemu_ios_qos_wanted(XEMU_IOS_QOS_AUDIO) ? kqueue() : -1;
+    fprintf(stderr, "xemu_ios: qos: mcpx.apu_thread %s\n",
+            apu_qos.timer_kq >= 0 ? "uses utility priority when it can" :
+                                    "keeps its normal priority");
+}
+
+static void apu_qos_finalize(void)
+{
+    if (apu_qos.timer_kq >= 0) {
+        close(apu_qos.timer_kq);
+        apu_qos.timer_kq = -1;
+    }
+}
+
+/* Once per EP frame */
+static void apu_qos_update(void)
+{
+    if (apu_qos.timer_kq < 0) {
+        return;
+    }
+
+    apu_qos.late_ns += apu_qos.work_ns - APU_QOS_BUDGET_NS;
+    apu_qos.late_ns = MAX(apu_qos.late_ns, 0);
+    apu_qos.work_ns = 0;
+
+    if (apu_qos.late_ns > APU_QOS_LATE_MAX_NS) {
+        apu_qos.late_ns = 0;
+        apu_qos.normal_ep_frames = APU_QOS_NORMAL_EP_FRAMES;
+        if (apu_qos.low) {
+            apu_qos.low = xemu_ios_set_low_priority(false) != 0;
+            apu_qos.raised++;
+        }
+    } else if (!apu_qos.low && --apu_qos.normal_ep_frames <= 0) {
+        apu_qos.low = xemu_ios_set_low_priority(true) == 0;
+        apu_qos.normal_ep_frames = APU_QOS_NORMAL_EP_FRAMES;
+    }
+    apu_qos.low_ep_frames += apu_qos.low;
+}
+#endif
+
+/* Waits @ms or less with d->lock released */
+static void throttle_wait(MCPXAPUState *d, int ms)
+{
+#ifdef CONFIG_IOS
+    if (apu_qos.timer_kq >= 0) {
+        qemu_mutex_unlock(&d->lock);
+        xemu_ios_sleep_on_time(apu_qos.timer_kq, ms * 1000);
+        qemu_mutex_lock(&d->lock);
+        return;
+    }
+#endif
+    qemu_cond_timedwait(&d->cond, &d->lock, ms);
+}
+
 static void throttle(MCPXAPUState *d)
 {
     if (d->ep_frame_div % 8) {
         return;
     }
+
+#ifdef CONFIG_IOS
+    apu_qos_update();
+#endif
 
     int64_t start_us = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
     throttle_update_debug(d, start_us);
@@ -206,7 +296,7 @@ static void throttle(MCPXAPUState *d)
             throttle_record_queue(d, queued_bytes);
         }
         while (!d->pause_requested && queued_bytes >= d->monitor.queued_bytes_high) {
-            qemu_cond_timedwait(&d->cond, &d->lock, EP_FRAME_US / 1000);
+            throttle_wait(d, EP_FRAME_US / 1000);
             if (d->pause_requested) {
                 break;
             }
@@ -224,7 +314,7 @@ static void throttle(MCPXAPUState *d)
             now_us = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
             int64_t remaining_ms = (d->next_frame_time_us - now_us) / 1000;
             if (remaining_ms > 0) {
-                qemu_cond_timedwait(&d->cond, &d->lock, remaining_ms);
+                throttle_wait(d, remaining_ms);
             } else {
                 break;
             }
@@ -305,6 +395,7 @@ static void frame_time_end(MCPXAPUState *d, int64_t start_ns)
     }
     frame_time.frames++;
     frame_time.frame_max_ns = MAX(frame_time.frame_max_ns, frame_ns);
+    apu_qos.work_ns += frame_ns - frame_time.part_ns[APU_PART_LOCKED_VOICE];
 
     if (frame_ns >= APU_SLOW_FRAME_NS && slow_lines < 200) {
         slow_lines++;
@@ -322,10 +413,14 @@ static void frame_time_end(MCPXAPUState *d, int64_t start_ns)
     frame_time_print("thread", frame_time.total_ns);
     fprintf(stderr,
             " frames=%d frame_max=%.1fms | cpu waited for it: %d times %.1fms "
-            "max=%.1fms\n",
+            "max=%.1fms | low_priority=%d%% raised=%d\n",
             frame_time.frames, frame_time.frame_max_ns / 1e6,
             qatomic_xchg(&lock_waits, 0), qatomic_xchg(&lock_wait_ns, 0) / 1e6,
-            qatomic_xchg(&lock_wait_max_ns, 0) / 1e6);
+            qatomic_xchg(&lock_wait_max_ns, 0) / 1e6,
+            apu_qos.low_ep_frames * 8 * 100 / frame_time.frames,
+            apu_qos.raised);
+    apu_qos.low_ep_frames = 0;
+    apu_qos.raised = 0;
     dsp_log_stats(d->gp.dsp);
     dsp_log_stats(d->ep.dsp);
 
@@ -401,6 +496,7 @@ static void *mcpx_apu_frame_thread(void *arg)
     MCPXAPUState *d = MCPX_APU_DEVICE(arg);
 #ifdef CONFIG_IOS
     xemu_ios_profile_register_thread("mcpx.apu_thread");
+    apu_qos_init();
 #endif
     qemu_mutex_lock(&d->lock);
     while (!qatomic_read(&d->exiting)) {
@@ -447,6 +543,9 @@ static void *mcpx_apu_frame_thread(void *arg)
 #endif
     }
     qemu_mutex_unlock(&d->lock);
+#ifdef CONFIG_IOS
+    apu_qos_finalize();
+#endif
     return NULL;
 }
 
