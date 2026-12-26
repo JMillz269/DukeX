@@ -1,0 +1,2385 @@
+diff --git a/crates/emu/src/core.rs b/crates/emu/src/core.rs
+index dc73fdc..97a9cdd 100644
+--- a/crates/emu/src/core.rs
++++ b/crates/emu/src/core.rs
+@@ -531,6 +531,9 @@ pub struct DspState {
+     /// external RESET.
+     pub power_state: PowerState,
+ 
++    /// Set by translated code that leaves the instruction at the PC to the run
++    /// loop, to be executed alone.
++    pub step_next: bool,
+     /// Set by translated code when it stores one of M0-M7.
+     pub modifiers_changed: bool,
+     /// A copy of the last word written to a dynamic address, see
+@@ -586,6 +589,7 @@ impl DspState {
+             fault_budget_hint: INVALID_FAULT_BUDGET,
+             power_state: PowerState::Normal,
+             interrupts: InterruptPipeline::new(),
++            step_next: false,
+             modifiers_changed: true,
+             mem_write_sink: 0,
+             mem_read_result: 0,
+diff --git a/crates/emu/src/emit/control.rs b/crates/emu/src/emit/control.rs
+index 0f51170..776676f 100644
+--- a/crates/emu/src/emit/control.rs
++++ b/crates/emu/src/emit/control.rs
+@@ -856,6 +856,11 @@ impl<'a> Emitter<'a> {
+                 self.set_inst_len(1);
+                 self.eval_cc_bool(*cc)
+             }
++            Instruction::Jcc { cc, .. } => {
++                self.set_cycles(4);
++                self.set_inst_len(1);
++                self.eval_cc_bool(*cc)
++            }
+             Instruction::BccLong { cc } => {
+                 self.set_cycles(5);
+                 self.set_inst_len(2);
+diff --git a/crates/emu/src/emit/logical.rs b/crates/emu/src/emit/logical.rs
+index c79749b..0908ebc 100644
+--- a/crates/emu/src/emit/logical.rs
++++ b/crates/emu/src/emit/logical.rs
+@@ -15,7 +15,7 @@ impl<'a> Emitter<'a> {
+                     .ins()
+                     .iconst(types::I32, ((imm as u32) << 8 | 0xFF00FF) as i64);
+                 let r = self.builder.ins().band(sr_val, m);
+-                self.store_reg(reg::SR, r);
++                self.store_mr(r, (!imm as u32) << 8, 0);
+             }
+             1 => {
+                 // AND with CCR (SR bits 7:0) - transparent RMW
+@@ -64,7 +64,7 @@ impl<'a> Emitter<'a> {
+                     .ins()
+                     .iconst(types::I32, ((imm as u32) << 8) as i64);
+                 let r = self.builder.ins().bor(sr_val, bits);
+-                self.store_reg(reg::SR, r);
++                self.store_mr(r, 0, (imm as u32) << 8);
+             }
+             1 => {
+                 // OR with CCR (SR bits 7:0) - transparent RMW
+diff --git a/crates/emu/src/emit/loops.rs b/crates/emu/src/emit/loops.rs
+index bc5e031..559f104 100644
+--- a/crates/emu/src/emit/loops.rs
++++ b/crates/emu/src/emit/loops.rs
+@@ -1,3 +1,4 @@
++use super::paths::Joins;
+ use super::*;
+ 
+ /// Cycles an inline REP/DO loop may run inside one block dispatch before it
+@@ -11,6 +12,16 @@ use super::*;
+ /// cannot tell the values apart.
+ pub(crate) const INLINE_LOOP_QUANTUM: i32 = 4096;
+ 
++/// How things were at the top of an inline loop.
++struct LoopTop {
++    header: Block,
++    hazard_mark: u32,
++    sync_mark: u32,
++    exits_mark: usize,
++    mode: Option<u32>,
++    m_known: [Option<u32>; 8],
++}
++
+ impl<'a> Emitter<'a> {
+     /// Emit a preemption check for an inline-loop backedge. Once this block
+     /// invocation has run `loop_quantum` cycles, spill all state and
+@@ -49,27 +60,7 @@ impl<'a> Emitter<'a> {
+             .ins()
+             .icmp(IntCC::SignedGreaterThanOrEqual, total, quantum);
+ 
+-        let bail = self.builder.create_block();
+-        let cont = self.builder.create_block();
+-        self.builder.ins().brif(exceeded, bail, &[], cont, &[]);
+-
+-        self.builder.switch_to_block(bail);
+-        self.builder.seal_block(bail);
+-        // The bail arm's materialization runs only on the bail path; the
+-        // continue block below must not inherit its `eunz_current`.
+-        let saved_eunz_current = self.eunz_current;
+-        if let Some(result56) = deferred_nz {
+-            self.emit_deferred_nz(result56);
+-        }
+-        self.flush_all_to_memory();
+-        let pc_val = self.builder.ins().iconst(types::I32, resume_pc as i64);
+-        self.store_pc(pc_val);
+-        let ret = self.builder.use_var(self.total_cycles);
+-        self.builder.ins().return_(&[ret]);
+-
+-        self.builder.switch_to_block(cont);
+-        self.builder.seal_block(cont);
+-        self.eunz_current = saved_eunz_current;
++        self.leave_block_if(exceeded, resume_pc, false, deferred_nz);
+     }
+ 
+     /// Mask a value to 16-bit LC width using REG_MASKS[reg::LC].
+@@ -111,6 +102,18 @@ impl<'a> Emitter<'a> {
+         )
+     }
+ 
++    /// Whether `emit_do_inline` can do this DO/DOR instruction: DO FOREVER
++    /// would be an infinite native loop, and a count from SSH pops the stack.
++    pub(super) fn is_inlineable_do(inst: &Instruction) -> bool {
++        match inst {
++            Instruction::DoForever | Instruction::DorForever => false,
++            Instruction::DoReg { reg_idx } | Instruction::DorReg { reg_idx } => {
++                *reg_idx as usize != reg::SSH
++            }
++            _ => true,
++        }
++    }
++
+     /// Extract the absolute loop-end address (LA) from a DO/DOR instruction.
+     pub(super) fn compute_do_la(inst: &Instruction, pc: u32, next_word: u32) -> u32 {
+         match inst {
+@@ -130,302 +133,6 @@ impl<'a> Emitter<'a> {
+         }
+     }
+ 
+-    /// Check whether a DO loop body [body_start, la] can be safely inlined.
+-    ///
+-    /// Returns true only if the body contains no block terminators, no
+-    /// peripheral writes that may set idle, no P-memory writes, fits
+-    /// within the block size limit, and doesn't cross an outer DO loop
+-    /// boundary.
+-    pub(super) fn is_do_body_inlineable(
+-        map: &MemoryMap,
+-        body_start: u32,
+-        la: u32,
+-        outer_stop_pc: u32,
+-    ) -> bool {
+-        Self::is_do_body_inlineable_inner(map, body_start, la, outer_stop_pc, 0)
+-    }
+-
+-    pub(super) fn is_do_body_inlineable_inner(
+-        map: &MemoryMap,
+-        body_start: u32,
+-        la: u32,
+-        outer_stop_pc: u32,
+-        depth: u32,
+-    ) -> bool {
+-        const MAX_NESTING_DEPTH: u32 = 8;
+-        if depth > MAX_NESTING_DEPTH {
+-            return false;
+-        }
+-        let p_end = map.p_space_end();
+-        // Body must fit within PRAM bounds.
+-        if la >= p_end {
+-            return false;
+-        }
+-        // Body must not reach an enclosing DO loop's boundary. Ending at
+-        // the same address as the enclosing loop is not a nest the inlined
+-        // shape can express: hardware ends only the innermost loop there, so
+-        // the enclosing one restores its LA behind a PC that has already
+-        // passed it and never terminates - which is what the
+-        // instruction-at-a-time and block-boundary paths both do. The inlined
+-        // form ends both, because the block's own end-of-loop handling fires
+-        // at the same instruction as the inline loop's exit. `outer_stop_pc`
+-        // is the enclosing loop's LA+1 (or u32::MAX outside a loop), so
+-        // rejecting equality here covers both a lexically nested DO and a
+-        // block compiled inside a loop the translator cannot see.
+-        if la + 1 >= outer_stop_pc {
+-            return false;
+-        }
+-        // Body must start at or before LA (non-empty body).
+-        if body_start > la {
+-            return false;
+-        }
+-
+-        let mut body_pc = body_start;
+-        let mut count = 0u32;
+-        const MAX_INLINE_LEN: u32 = 64;
+-
+-        // Open forward-skip merge targets, innermost last (see
+-        // `forward_skip_target`). The emitter closes a skip when the walk
+-        // reaches its target, so targets must land on top-level
+-        // instruction boundaries: anything else leaves the stack non-empty
+-        // at la+1 and rejects the body.
+-        let mut open_skips: Vec<u32> = Vec::new();
+-
+-        while body_pc <= la {
+-            while open_skips.last() == Some(&body_pc) {
+-                open_skips.pop();
+-            }
+-            if body_pc >= p_end {
+-                return false;
+-            }
+-            let opcode = map.read_pram(body_pc);
+-            let inst = decode::decode(opcode);
+-            let inst_len = decode::instruction_length(&inst);
+-
+-            let nw = map.read_pram(mask_pc(body_pc + 1));
+-            if let Some(target) = Self::forward_skip_target(&inst, body_pc, nw) {
+-                // Forward only, staying strictly inside the body (a
+-                // branch to LA+1 would leave the loop frame active
+-                // without running the loop-end machinery), and
+-                // well-nested inside any enclosing open skip.
+-                if target < body_pc + inst_len || target > la {
+-                    return false;
+-                }
+-                if let Some(&enclosing) = open_skips.last()
+-                    && target > enclosing
+-                {
+-                    return false;
+-                }
+-                open_skips.push(target);
+-                body_pc += inst_len;
+-                count += 1;
+-                continue;
+-            }
+-
+-            if Self::is_do_instruction(&inst) {
+-                // A DO/REP under conditional control needs loop-scope and
+-                // flush mechanics inside a conditional arm the emitter
+-                // does not support - keep skip regions loop-free.
+-                if !open_skips.is_empty() {
+-                    return false;
+-                }
+-                // DO FOREVER cannot be inlined (infinite native loop)
+-                if matches!(inst, Instruction::DoForever | Instruction::DorForever) {
+-                    return false;
+-                }
+-                // Nested DO/DOR: recursively check if the inner body is safe.
+-                let nw = map.read_pram(mask_pc(body_pc + 1));
+-                let inner_la = Self::compute_do_la(&inst, body_pc, nw);
+-                // The inner loop must end strictly before the outer's LA;
+-                // the recursive call's `outer_stop_pc` check says the same
+-                // thing, this is just the early-out.
+-                if inner_la >= la {
+-                    return false;
+-                }
+-                let inner_body_start = body_pc + 2;
+-                if !Self::is_do_body_inlineable_inner(
+-                    map,
+-                    inner_body_start,
+-                    inner_la,
+-                    la + 1,
+-                    depth + 1,
+-                ) {
+-                    return false;
+-                }
+-                let inner_count = Self::count_body_instructions(map, inner_body_start, inner_la);
+-                count += 1 + inner_count;
+-                body_pc = inner_la + 1;
+-                continue;
+-            }
+-
+-            if Self::is_block_terminator(&inst) {
+-                return false;
+-            }
+-            if Self::needs_exit_check(&inst) {
+-                return false;
+-            }
+-            if Self::writes_p_memory(&inst) {
+-                return false;
+-            }
+-            // A fault-arming instruction inside an inline body would post
+-            // its armed stream-word budget mid-loop and iterate uncharged;
+-            // the block-boundary path bails at the armer instead (see
+-            // emit_fault_arm_bail).
+-            if Self::may_arm_stack_fault(&inst) {
+-                return false;
+-            }
+-
+-            if Self::is_rep_instruction(&inst) {
+-                if !open_skips.is_empty() {
+-                    return false;
+-                }
+-                // REP consumes itself (1 word) + the repeated instruction.
+-                let rep_next = body_pc + 1;
+-                if rep_next >= p_end {
+-                    return false;
+-                }
+-                let rep_opcode = map.read_pram(rep_next);
+-                let rep_inst = decode::decode(rep_opcode);
+-                let rep_len = decode::instruction_length(&rep_inst);
+-                // The repeated instruction must also be safe - including
+-                // not arming faults mid-loop, and not being the
+-                // manual-restricted REP/DO target the legacy fallback in
+-                // emit_block handles.
+-                if Self::is_block_terminator(&rep_inst)
+-                    || Self::needs_exit_check(&rep_inst)
+-                    || Self::writes_p_memory(&rep_inst)
+-                    || Self::may_arm_stack_fault(&rep_inst)
+-                    || Self::is_rep_instruction(&rep_inst)
+-                    || Self::is_do_instruction(&rep_inst)
+-                {
+-                    return false;
+-                }
+-                // REP + repeated instruction must fit within the loop body.
+-                if rep_next + rep_len > la + 1 {
+-                    return false;
+-                }
+-                body_pc = rep_next + rep_len;
+-                count += 2;
+-            } else {
+-                body_pc += inst_len;
+-                count += 1;
+-            }
+-        }
+-
+-        // Instructions must tile [body_start, la+1) exactly.
+-        if body_pc != la + 1 {
+-            return false;
+-        }
+-        // Every skip target must have landed on a top-level instruction
+-        // boundary at or before LA.
+-        if !open_skips.is_empty() {
+-            return false;
+-        }
+-        // Practical size limit.
+-        if count > MAX_INLINE_LEN {
+-            return false;
+-        }
+-        true
+-    }
+-
+-    /// Check whether the skip region of a straight-line forward branch at
+-    /// `branch_pc` (taken target `target`, from `forward_skip_target`) can
+-    /// compile as a structured conditional skip inside `emit_block`
+-    /// instead of terminating the block. Same rules as the in-loop scan
+-    /// minus the loop-frame ones, with one addition: exit-check
+-    /// instructions (peripheral writes) are allowed in the region - their
+-    /// early-return spill (`flush_all_to_memory`) is side-path safe, and
+-    /// the skip opener flushed the promotion cache, so memory is current
+-    /// on the return path too. The merge target must stay strictly inside
+-    /// any enclosing DO frame (`stop_pc` = LA+1): a taken branch to LA+1
+-    /// would otherwise become a sequential arrival there and trigger the
+-    /// run loop's loop-back where hardware does not loop.
+-    ///
+-    /// Returns the region's instruction count (nested skip openers
+-    /// included) for the caller's block budget, or None to fall back to
+-    /// the block-terminator form.
+-    pub(super) fn straightline_skip_region_len(
+-        map: &MemoryMap,
+-        branch_pc: u32,
+-        branch_len: u32,
+-        target: u32,
+-        stop_pc: u32,
+-    ) -> Option<u32> {
+-        let p_end = map.p_space_end();
+-        if target < branch_pc + branch_len || target >= stop_pc || target > p_end {
+-            return None;
+-        }
+-        // Open nested skip targets, innermost last (see the in-loop scan).
+-        let mut open_skips: Vec<u32> = Vec::new();
+-        let mut pc = branch_pc + branch_len;
+-        let mut count = 0u32;
+-        while pc < target {
+-            while open_skips.last() == Some(&pc) {
+-                open_skips.pop();
+-            }
+-            let inst = decode::decode(map.read_pram(pc));
+-            let inst_len = decode::instruction_length(&inst);
+-            let nw = map.read_pram(mask_pc(pc + 1));
+-
+-            if let Some(inner) = Self::forward_skip_target(&inst, pc, nw) {
+-                // Forward and well-nested inside the innermost open region.
+-                if inner < pc + inst_len || inner > *open_skips.last().unwrap_or(&target) {
+-                    return None;
+-                }
+-                open_skips.push(inner);
+-                pc += inst_len;
+-                count += 1;
+-                continue;
+-            }
+-            if Self::is_do_instruction(&inst)
+-                || Self::is_rep_instruction(&inst)
+-                || Self::is_block_terminator(&inst)
+-                || Self::writes_p_memory(&inst)
+-            {
+-                return None;
+-            }
+-            pc += inst_len;
+-            count += 1;
+-        }
+-        // A two-word instruction straddling a merge point misaligns the
+-        // region: the outer target via the overshoot check, a nested one
+-        // by never popping (only nested targets equal to the outer merge
+-        // may remain; emission closes those LIFO at the merge itself).
+-        if pc != target || open_skips.iter().any(|&t| t != target) {
+-            return None;
+-        }
+-        Some(count)
+-    }
+-
+-    /// Count instructions in a DO loop body [body_start, la] for the
+-    /// emit_block instruction budget. Only called after is_do_body_inlineable
+-    /// returned true, so we know the body is well-formed.
+-    pub(super) fn count_body_instructions(map: &MemoryMap, body_start: u32, la: u32) -> u32 {
+-        let mut body_pc = body_start;
+-        let mut count = 0u32;
+-        while body_pc <= la {
+-            let opcode = map.read_pram(body_pc);
+-            let inst = decode::decode(opcode);
+-            if Self::is_do_instruction(&inst) {
+-                let nw = map.read_pram(mask_pc(body_pc + 1));
+-                let inner_la = Self::compute_do_la(&inst, body_pc, nw);
+-                let inner_body_start = body_pc + 2;
+-                let inner_count = Self::count_body_instructions(map, inner_body_start, inner_la);
+-                count += 1 + inner_count;
+-                body_pc = inner_la + 1;
+-            } else if Self::is_rep_instruction(&inst) {
+-                let rep_opcode = map.read_pram(mask_pc(body_pc + 1));
+-                let rep_inst = decode::decode(rep_opcode);
+-                body_pc += 1 + decode::instruction_length(&rep_inst);
+-                count += 2;
+-            } else {
+-                body_pc += decode::instruction_length(&inst);
+-                count += 1;
+-            }
+-        }
+-        count
+-    }
+-
+     /// Emit a REP instruction as an inline Cranelift loop. The repeated
+     /// instruction (next in pram) executes LC times inside a native loop.
+     ///
+@@ -451,74 +158,26 @@ impl<'a> Emitter<'a> {
+         // is do-while-style with an entry annul guard: REP with LC=0
+         // executes the target zero times (hardware-verified; diverges from
+         // the 56300FM's "65,536 repeats") by branching straight to the
+-        // merge, and the loop's exit edge leaves from the LC-decrement at
++        // join, and the loop's exit edge leaves from the LC-decrement at
+         // the body's bottom - so a deferred E/U/N/Z result, defined in the
+         // body, dominates the exit where it materializes. The pre-loop
+         // block still sits between the guard and the body, so no control
+         // path into the loop bypasses its deferred register loads.
+-        let pre_loop = self.builder.create_block();
+-        let loop_top = self.builder.create_block();
+-        let loop_exit = self.builder.create_block();
+-        let after_loop = self.builder.create_block();
+-
+-        self.flush_pending_cycles(); // flush pre-REP cycles before entering loop
+-        // Pre-REP CCR state must materialize before the loop: the body may
+-        // execute zero times, and a set_pending inside it would strand the
+-        // pre-REP computation on the skip path.
+-        self.flush_pending_flags();
+-        // Flush dirty registers before the loop: the body may execute zero
+-        // times, and a flush/invalidate inside it (e.g. a P-memory-writing
+-        // target) clears compile-time dirty flags globally - without this,
+-        // pre-REP register state would never reach memory on the skip path.
+-        self.flush_promoted();
+         let zero = self.builder.ins().iconst(types::I32, 0);
+         let annul = self.builder.ins().icmp(IntCC::Equal, lc_val, zero);
+-        self.builder
+-            .ins()
+-            .brif(annul, after_loop, &[], pre_loop, &[]);
+-        self.builder.switch_to_block(loop_top);
+-        // Don't seal loop_top yet - back-edge pending
++        let annulled = self.split_path(annul);
++        let top = self.enter_loop();
+ 
+-        // 4. Push loop scope; the body IS the loop head: run the repeated
+-        // instruction, then decrement and test at the bottom.
+-        self.push_loop_scope(pre_loop);
+-        // Snapshot the hazard counter (see emit_do_inline): the body may
+-        // defer its final flag computation across the back edge only if it
+-        // emits no site that could observe SR mid-iteration.
+-        let hazard_mark = self.defer_hazard_sites;
+-        let sync_mark = self.sync_sites;
+-        // Each iteration re-enters here with the quarter possibly elided.
+-        self.eunz_current = false;
++        // 4. The body IS the loop head: run the repeated instruction, then
++        // decrement and test at the bottom.
+         let lc_cur = self.load_reg(reg::LC);
+         self.emit_instruction(&next_inst, next_pc, next_next_word);
+ 
+-        // 5. Decrement LC and branch: back to the top, or out.
+-        self.flush_pending_cycles(); // flush body cycles once per iteration
+-        // The body's final CCR update materializes once per iteration. When
+-        // nothing in the body can observe SR mid-iteration, the E/U/N/Z
+-        // helper call - a pure overwrite, dead on every iteration but the
+-        // last - defers to the loop exit and runs once, on the final
+-        // iteration's result; the sticky/overwrite V/C/L/SM half still
+-        // lands per iteration. REP is not preemptible (silicon locks out
+-        // interrupts for its duration, and no quantum check is emitted),
+-        // so the exit is the only materialization site.
+-        let deferred_nz = if self.defer_hazard_sites == hazard_mark {
+-            self.flush_pending_flags_backedge_deferring_eunz()
+-        } else {
+-            self.flush_pending_flags();
+-            None
+-        };
+-        // Flush the body's register writes to memory each iteration:
+-        // conditional-arm merges invalidate their destinations, and the
+-        // resulting inline memory reloads re-execute every iteration -
+-        // memory must be current at each iteration boundary for those
+-        // reloads to be sound (mirrors emit_do_inline). A body that has none
+-        // keeps its registers in variables; they stay marked dirty, and the
+-        // exit writes them once.
+-        let synced = self.sync_sites != sync_mark;
+-        if synced {
+-            self.flush_promoted();
+-        }
++        // 5. Decrement LC and branch: back to the top, or out. REP is not
++        // preemptible (silicon locks out interrupts for its duration, and no
++        // quantum check is emitted), so the exit is the only materialization
++        // site of a deferred E/U/N/Z.
++        let (synced, deferred_nz) = self.emit_loop_bottom(&top);
+         // Decrement the top-of-body SSA value (lc_cur), not a load_reg: a
+         // flush/invalidate inside the body (callback reads, P writes)
+         // would otherwise turn this into a stale memory reload and the
+@@ -534,264 +193,273 @@ impl<'a> Emitter<'a> {
+             self.flush_reg(reg::LC);
+         }
+         let done = self.builder.ins().icmp(IntCC::Equal, new_lc, zero);
+-        self.builder.ins().brif(done, loop_exit, &[], loop_top, &[]);
++        let loop_exit = self.builder.create_block();
++        self.builder
++            .ins()
++            .brif(done, loop_exit, &[], top.header, &[]);
+ 
+         // 6. Pop loop scope and emit pre-loop block with targeted loads
+-        self.pop_loop_scope(loop_top);
++        self.pop_loop_scope(top.header);
+ 
+         // 7. Loop exit: materialize the deferred backedge E/U/N/Z call on
+         // the last iteration's result (this edge leaves the body bottom,
+-        // so the body-defined value dominates it), then merge.
++        // so the body-defined value dominates it), then join.
+         self.builder.switch_to_block(loop_exit);
+         self.builder.seal_block(loop_exit);
+         if let Some(result56) = deferred_nz {
+             self.emit_deferred_nz(result56);
+         }
+-        self.flush_promoted();
+-        self.builder.ins().jump(after_loop, &[]);
+-
+-        // 8. Merge point (loop exit or annul skip). Both incoming paths
+-        // left memory authoritative; invalidate the promotion cache so
+-        // downstream code reloads from memory instead of using
+-        // body-defined variables that are undefined on the annul path.
+-        self.builder.switch_to_block(after_loop);
+-        self.builder.seal_block(after_loop);
+-        // The annul path skips the loop (and any exit materialization),
+-        // so the quarter is not provably current past the merge.
++        let done = self.leave_path();
++        self.join_paths(vec![annulled, done]);
++
++        // 8. Restore LC from TEMP
++        self.store_reg(reg::LC, old_lc);
++        // Also with LC=0, when nothing has set it: this is not a branch
++        self.set_inst_len(1);
++    }
++
++    /// How many loops are active at once in the innermost loop of the inlined
++    /// loop with the body [`start`, `la`].
++    fn loop_nest_depth(map: &MemoryMap, start: u32, la: u32) -> u32 {
++        let mut pc = start;
++        let mut inner = 0;
++        while pc <= la {
++            let inst = decode::decode(map.read_pram(pc));
++            if Self::is_do_instruction(&inst) {
++                let inner_la = Self::compute_do_la(&inst, pc, map.read_pram(mask_pc(pc + 1)));
++                inner = inner.max(Self::loop_nest_depth(map, pc + 2, inner_la));
++                pc = inner_la;
++            }
++            pc += decode::instruction_length(&inst).min(la + 1 - pc);
++        }
++        1 + inner
++    }
++
++    /// Start a loop: the code from here on is its body.
++    fn enter_loop(&mut self) -> LoopTop {
++        let pre_loop = self.builder.create_block();
++        let header = self.builder.create_block();
++        self.builder.ins().jump(pre_loop, &[]);
++        self.builder.switch_to_block(header);
++        // Don't seal the header yet - back-edge pending
++        self.push_loop_scope(pre_loop);
++        // Each iteration re-enters here with the quarter possibly elided (see
++        // emit_loop_bottom)
+         self.eunz_current = false;
+-        self.invalidate_promoted();
+-
+-        // 9. Restore LC from TEMP - and flush it: the invalidate above
+-        // makes downstream loads (e.g. an enclosing inline-DO's LC
+-        // decrement) reload from memory, which still holds the REP's
+-        // exhausted count until this store reaches it.
+-        let saved_lc = self.load_reg(reg::TEMP);
+-        self.store_reg(reg::LC, saved_lc);
+-        self.flush_reg(reg::LC);
++        LoopTop {
++            header,
++            hazard_mark: self.defer_hazard_sites,
++            sync_mark: self.sync_sites,
++            exits_mark: self.side_exits.len(),
++            mode: self.mode,
++            m_known: self.m_known,
++        }
++    }
++
++    /// The end of a loop body, before the branch back.
++    ///
++    /// The body's final CCR update materializes here, once per iteration. When
++    /// nothing in the body can observe SR mid-iteration, the E/U/N/Z helper
++    /// call - a pure overwrite, so dead on every iteration but the last - is
++    /// returned instead, for `emit_deferred_nz` where the loop is left. The
++    /// V/C/L/SM half still lands per iteration: L and the SM V/L are sticky
++    /// ORs. The exit edges leave from the body's bottom, so the body-defined
++    /// result dominates every materialization site.
++    ///
++    /// Also flushes the body's register writes to memory if anything in it
++    /// syncs with memory, and returns whether: such a site was emitted for the
++    /// registers that were newer than memory in the first iteration, but in a
++    /// later one others may be. A body without any keeps its registers in
++    /// variables; they stay marked dirty, and whatever leaves the loop writes
++    /// them.
++    fn emit_loop_bottom(&mut self, top: &LoopTop) -> (bool, Option<Value>) {
++        self.flush_pending_cycles();
++        let deferred_nz = if self.defer_hazard_sites == top.hazard_mark {
++            self.flush_pending_flags_backedge_deferring_eunz()
++        } else {
++            self.flush_pending_flags();
++            None
++        };
++        let synced = self.sync_sites != top.sync_mark;
++        if synced {
++            self.flush_promoted();
++        } else {
++            self.carry_dirty_to_exits(top.exits_mark);
++        }
++        // The body was emitted for what was known at its top, which has to be
++        // so again
++        self.mode_unsound |= top.mode.is_some() && self.mode != top.mode;
++        self.m_unsound |= top
++            .m_known
++            .iter()
++            .zip(&self.m_known)
++            .any(|(top, now)| top.is_some() && top != now);
++        (synced, deferred_nz)
+     }
+ 
+     /// Emit a DO/DOR instruction as an inline Cranelift loop. The loop body
+     /// [do_pc+2, la] executes LC times inside a native loop with no per-
+     /// iteration run-loop overhead.
+     ///
+-    /// Only called from `emit_block()` after `is_do_body_inlineable` returns
+-    /// true. The caller must advance `pc` past the entire loop (to `la + 1`).
++    /// Only for a body that `inline_do_length` accepts. The caller must advance
++    /// `pc` past the entire loop (to `la + 1`).
+     pub(super) fn emit_do_inline(&mut self, do_inst: &Instruction, do_pc: u32, la: u32) {
+-        // 1. DO setup: push stack, set LA/LC/LF.
+-        let overhead_cycles: i64 = 5; // all DO/DOR variants: Table A-1
+-        self.set_inst_len(2);
+-        self.set_cycles(overhead_cycles);
++        // 1. The pushes. Two free levels for each loop in this nest are nearly
++        // always there; if not, leave it to the run loop, which steps this
++        // instruction and so gets the stack error, if there is one, right to
++        // the word.
++        let sp = self.load_reg(reg::SP);
++        if self.scope_stack.len() == 1 {
++            let levels = 2 * Self::loop_nest_depth(self.map, do_pc + 2, la);
++            let full = self.builder.ins().icmp_imm_u(
++                IntCC::UnsignedGreaterThanOrEqual,
++                sp,
++                16u32.saturating_sub(levels) as i64,
++            );
++            self.leave_block_if(full, do_pc, true, None);
++        }
+ 
++        self.set_inst_len(2);
++        self.set_cycles(5); // all DO/DOR variants: Table A-1
+         let lc_val = self.emit_do_lc_value(do_inst);
++
++        let old_la = self.load_reg(reg::LA);
++        let old_la = self.mask24(old_la);
++        let old_lc = self.load_reg(reg::LC);
++        let old_lc = self.mask24(old_lc);
++        // Guest-visible: it goes to the stack
++        let old_sr = self.load_reg(reg::SR);
++        let ret_val = self
++            .builder
++            .ins()
++            .iconst(types::I32, mask_pc(do_pc + 2) as i64);
++        let level = self.builder.ins().uextend(self.ptr_ty, sp);
++        let level = self.builder.ins().ishl_imm_u(level, 2);
++        let level = self.builder.ins().iadd(self.state_ptr, level);
++        for (at, ssh, ssl) in [(1, old_la, old_lc), (2, ret_val, old_sr)] {
++            let off = OFF_STACK + at * 4;
++            self.builder.ins().store(Self::flags(), ssh, level, off);
++            self.builder
++                .ins()
++                .store(Self::flags(), ssl, level, off + 64);
++        }
++        // SSH and SSL as they are once this loop is gone from the stack
++        let top_ssh = self
++            .builder
++            .ins()
++            .load(types::I32, Self::flags(), level, OFF_STACK);
++        let top_ssl = self
++            .builder
++            .ins()
++            .load(types::I32, Self::flags(), level, OFF_STACK + 64);
++        self.store_reg(reg::SSH, top_ssh);
++        self.store_reg(reg::SSL, top_ssl);
++
++        // 2. A loop with LC=0 is not executed. SP, SC, LA, LC and SR are as
++        // they were before on that path.
++        let zero = self.builder.ins().iconst(types::I32, 0);
++        let annul = self.builder.ins().icmp(IntCC::Equal, lc_val, zero);
++        let annulled = self.split_path(annul);
++
++        // 3. In the loop
++        let in_loop_sp = self.builder.ins().iadd_imm_s(sp, 2);
++        self.store_reg(reg::SP, in_loop_sp);
++        let sc = self.load_reg(reg::SC);
++        let sc = self.builder.ins().iadd_imm_s(sc, 2);
++        let sc = self.builder.ins().band_imm_u(sc, 0x1F);
++        self.store_reg(reg::SC, sc);
++        self.store_reg(reg::SSH, ret_val);
++        self.store_reg(reg::SSL, old_sr);
+         let la_val = self.builder.ins().iconst(types::I32, la as i64);
+-        let forever = matches!(do_inst, Instruction::DoForever | Instruction::DorForever);
+-        self.emit_do_setup(la_val, lc_val, do_pc + 2, forever);
+-
+-        // The DO header pushes can post a stack-error core fault
+-        // (overflow at SP=15) with an armed stream-word budget. An
+-        // inline loop cannot honor the Armed model's word-granular
+-        // annulment mid-block, so bail out to the run loop before the
+-        // body executes, resuming at the body's first instruction -
+-        // step-mode delivery then counts the silicon budget from there
+-        // (probe_do_overflow block-mode divergence).
+-        // Mirrors emit_loop_budget_check's bail mechanics.
+-        self.flush_pending_cycles();
+-        let fb = self.builder.ins().load(
+-            types::I32,
+-            Self::flags(),
+-            self.state_ptr,
+-            OFF_INTERRUPT_FAULT_BUDGET,
+-        );
+-        // INVALID_FAULT_BUDGET == 0xFFFF_FFFF == -1 as i32.
+-        let invalid = self.builder.ins().iconst(types::I32, -1);
+-        let faulted = self.builder.ins().icmp(IntCC::NotEqual, fb, invalid);
+-        let fault_bail = self.builder.create_block();
+-        let no_fault = self.builder.create_block();
+-        self.builder
++        self.store_reg(reg::LA, la_val);
++        self.store_reg(reg::LC, lc_val);
++        // Set LF, clear FV (a regular DO nested inside DO FOREVER must not
++        // inherit the FV=1 from the outer loop).
++        let lf_fv = (1u32 << sr::LF) | (1u32 << sr::FV);
++        let sr_val = self.builder.ins().bor_imm_u(old_sr, 1i64 << sr::LF);
++        let sr_val = self
++            .builder
+             .ins()
+-            .brif(faulted, fault_bail, &[], no_fault, &[]);
+-        self.builder.switch_to_block(fault_bail);
+-        self.builder.seal_block(fault_bail);
+-        // Loop machinery's own spill - see emit_loop_preemption_check.
+-        self.flush_all_to_memory();
+-        let resume = self.builder.ins().iconst(types::I32, (do_pc + 2) as i64);
+-        self.store_pc(resume);
+-        let ret = self.builder.use_var(self.total_cycles);
+-        self.builder.ins().return_(&[ret]);
+-        self.builder.switch_to_block(no_fault);
+-        self.builder.seal_block(no_fault);
+-
+-        // 2. Create Cranelift loop with deferred pre-loop block.
+-        let pre_loop = self.builder.create_block();
+-        let loop_header = self.builder.create_block();
+-        let loop_exit = self.builder.create_block();
+-        let after_loop = self.builder.create_block();
+-
+-        // Check for DO annul (LC=0): skip body entirely
+-        self.flush_pending_cycles(); // flush pre-DO cycles before entering loop
+-        // Pre-DO CCR state must materialize before the annul branch: a
+-        // set_pending inside the body would strand it on the skip path.
+-        self.flush_pending_flags();
+-        // Flush dirty registers before the annul branch (mirroring
+-        // emit_rep_inline): the body may be annulled, and a flush inside
+-        // it clears compile-time dirty flags globally - without this,
+-        // pre-DO register state never reaches memory on the annul path.
+-        self.flush_promoted();
+-        self.emit_do_annul_check(lc_val, forever, do_pc, la, after_loop, true);
+-        self.builder.ins().jump(pre_loop, &[]);
+-        self.builder.switch_to_block(loop_header);
+-        // Don't seal loop_header yet -- back-edge coming.
++            .band_imm_u(sr_val, !(1u32 << sr::FV) as i64);
++        self.store_ccr(sr_val);
+ 
+-        // 3. Push loop scope and emit all body instructions [do_pc+2, la].
+-        self.push_loop_scope(pre_loop);
+-        // Snapshot the hazard counter: the body may defer its final flag
+-        // computation across the back edge only if it emits no site that
+-        // could observe SR (or leave compiled code) mid-iteration.
+-        let hazard_mark = self.defer_hazard_sites;
+-        let sync_mark = self.sync_sites;
+-        // Each iteration re-enters here with the quarter possibly elided.
+-        self.eunz_current = false;
++        // 4. The body, [do_pc+2, la]
++        let top = self.enter_loop();
+         let body_start = do_pc + 2;
+         let mut body_pc = body_start;
+-        // Open forward skips: (merge target, merge block, conditional
+-        // state), innermost last. `is_do_body_inlineable` validated the
+-        // nesting, so every target lands on a top-level boundary at or
+-        // before LA and skip regions contain no DO/REP.
+-        let mut open_skips: Vec<(u32, Block, ConditionalState)> = Vec::new();
++        let mut joins = Joins::new();
+         while body_pc <= la {
+-            while open_skips.last().is_some_and(|(t, _, _)| *t == body_pc) {
+-                let (_, merge_blk, mut cond_state) = open_skips.pop().unwrap();
+-                // Path-accurate cycles: the fall-through arm's cycle
+-                // charge lands inside the arm, matching step mode where
+-                // skipped instructions never execute.
+-                self.flush_pending_cycles();
+-                self.end_conditional_arm(&mut cond_state);
+-                self.builder.ins().jump(merge_blk, &[]);
+-                self.builder.switch_to_block(merge_blk);
+-                self.builder.seal_block(merge_blk);
+-                self.merge_conditional(&cond_state);
+-            }
++            self.emit_joins(&mut joins, body_pc);
+             let opcode = self.map.read_pram(body_pc);
+             let nw = self.map.read_pram(mask_pc(body_pc + 1));
+             let inst = decode::decode(opcode);
+-
+-            if let Some(target) = Self::forward_skip_target(&inst, body_pc, nw) {
+-                let inst_len = decode::instruction_length(&inst);
+-                debug_assert!(target >= body_pc + inst_len && target <= la);
+-                // The predicate runs unconditionally (operand read
+-                // side effects included), exactly as the branch
+-                // instruction would evaluate it.
+-                self.cur_inst_pc = body_pc;
+-                self.cur_decode_len = inst_len;
+-                let taken = self.emit_skip_predicate(&inst);
+-                let merge_blk = self.builder.create_block();
+-                let fall_blk = self.builder.create_block();
+-                let cond_state = self.begin_conditional_skip();
+-                self.builder
+-                    .ins()
+-                    .brif(taken, merge_blk, &[], fall_blk, &[]);
+-                self.builder.switch_to_block(fall_blk);
+-                self.builder.seal_block(fall_blk);
+-                open_skips.push((target, merge_blk, cond_state));
++            let inst_len = decode::instruction_length(&inst);
++            if !joins.live {
+                 body_pc += inst_len;
+                 continue;
+             }
+-
+-            if Self::is_do_instruction(&inst) {
++            if let Some(target) = Self::forward_target(&inst, body_pc, nw) {
++                self.emit_forward_branch(&mut joins, &inst, body_pc, target);
++                body_pc += inst_len;
++            } else if Self::is_do_instruction(&inst) {
+                 let inner_la = Self::compute_do_la(&inst, body_pc, nw);
+                 self.emit_do_inline(&inst, body_pc, inner_la);
+                 body_pc = inner_la + 1;
+             } else if Self::is_rep_instruction(&inst) {
+                 self.emit_rep_inline(&inst, body_pc);
+                 let rep_next = body_pc + 1;
+-                let rep_opcode = self.map.read_pram(rep_next);
+-                let rep_inst = decode::decode(rep_opcode);
+-                let rep_len = decode::instruction_length(&rep_inst);
+-                body_pc = rep_next + rep_len;
++                let rep_inst = decode::decode(self.map.read_pram(rep_next));
++                body_pc = rep_next + decode::instruction_length(&rep_inst);
+             } else {
+                 self.emit_instruction(&inst, body_pc, nw);
+-                body_pc += decode::instruction_length(&inst);
++                body_pc += inst_len;
+             }
+         }
++        debug_assert!(joins.is_empty() && joins.live);
+ 
+-        debug_assert!(open_skips.is_empty());
+-
+-        // 4. Decrement LC, check loop continuation.
+-        self.flush_pending_cycles(); // flush body cycles once per iteration
+-        // The body's final CCR update materializes once per iteration here.
+-        // When nothing in the body can observe SR mid-iteration, the
+-        // E/U/N/Z helper call - a pure overwrite, so dead on every
+-        // iteration but the last - defers to the loop exit (and the
+-        // preemption bail) and runs once, on the final iteration's result.
+-        // The V/C/L/SM half still lands per iteration: L and the SM V/L
+-        // are sticky ORs. The exit edge leaves from the LC-decrement block
+-        // at the body's bottom, so the body-defined result dominates every
+-        // materialization site. (REP inlines defer the same way; see
+-        // emit_rep_inline.)
+-        let deferred_nz = if self.defer_hazard_sites == hazard_mark {
+-            self.flush_pending_flags_backedge_deferring_eunz()
+-        } else {
+-            self.flush_pending_flags();
+-            None
+-        };
+-        // Flush the body's register writes to memory once per iteration:
+-        // conditional-arm merges invalidate their destinations, and the
+-        // resulting inline memory reloads re-execute EVERY iteration - a
+-        // loop-carried value living only in a variable would be resurrected
+-        // stale from memory on paths that skip the arm. Iteration-boundary
+-        // memory currency makes every in-body reload sound. A body without
+-        // any keeps its registers in variables; they stay marked dirty, and
+-        // whatever leaves the loop writes them.
+-        let synced = self.sync_sites != sync_mark;
+-        if synced {
+-            self.flush_promoted();
+-        }
++        // 5. Decrement LC, check loop continuation.
++        let (synced, deferred_nz) = self.emit_loop_bottom(&top);
+         // Route the backedge through a budget check so inline loops stay
+         // preemptible (see emit_loop_preemption_check). DO FOREVER never
+-        // reaches here: emit_block excludes it from inlining and nested
+-        // FOREVER fails is_do_body_inlineable.
++        // reaches here, see scan_forward_region.
++        let loop_exit = self.builder.create_block();
+         let backedge = self.builder.create_block();
+         self.emit_lc_decrement_and_branch(backedge, loop_exit, synced);
+         self.builder.switch_to_block(backedge);
+         self.builder.seal_block(backedge);
+         self.emit_loop_preemption_check(body_start, deferred_nz);
+-        self.builder.ins().jump(loop_header, &[]);
++        self.builder.ins().jump(top.header, &[]);
+ 
+-        // 5. Pop loop scope and emit pre-loop block with targeted loads.
+-        self.pop_loop_scope(loop_header);
++        // 6. Pop loop scope and emit pre-loop block with targeted loads.
++        self.pop_loop_scope(top.header);
+ 
+-        // 6. Switch to loop exit.
++        // 7. Loop exit. A deferred backedge E/U/N/Z call materializes first,
++        // on the last iteration's result (this edge leaves the LC-decrement
++        // block, so it dominates). Then what popping both levels does: nothing
++        // in the body touches the stack below them, so their values are known.
+         self.builder.switch_to_block(loop_exit);
+         self.builder.seal_block(loop_exit);
+-
+-        // 7. Loop exit cleanup: pop stack, restore LA/LC/LF. A deferred
+-        // backedge E/U/N/Z call materializes first, on the last iteration's
+-        // result (this edge leaves the LC-decrement block, so it dominates)
+-        // - and before the LF restore reads SR.
+         if let Some(result56) = deferred_nz {
+             self.emit_deferred_nz(result56);
+         }
+-        self.emit_enddo_cleanup();
+-        // Flush the body's final register state to memory on the loop path
+-        // (the annul path flushed inside the annul block). Registers whose
+-        // Cranelift variables are defined only inside the body have no
+-        // definition on the annul path - the merged block below must treat
+-        // memory as authoritative.
+-        self.flush_promoted();
+-        self.builder.ins().jump(after_loop, &[]);
+-
+-        // 8. Merge point (reached from loop exit or annul skip). Both
+-        // incoming edges flushed their state; invalidate the promotion
+-        // cache so downstream code reloads from memory instead of using
+-        // variables that are undefined (annul path) or stale on one edge -
+-        // the block-end flush would otherwise store a zero-initialized
+-        // variable over valid state.
+-        self.builder.switch_to_block(after_loop);
+-        self.builder.seal_block(after_loop);
+-        // The annul path skips the loop (and any exit materialization),
+-        // so the quarter is not provably current past the merge.
+-        self.eunz_current = false;
+-        self.invalidate_promoted();
++        // The LF/FV restore's SR read-modify-write: E/U/N/Z pass through
++        // unobserved.
++        let sr_val = self.load_sr_transparent();
++        let sr_val = self.builder.ins().band_imm_u(sr_val, !lf_fv as i64);
++        let saved = self.builder.ins().band_imm_u(old_sr, lf_fv as i64);
++        let sr_val = self.builder.ins().bor(sr_val, saved);
++        self.store_ccr(sr_val);
++        self.store_reg(reg::SP, sp);
++        let sc = self.load_reg(reg::SC);
++        let sc = self.builder.ins().iadd_imm_s(sc, -2);
++        let sc = self.builder.ins().band_imm_u(sc, 0x1F);
++        self.store_reg(reg::SC, sc);
++        self.store_reg(reg::SSH, top_ssh);
++        self.store_reg(reg::SSL, top_ssl);
++        self.store_reg(reg::LA, old_la);
++        self.store_reg(reg::LC, old_lc);
++        let done = self.leave_path();
++        self.join_paths(vec![annulled, done]);
+     }
+ 
+     /// Compute the LC value for a REP instruction (from immediate, register,
+@@ -820,10 +488,8 @@ impl<'a> Emitter<'a> {
+                 self.builder.ins().iconst(types::I32, *count as i64)
+             }
+             Instruction::DoForever | Instruction::DorForever => {
+-                // emit_do_lc_value is only called from emit_do_inline, and
+-                // emit_block never inlines FOREVER loops (is_do_body_inlineable
+-                // rejects them) - the non-inline path goes through
+-                // emit_do_or_dor_forever instead.
++                // See is_inlineable_do: they go through emit_do_or_dor_forever
++                // instead.
+                 unreachable!("DO/DOR FOREVER is never inlined")
+             }
+             Instruction::DoReg { reg_idx } | Instruction::DorReg { reg_idx } => {
+diff --git a/crates/emu/src/emit/mem.rs b/crates/emu/src/emit/mem.rs
+index 35e101d..912c8f5 100644
+--- a/crates/emu/src/emit/mem.rs
++++ b/crates/emu/src/emit/mem.rs
+@@ -124,30 +124,52 @@ impl<'a> Emitter<'a> {
+         }
+     }
+ 
+-    /// Where in the space's RAM (`DspState::ram`) a dynamic address is, and
+-    /// whether it is in there at all. An address in the mirror of a part of
+-    /// it, as the mix buffer of the MCPX has at $1400, counts as RAM too.
+-    fn emit_ram_index(&mut self, space: MemSpace, addr: Value, size: u32) -> (Value, Value) {
+-        let index = match self.map.ram_mirror(space) {
+-            Some((start, len, at)) if start >= size => {
+-                let from_start = self.builder.ins().iadd_imm_s(addr, -(start as i64));
+-                let in_mirror =
+-                    self.builder
+-                        .ins()
+-                        .icmp_imm_u(IntCC::UnsignedLessThan, from_start, len as i64);
+-                let moved = self
+-                    .builder
+-                    .ins()
+-                    .iadd_imm_s(addr, at as i64 - start as i64);
+-                self.builder.ins().select(in_mirror, moved, addr)
+-            }
+-            _ => addr,
++    /// Branch to `other_blk` unless a dynamic address is in the space's RAM
++    /// (`DspState::ram`), and go on there with where in it that is. An address
++    /// in the mirror of a part of it, as the mix buffer of the MCPX has at
++    /// $1400, counts as RAM too.
++    fn emit_ram_index(
++        &mut self,
++        space: MemSpace,
++        addr: Value,
++        size: u32,
++        other_blk: Block,
++    ) -> Value {
++        let ram_blk = self.builder.create_block();
++        let index = self.builder.append_block_param(ram_blk, types::I32);
++        let mirror = self
++            .map
++            .ram_mirror(space)
++            .filter(|&(start, ..)| start >= size);
++        let elsewhere = match mirror {
++            Some(_) => self.builder.create_block(),
++            None => other_blk,
+         };
+         let ok = self
+             .builder
+             .ins()
+-            .icmp_imm_u(IntCC::UnsignedLessThan, index, size as i64);
+-        (index, ok)
++            .icmp_imm_u(IntCC::UnsignedLessThan, addr, size as i64);
++        self.builder
++            .ins()
++            .brif(ok, ram_blk, &[BlockArg::Value(addr)], elsewhere, &[]);
++        if let Some((start, len, at)) = mirror {
++            self.builder.switch_to_block(elsewhere);
++            self.builder.seal_block(elsewhere);
++            self.builder.set_cold_block(elsewhere);
++            let from_start = self.builder.ins().iadd_imm_s(addr, -(start as i64));
++            let ok = self
++                .builder
++                .ins()
++                .icmp_imm_u(IntCC::UnsignedLessThan, from_start, len as i64);
++            let moved = self.builder.ins().iadd_imm_s(from_start, at as i64);
++            self.builder
++                .ins()
++                .brif(ok, ram_blk, &[BlockArg::Value(moved)], other_blk, &[]);
++        }
++        self.builder.seal_block(other_blk);
++        self.builder.switch_to_block(ram_blk);
++        self.builder.seal_block(ram_blk);
++        index
+     }
+ 
+     /// The address of a word of the space's RAM.
+@@ -183,16 +205,22 @@ impl<'a> Emitter<'a> {
+             let raw = self.emit_read_mem_stub(space, addr);
+             return self.mask24(raw);
+         };
+-        let (index, ok) = self.emit_ram_index(space, addr, size);
+-        let ram_blk = self.builder.create_block();
+         let other_blk = self.builder.create_block();
+         let merge_blk = self.builder.create_block();
+         self.builder.append_block_param(merge_blk, types::I32);
+         self.builder.set_cold_block(other_blk);
+-        self.builder.ins().brif(ok, ram_blk, &[], other_blk, &[]);
++
++        let index = self.emit_ram_index(space, addr, size, other_blk);
++        let at = self.emit_ram_elem_addr(space, index);
++        let value = self
++            .builder
++            .ins()
++            .load(types::I32, MemFlagsData::trusted(), at, 0);
++        self.builder
++            .ins()
++            .jump(merge_blk, &[BlockArg::Value(value)]);
+ 
+         self.builder.switch_to_block(other_blk);
+-        self.builder.seal_block(other_blk);
+         let value = if self.map.regions(space).len() > 1 {
+             self.emit_read_mem_stub(space, addr)
+         } else {
+@@ -202,17 +230,6 @@ impl<'a> Emitter<'a> {
+             .ins()
+             .jump(merge_blk, &[BlockArg::Value(value)]);
+ 
+-        self.builder.switch_to_block(ram_blk);
+-        self.builder.seal_block(ram_blk);
+-        let at = self.emit_ram_elem_addr(space, index);
+-        let value = self
+-            .builder
+-            .ins()
+-            .load(types::I32, MemFlagsData::trusted(), at, 0);
+-        self.builder
+-            .ins()
+-            .jump(merge_blk, &[BlockArg::Value(value)]);
+-
+         self.builder.switch_to_block(merge_blk);
+         self.builder.seal_block(merge_blk);
+         let value = self.builder.block_params(merge_blk)[0];
+@@ -237,8 +254,6 @@ impl<'a> Emitter<'a> {
+             self.emit_call_stub(Stub::WriteMem, &[space_val, addr, value]);
+             return;
+         };
+-        let (index, ok) = self.emit_ram_index(space, addr, size);
+-        let ram_blk = self.builder.create_block();
+         let other_blk = self.builder.create_block();
+         let merge_blk = self.builder.create_block();
+         self.builder.set_cold_block(other_blk);
+@@ -247,23 +262,20 @@ impl<'a> Emitter<'a> {
+         // there, and all of it again for whatever needs it later, as the
+         // flags of a multiplication do.
+         self.store_u32(OFF_MEM_WRITE_SINK, value);
+-        self.builder.ins().brif(ok, ram_blk, &[], other_blk, &[]);
+-
+-        self.builder.switch_to_block(other_blk);
+-        self.builder.seal_block(other_blk);
+-        if self.map.regions(space).len() > 1 {
+-            self.emit_call_stub(Stub::WriteMem, &[space_val, addr, value]);
+-        }
+-        self.builder.ins().jump(merge_blk, &[]);
+ 
+-        self.builder.switch_to_block(ram_blk);
+-        self.builder.seal_block(ram_blk);
++        let index = self.emit_ram_index(space, addr, size, other_blk);
+         let at = self.emit_ram_elem_addr(space, index);
+         self.builder
+             .ins()
+             .store(MemFlagsData::trusted(), value, at, 0);
+         self.builder.ins().jump(merge_blk, &[]);
+ 
++        self.builder.switch_to_block(other_blk);
++        if self.map.regions(space).len() > 1 {
++            self.emit_call_stub(Stub::WriteMem, &[space_val, addr, value]);
++        }
++        self.builder.ins().jump(merge_blk, &[]);
++
+         self.builder.switch_to_block(merge_blk);
+         self.builder.seal_block(merge_blk);
+     }
+diff --git a/crates/emu/src/emit/mod.rs b/crates/emu/src/emit/mod.rs
+index 2744b01..b80371d 100644
+--- a/crates/emu/src/emit/mod.rs
++++ b/crates/emu/src/emit/mod.rs
+@@ -44,6 +44,7 @@ mod loops;
+ pub(crate) use loops::INLINE_LOOP_QUANTUM;
+ mod mem;
+ mod moves;
++mod paths;
+ mod regs;
+ 
+ /// Instruction length for an EA-mode encoding: mode 6 (absolute address)
+@@ -58,6 +59,7 @@ const OFF_STACK: i32 = offset_of!(DspState, stack) as i32;
+ const OFF_LOOP_REP: i32 = offset_of!(DspState, loop_rep) as i32;
+ const OFF_PC_ON_REP: i32 = offset_of!(DspState, pc_on_rep) as i32;
+ const OFF_MEM_WRITE_SINK: i32 = offset_of!(DspState, mem_write_sink) as i32;
++const OFF_STEP_NEXT: i32 = offset_of!(DspState, step_next) as i32;
+ const OFF_MODIFIERS_CHANGED: i32 = offset_of!(DspState, modifiers_changed) as i32;
+ const OFF_PC_ADVANCE: i32 = offset_of!(DspState, pc_advance) as i32;
+ const OFF_INTERRUPT_STATE: i32 = offset_of!(DspState, interrupts.state) as i32;
+@@ -155,12 +157,6 @@ struct DeferredScope {
+ /// pre-branch state. After the merge, `merge_conditional()` invalidates
+ /// only the registers that were actually modified in any arm.
+ struct ConditionalState {
+-    /// Treat a register the arm's helper calls invalidated as modified,
+-    /// so the merge reloads it from memory. Sound only when the opener
+-    /// flushed the promotion cache pre-branch (memory current on every
+-    /// path) - `begin_conditional_skip` does; the block-terminator
+-    /// conditionals don't and keep the pre-branch variables instead.
+-    record_invalidations: bool,
+     saved_dirty: [bool; 64],
+     saved_acc_dirty: [bool; 2],
+     saved_valid: [bool; 64],
+@@ -443,9 +439,9 @@ pub struct Emitter<'a> {
+     mode: Option<u32>,
+     /// Whether any code depends on `mode`: a block without any can run in all.
+     mode_used: bool,
+-    /// SR was stored inside an inline loop while `mode` was known. Code
+-    /// emitted earlier in the body relies on it and runs again after the
+-    /// store, so the block has to be compiled without it.
++    /// The mode at the bottom of an inline loop is not known to be the one at
++    /// its top. Code emitted for the body relies on it and runs again, so the
++    /// block has to be compiled without it.
+     mode_unsound: bool,
+     /// The modifier registers M0-M7 at this point, as far as known: like
+     /// `mode`, from what the machine has when the block is compiled, or from
+@@ -466,6 +462,7 @@ pub struct Emitter<'a> {
+     /// at each iteration, only where the loop is left.
+     sync_sites: u32,
+     stubs: Stubs,
++    side_exits: Vec<paths::SideExit>,
+ }
+ 
+ /// Helpers that translated code calls where it rarely gets to: memory outside
+@@ -660,6 +657,7 @@ impl<'a> Emitter<'a> {
+             m_unsound: false,
+             sync_sites: 0,
+             stubs,
++            side_exits: Vec::new(),
+         }
+     }
+ 
+@@ -686,11 +684,7 @@ impl<'a> Emitter<'a> {
+         if !self.m_tracked {
+             return;
+         }
+-        if self.scope_stack.len() > 1 {
+-            // Code emitted earlier in this loop runs again after the store
+-            self.m_unsound |= self.m_known[n].is_some();
+-            self.m_known[n] = None;
+-        } else if self.cond_depth > 0 {
++        if self.cond_depth > 0 {
+             // Only one of the paths stores it
+             self.m_known[n] = None;
+         } else {
+@@ -759,6 +753,17 @@ impl<'a> Emitter<'a> {
+             && self.known_mode().is_some()
+     }
+ 
++    /// Set SR to `val`, which differs from it in the MR part: bits
++    /// `clear` are cleared and then `set` are set. So the mode stays known.
++    pub(super) fn store_mr(&mut self, val: Value, clear: u32, set: u32) {
++        let mode = self
++            .mode
++            .map(|m| ((m & !clear) | set) & MODE_BITS)
++            .filter(|_| self.cond_depth == 0);
++        self.store_reg(reg::SR, val);
++        self.mode = mode;
++    }
++
+     /// Override the inline-loop preemption quantum for this block. Set from
+     /// the engine before emission; see `JitEngine::set_inline_loop_quantum`.
+     pub fn set_loop_quantum(&mut self, cycles: i32) {
+@@ -1704,6 +1709,7 @@ impl<'a> Emitter<'a> {
+         self.flush_pending_cycles();
+         let cycles = self.builder.use_var(self.total_cycles);
+         self.builder.ins().return_(&[cycles]);
++        self.emit_side_exits();
+ 
+         // Pop the entry scope and emit deferred loads in the entry pre-block.
+         let entry_ctx = self.scope_stack.pop().unwrap();
+@@ -1802,6 +1808,7 @@ impl<'a> Emitter<'a> {
+                 Some(next_word)
+             }
+             Instruction::Bcc { addr, .. } => Some(mask_pc((pc as i32 + addr) as u32)),
++            Instruction::Jcc { addr, .. } => Some(*addr),
+             Instruction::BccLong { .. } => Some(rel),
+             _ => None,
+         }
+@@ -1952,27 +1959,16 @@ impl<'a> Emitter<'a> {
+         let mut pc = start_pc;
+         let mut count = 0u32;
+         let mut ended_with_terminator = false;
+-        // Open forward-skip merge targets, innermost last (mirrors
+-        // emit_do_inline). Every mid-loop `break` below happens with this
+-        // empty: the region scan admits no terminator, DO/REP, P-write,
+-        // or loop-boundary crossing, and the budget precheck keeps whole
+-        // regions inside max_len.
+-        let mut open_skips: Vec<(u32, Block, ConditionalState)> = Vec::new();
++        // Forward branches in straight-line code. Every mid-loop `break`
++        // below happens with none open: `scan_forward_region` admits nothing
++        // that ends a block, and the budget check keeps whole regions inside
++        // max_len.
++        let mut joins = paths::Joins::new();
++        let knew_mode = self.mode.is_some();
+ 
+         loop {
+-            while open_skips.last().is_some_and(|(t, _, _)| *t == pc) {
+-                let (_, merge_blk, mut cond_state) = open_skips.pop().unwrap();
+-                // Path-accurate cycles: the fall-through arm's charge
+-                // lands inside the arm, matching step mode where skipped
+-                // instructions never execute.
+-                self.flush_pending_cycles();
+-                self.end_conditional_arm(&mut cond_state);
+-                self.builder.ins().jump(merge_blk, &[]);
+-                self.builder.switch_to_block(merge_blk);
+-                self.builder.seal_block(merge_blk);
+-                self.merge_conditional(&cond_state);
+-            }
+-            if count >= max_len || pc >= p_end {
++            self.emit_joins(&mut joins, pc);
++            if joins.is_empty() && count >= max_len || pc >= p_end {
+                 break;
+             }
+ 
+@@ -1981,48 +1977,25 @@ impl<'a> Emitter<'a> {
+ 
+             let inst = decode::decode(opcode);
+             let inst_len = decode::instruction_length(&inst);
++            if !joins.live {
++                pc += inst_len;
++                continue;
++            }
+ 
+-            // Forward conditional skip in straight-line code: compile as a
+-            // structured conditional instead of a block terminator (the
+-            // same shape `emit_do_inline` handles inside loop bodies also
+-            // splits the mixing kernels' non-loop blocks). The merge
+-            // target stays a jump target from elsewhere, so its tail also
+-            // compiles into whatever block starts there - accepted code
+-            // growth, like inline DO nests.
+-            if let Some(target) = Self::forward_skip_target(&inst, pc, next_word) {
+-                let accepted = if let Some((enclosing, _, _)) = open_skips.last() {
+-                    // Nested opener: validated by the outermost
+-                    // opener's region scan.
+-                    debug_assert!(target >= pc + inst_len && target <= *enclosing);
+-                    true
+-                } else {
+-                    matches!(
+-                        Self::straightline_skip_region_len(
+-                            self.map, pc, inst_len, target, stop_pc,
+-                        ),
+-                        Some(n) if count + 1 + n <= max_len
+-                    )
+-                };
+-                if accepted {
+-                    // The predicate runs unconditionally (operand
+-                    // read side effects included), exactly as the
+-                    // branch instruction would evaluate it.
+-                    self.cur_inst_pc = pc;
+-                    self.cur_decode_len = inst_len;
+-                    let taken = self.emit_skip_predicate(&inst);
+-                    let merge_blk = self.builder.create_block();
+-                    let fall_blk = self.builder.create_block();
+-                    let cond_state = self.begin_conditional_skip();
+-                    self.builder
+-                        .ins()
+-                        .brif(taken, merge_blk, &[], fall_blk, &[]);
+-                    self.builder.switch_to_block(fall_blk);
+-                    self.builder.seal_block(fall_blk);
+-                    open_skips.push((target, merge_blk, cond_state));
+-                    pc += inst_len;
+-                    count += 1;
+-                    continue;
+-                }
++            // Compile a conditional branch over a few instructions, or over
++            // the first arm of an if/else, as part of the block instead of a
++            // block terminator. The code behind a target stays a jump target
++            // from elsewhere, so it also compiles into whatever block starts
++            // there - accepted code growth, like inline DO nests.
++            if let Some(target) = Self::forward_target(&inst, pc, next_word)
++                && (!joins.is_empty()
++                    || Self::scan_forward_region(self.map, pc, None, stop_pc, 0)
++                        .is_some_and(|n| count + n <= max_len))
++            {
++                self.emit_forward_branch(&mut joins, &inst, pc, target);
++                pc += inst_len;
++                count += 1;
++                continue;
+             }
+ 
+             // REP: compile as inline Cranelift loop instead of block terminator
+@@ -2058,19 +2031,20 @@ impl<'a> Emitter<'a> {
+                 count += 2; // REP + repeated instruction
+                 // Stop at an enclosing DO loop boundary so the run loop
+                 // sees the sequential LA+1 crossing and performs the
+-                // loop-back.
+-                if pc >= stop_pc {
++                // loop-back. Stop also after a write to P memory: it may have
++                // changed the code that follows.
++                if pc >= stop_pc || Self::writes_p_memory(&rep_inst) {
+                     break;
+                 }
+             } else if Self::is_do_instruction(&inst) {
+                 // DO/DOR: try to inline as Cranelift loop if body is safe.
+-                // DO FOREVER cannot be inlined (would create an infinite native loop).
+-                let is_forever = matches!(inst, Instruction::DoForever | Instruction::DorForever);
+                 let la = Self::compute_do_la(&inst, pc, next_word);
+-                if !is_forever && Self::is_do_body_inlineable(self.map, pc + 2, la, stop_pc) {
++                if Self::is_inlineable_do(&inst)
++                    && let Some(body_count) =
++                        Self::inline_do_length(self.map, pc + 2, la, stop_pc, 0)
++                {
+                     self.emit_do_inline(&inst, pc, la);
+                     // Count body instructions for the max_len budget.
+-                    let body_count = Self::count_body_instructions(self.map, pc + 2, la);
+                     count += 1 + body_count; // +1 for the DO itself
+                     pc = la + 1;
+                     // Stop at an enclosing DO loop boundary (see REP above).
+@@ -2148,14 +2122,18 @@ impl<'a> Emitter<'a> {
+                     self.builder.seal_block(cont);
+                 }
+ 
+-                if is_terminator || pc >= stop_pc || Self::writes_p_memory(&inst) {
++                // After a store of SR that may change the mode, go on with a
++                // block for the new one
++                let lost_mode = knew_mode && self.mode.is_none() && joins.is_empty();
++
++                if is_terminator || pc >= stop_pc || Self::writes_p_memory(&inst) || lost_mode {
+                     ended_with_terminator = true;
+                     break;
+                 }
+             }
+         }
+ 
+-        debug_assert!(open_skips.is_empty());
++        debug_assert!(joins.is_empty() && joins.live);
+ 
+         // Set final PC.
+         //
+diff --git a/crates/emu/src/emit/paths.rs b/crates/emu/src/emit/paths.rs
+new file mode 100644
+index 0000000..7c4c845
+--- /dev/null
++++ b/crates/emu/src/emit/paths.rs
+@@ -0,0 +1,519 @@
++//! Paths through a block that part and meet again.
++//!
++//! The emitter keeps registers in Cranelift variables and knows at compile time
++//! which of them hold the current value and which are newer than memory. At a
++//! forward branch and at the ends of an inline loop it goes on with several
++//! versions of that, one for each path. Where the paths meet, a register stays
++//! in its variable if it can be made valid on all of them, and is newer than
++//! memory if it is on any. The variables themselves are joined by Cranelift.
++
++use super::*;
++
++/// What the emitter knows at one point of one path.
++#[derive(Clone)]
++struct PathState {
++    dirty: [bool; 64],
++    valid: [bool; 64],
++    acc_dirty: [bool; 2],
++    acc_valid: [bool; 2],
++    eunz_current: bool,
++    mode: Option<u32>,
++    m_known: [Option<u32>; 8],
++    m_entry: [bool; 8],
++}
++
++/// A path up to a point that is not emitted yet. It ends in an empty block, for
++/// what turns out to be needed where it meets the others.
++pub(super) struct OpenPath {
++    block: Block,
++    state: PathState,
++}
++
++/// A place where the block returns to the run loop early.
++pub(super) struct SideExit {
++    path: OpenPath,
++    /// Where to go on.
++    pc: u32,
++    /// Whether the run loop has to execute the instruction there alone.
++    step: bool,
++    /// Result to set E/U/N/Z from, if they are not up to date.
++    nz_result56: Option<Value>,
++}
++
++/// Forward branches whose targets are still to come.
++pub(super) struct Joins {
++    open: Vec<(u32, OpenPath)>,
++    /// Whether control gets to the instruction about to be emitted other than
++    /// by a branch.
++    pub(super) live: bool,
++}
++
++impl Joins {
++    pub(super) fn new() -> Self {
++        Self {
++            open: Vec::new(),
++            live: true,
++        }
++    }
++
++    pub(super) fn is_empty(&self) -> bool {
++        self.open.is_empty()
++    }
++}
++
++impl<'a> Emitter<'a> {
++    fn path_state(&self) -> PathState {
++        PathState {
++            dirty: self.promoted.dirty,
++            valid: self.promoted.valid,
++            acc_dirty: self.promoted.acc_dirty,
++            acc_valid: self.promoted.acc_valid,
++            eunz_current: self.eunz_current,
++            mode: self.mode,
++            m_known: self.m_known,
++            m_entry: self.m_entry,
++        }
++    }
++
++    fn set_path_state(&mut self, state: &PathState) {
++        self.promoted.dirty = state.dirty;
++        self.promoted.valid = state.valid;
++        self.promoted.acc_dirty = state.acc_dirty;
++        self.promoted.acc_valid = state.acc_valid;
++        self.eunz_current = state.eunz_current;
++        self.mode = state.mode;
++        self.m_known = state.m_known;
++        self.m_entry = state.m_entry;
++    }
++
++    /// End the current path here. Go on with another one, or with `join_paths`.
++    pub(super) fn leave_path(&mut self) -> OpenPath {
++        // Neither the flags nor the cycles of this path count on another
++        self.flush_pending_flags();
++        self.flush_pending_cycles();
++        let block = self.builder.create_block();
++        self.builder.ins().jump(block, &[]);
++        self.builder.seal_block(block);
++        OpenPath {
++            block,
++            state: self.path_state(),
++        }
++    }
++
++    /// Split off the path on which `taken` is true, and go on with the other.
++    pub(super) fn split_path(&mut self, taken: Value) -> OpenPath {
++        self.flush_pending_flags();
++        self.flush_pending_cycles();
++        let taken_blk = self.builder.create_block();
++        let other_blk = self.builder.create_block();
++        self.builder
++            .ins()
++            .brif(taken, taken_blk, &[], other_blk, &[]);
++        self.builder.seal_block(taken_blk);
++        self.builder.switch_to_block(other_blk);
++        self.builder.seal_block(other_blk);
++        OpenPath {
++            block: taken_blk,
++            state: self.path_state(),
++        }
++    }
++
++    /// Return to the run loop if `leave` is true, to go on at `pc`. What to
++    /// write to memory is only known when the loops around this are complete:
++    /// from the second iteration on, registers stored further down may be newer
++    /// than memory. So the code follows at the end of the block.
++    pub(super) fn leave_block_if(
++        &mut self,
++        leave: Value,
++        pc: u32,
++        step: bool,
++        nz_result56: Option<Value>,
++    ) {
++        // The run loop and the guest can look at SR there, so a loop around
++        // this cannot leave flags for later
++        self.defer_hazard_sites += 1;
++        let path = self.split_path(leave);
++        self.builder.set_cold_block(path.block);
++        self.side_exits.push(SideExit {
++            path,
++            pc,
++            step,
++            nz_result56,
++        });
++    }
++
++    /// At the bottom of a loop that keeps registers in variables: what is newer
++    /// than memory here also is at the exits in its body, from `mark`.
++    pub(super) fn carry_dirty_to_exits(&mut self, mark: usize) {
++        let scope = self.scope_stack.last_mut().unwrap();
++        for exit in &mut self.side_exits[mark..] {
++            let state = &mut exit.path.state;
++            for &idx in &PROMOTED_REGS {
++                if self.promoted.dirty[idx] && !state.dirty[idx] {
++                    state.dirty[idx] = true;
++                    if !state.valid[idx] {
++                        // In the first iteration it has the value from before
++                        assert!(!scope.entry_valid[idx]);
++                        scope.deferred[idx] = true;
++                        state.valid[idx] = true;
++                    }
++                }
++            }
++            for i in 0..2 {
++                if self.promoted.acc_dirty[i] && !state.acc_dirty[i] {
++                    state.acc_dirty[i] = true;
++                    if !state.acc_valid[i] {
++                        assert!(!scope.entry_acc_valid[i]);
++                        scope.acc_deferred[i] = true;
++                        state.acc_valid[i] = true;
++                    }
++                }
++            }
++        }
++    }
++
++    /// Emit the code of all early returns.
++    pub(super) fn emit_side_exits(&mut self) {
++        for exit in std::mem::take(&mut self.side_exits) {
++            self.resume_path(exit.path);
++            if let Some(result56) = exit.nz_result56 {
++                self.emit_deferred_nz(result56);
++            }
++            self.flush_all_to_memory();
++            let pc_val = self.builder.ins().iconst(types::I32, exit.pc as i64);
++            self.store_pc(pc_val);
++            if exit.step {
++                let step = self.builder.ins().iconst(types::I8, 1);
++                self.store_bool(OFF_STEP_NEXT, step);
++            }
++            let ret = self.builder.use_var(self.total_cycles);
++            self.builder.ins().return_(&[ret]);
++        }
++    }
++
++    /// Go on with an open path alone.
++    pub(super) fn resume_path(&mut self, path: OpenPath) {
++        self.builder.switch_to_block(path.block);
++        self.set_path_state(&path.state);
++    }
++
++    /// Go on where `paths` meet.
++    pub(super) fn join_paths(&mut self, mut paths: Vec<OpenPath>) {
++        if paths.len() == 1 {
++            return self.resume_path(paths.pop().unwrap());
++        }
++
++        // A register that not all paths have valid: if it was not either when
++        // the scope began, loading it there makes it so, since a path that did
++        // not touch it still has that value. If a call has changed memory
++        // since, memory has to do, and the paths write to it.
++        let scope = self.scope_stack.last_mut().unwrap();
++        let mut spill = vec![(Vec::new(), [false; 2]); paths.len()];
++        for &idx in &PROMOTED_REGS {
++            let valid = paths.iter().filter(|p| p.state.valid[idx]).count();
++            if valid == 0 || valid == paths.len() {
++                continue;
++            }
++            if !scope.entry_valid[idx] {
++                scope.deferred[idx] = true;
++                paths.iter_mut().for_each(|p| p.state.valid[idx] = true);
++                continue;
++            }
++            for (path, spill) in paths.iter_mut().zip(&mut spill) {
++                if path.state.dirty[idx] {
++                    spill.0.push(idx);
++                }
++                path.state.valid[idx] = false;
++            }
++        }
++        for i in 0..2 {
++            let valid = paths.iter().filter(|p| p.state.acc_valid[i]).count();
++            if valid == 0 || valid == paths.len() {
++                continue;
++            }
++            if !scope.entry_acc_valid[i] {
++                scope.acc_deferred[i] = true;
++                paths.iter_mut().for_each(|p| p.state.acc_valid[i] = true);
++                continue;
++            }
++            for (path, spill) in paths.iter_mut().zip(&mut spill) {
++                spill.1[i] = path.state.acc_dirty[i];
++                path.state.acc_valid[i] = false;
++            }
++        }
++
++        let join = self.builder.create_block();
++        let mut joined: Option<PathState> = None;
++        for (mut path, (regs, accs)) in paths.into_iter().zip(spill) {
++            self.builder.switch_to_block(path.block);
++            self.set_path_state(&path.state);
++            for idx in regs {
++                self.flush_reg(idx);
++                path.state.dirty[idx] = false;
++            }
++            for (i, acc) in [Accumulator::A, Accumulator::B].into_iter().enumerate() {
++                if accs[i] {
++                    // The variable is still right, `load_acc` just must know
++                    self.promoted.acc_valid[i] = true;
++                    self.flush_acc_to_memory(acc);
++                    path.state.acc_dirty[i] = false;
++                }
++            }
++            self.builder.ins().jump(join, &[]);
++
++            joined = Some(match joined {
++                None => path.state,
++                Some(a) => a.join(&path.state),
++            });
++        }
++        self.builder.switch_to_block(join);
++        self.builder.seal_block(join);
++        self.set_path_state(&joined.unwrap());
++    }
++
++    /// Emit a forward branch to `target`. With a condition, go on with the path
++    /// on which it is not taken; without, there is none until the next target.
++    pub(super) fn emit_forward_branch(
++        &mut self,
++        joins: &mut Joins,
++        inst: &Instruction,
++        pc: u32,
++        target: u32,
++    ) {
++        self.cur_inst_pc = pc;
++        self.cur_decode_len = decode::instruction_length(inst);
++        let path = match inst {
++            Instruction::Bra { .. } | Instruction::BraLong => {
++                self.set_cycles(4);
++                joins.live = false;
++                self.leave_path()
++            }
++            Instruction::Jmp { .. } => {
++                self.set_cycles(3);
++                joins.live = false;
++                self.leave_path()
++            }
++            // The predicate runs unconditionally (operand read side effects
++            // included), exactly as the branch instruction would evaluate it
++            _ => {
++                let taken = self.emit_skip_predicate(inst);
++                self.split_path(taken)
++            }
++        };
++        joins.open.push((target, path));
++    }
++
++    /// Before the instruction at `pc`: join the paths that branch to it.
++    pub(super) fn emit_joins(&mut self, joins: &mut Joins, pc: u32) {
++        let (here, open) = std::mem::take(&mut joins.open)
++            .into_iter()
++            .partition::<Vec<_>, _>(|(target, _)| *target == pc);
++        joins.open = open;
++        if here.is_empty() {
++            return;
++        }
++        let mut paths: Vec<_> = here.into_iter().map(|(_, path)| path).collect();
++        if joins.live {
++            paths.push(self.leave_path());
++        }
++        self.join_paths(paths);
++        joins.live = true;
++    }
++
++    /// The target of a branch that `emit_forward_branch` can do, if it goes
++    /// forward, and whether it has a condition. Subroutine forms push guest
++    /// stack, and tests of SSH pop it, so they are not among them.
++    fn forward_branch(inst: &Instruction, pc: u32, next_word: u32) -> Option<(u32, bool)> {
++        let (target, conditional) = match inst {
++            Instruction::Bra { addr } => (mask_pc((pc as i32 + addr) as u32), false),
++            Instruction::BraLong => (mask_pc(pc.wrapping_add(next_word)), false),
++            Instruction::Jmp { addr } => (*addr, false),
++            _ => (Self::forward_skip_target(inst, pc, next_word)?, true),
++        };
++        (target >= pc + decode::instruction_length(inst)).then_some((target, conditional))
++    }
++
++    /// `forward_branch` for an instruction in a region that
++    /// `scan_forward_region` accepted.
++    pub(super) fn forward_target(inst: &Instruction, pc: u32, next_word: u32) -> Option<u32> {
++        Self::forward_branch(inst, pc, next_word).map(|(target, _)| target)
++    }
++
++    /// Check that the code from `start` can be emitted inline as one region
++    /// that control enters at the top and leaves at the end: no instruction
++    /// that has to end a block, and no branch but forward ones that stay in
++    /// the region. Loops in it have to be inlineable too.
++    ///
++    /// With `end` this is a loop body and `end` the address after it.
++    /// Otherwise the region starts with a conditional branch, and ends where
++    /// the last target is. That has to be before `stop_pc`, the end of the
++    /// enclosing loop: arriving there by a branch does not loop.
++    ///
++    /// Returns the number of instructions.
++    pub(super) fn scan_forward_region(
++        map: &MemoryMap,
++        start: u32,
++        end: Option<u32>,
++        stop_pc: u32,
++        depth: u32,
++    ) -> Option<u32> {
++        let p_end = map.p_space_end();
++        let mut targets: Vec<u32> = Vec::new();
++        let mut live = true;
++        let mut pc = start;
++        let mut count = 0u32;
++        loop {
++            if targets.contains(&pc) {
++                targets.retain(|&t| t != pc);
++                live = true;
++            }
++            let done = match end {
++                Some(end) => pc >= end,
++                None => targets.is_empty() && pc != start,
++            };
++            if done {
++                break;
++            }
++            // Past a target: that one is not the start of an instruction
++            if pc >= p_end || targets.iter().any(|&t| t < pc) {
++                return None;
++            }
++            let inst = decode::decode(map.read_pram(pc));
++            let next_word = map.read_pram(mask_pc(pc + 1));
++            let inst_len = decode::instruction_length(&inst);
++            if !live {
++                // Never executed. It only has to end where a target is.
++                pc += inst_len;
++                continue;
++            }
++            count += 1;
++
++            if let Some((target, conditional)) = Self::forward_branch(&inst, pc, next_word) {
++                if target > end.map_or(p_end, |end| end - 1) || target >= stop_pc {
++                    return None;
++                }
++                if !conditional {
++                    if pc == start && end.is_none() {
++                        return None;
++                    }
++                    live = false;
++                }
++                targets.push(target);
++                pc += inst_len;
++            } else if Self::is_do_instruction(&inst) {
++                if !Self::is_inlineable_do(&inst) {
++                    return None;
++                }
++                let la = Self::compute_do_la(&inst, pc, next_word);
++                let outer_end = end.unwrap_or(stop_pc);
++                count += Self::inline_do_length(map, pc + 2, la, outer_end, depth + 1)?;
++                pc = la + 1;
++            } else if Self::is_block_terminator(&inst)
++                || Self::writes_p_memory(&inst)
++                // Exit checks return from the middle of the block, which a
++                // loop is not made for
++                || end.is_some()
++                    && (Self::needs_exit_check(&inst)
++                        || Self::may_arm_stack_fault(&inst)
++                        || Self::may_move_loop_end(&inst))
++            {
++                return None;
++            } else if Self::is_rep_instruction(&inst) {
++                let target = decode::decode(map.read_pram(mask_pc(pc + 1)));
++                // It must also be safe, including not arming faults in the
++                // loop, and not being the manual-restricted REP/DO target the
++                // legacy fallback in emit_block handles.
++                if Self::is_block_terminator(&target)
++                    || Self::needs_exit_check(&target)
++                    || Self::writes_p_memory(&target)
++                    || Self::may_arm_stack_fault(&target)
++                    || Self::is_rep_instruction(&target)
++                    || Self::is_do_instruction(&target)
++                {
++                    return None;
++                }
++                pc += 1 + decode::instruction_length(&target);
++                count += 1;
++            } else {
++                pc += inst_len;
++            }
++        }
++        // Instructions must tile the region, and all paths have to lead to
++        // its end
++        let whole = end.is_none_or(|end| pc == end);
++        (whole && live && targets.is_empty()).then_some(count)
++    }
++
++    /// Whether an instruction can store LA, the end of the loop it is in.
++    fn may_move_loop_end(inst: &Instruction) -> bool {
++        let la = |r: &u8| *r as usize == reg::LA;
++        match inst {
++            Instruction::MovecEa { numreg, .. }
++            | Instruction::MovecAa { numreg, .. }
++            | Instruction::MovemEa { numreg, .. }
++            | Instruction::MovemAa { numreg, .. } => la(numreg),
++            Instruction::MovecReg {
++                src_reg, dst_reg, ..
++            } => la(src_reg) || la(dst_reg),
++            Instruction::MovecImm { dest, .. } => la(dest),
++            Instruction::BchgReg { reg_idx, .. }
++            | Instruction::BclrReg { reg_idx, .. }
++            | Instruction::BsetReg { reg_idx, .. } => la(reg_idx),
++            _ => false,
++        }
++    }
++
++    /// Whether a DO loop with the body [`start`, `la`] can be inlined, and if
++    /// so how many instructions it has.
++    pub(super) fn inline_do_length(
++        map: &MemoryMap,
++        start: u32,
++        la: u32,
++        outer_end: u32,
++        depth: u32,
++    ) -> Option<u32> {
++        const MAX_NESTING_DEPTH: u32 = 8;
++        const MAX_INLINE_LEN: u32 = 64;
++        if depth > MAX_NESTING_DEPTH || la >= map.p_space_end() || start > la {
++            return None;
++        }
++        // The body must not reach an enclosing DO loop's boundary. Ending at
++        // the same address as the enclosing loop is not a nest the inlined
++        // shape can express: hardware ends only the innermost loop there, so
++        // the enclosing one restores its LA behind a PC that has already
++        // passed it and never terminates - which is what the
++        // instruction-at-a-time and block-boundary paths both do. The inlined
++        // form ends both, because the block's own end-of-loop handling fires
++        // at the same instruction as the inline loop's exit. `outer_end` is
++        // the enclosing loop's LA+1 (or u32::MAX outside a loop), so rejecting
++        // equality here covers both a lexically nested DO and a block compiled
++        // inside a loop the translator cannot see.
++        if la + 1 >= outer_end {
++            return None;
++        }
++        Self::scan_forward_region(map, start, Some(la + 1), u32::MAX, depth)
++            .filter(|&count| count <= MAX_INLINE_LEN)
++    }
++}
++
++impl PathState {
++    fn join(mut self, other: &Self) -> Self {
++        for idx in 0..64 {
++            self.dirty[idx] |= other.dirty[idx];
++        }
++        for i in 0..2 {
++            self.acc_dirty[i] |= other.acc_dirty[i];
++        }
++        self.eunz_current &= other.eunz_current;
++        if self.mode != other.mode {
++            self.mode = None;
++        }
++        for n in 0..8 {
++            if self.m_known[n] != other.m_known[n] {
++                self.m_known[n] = None;
++            }
++            self.m_entry[n] |= other.m_entry[n];
++        }
++        self
++    }
++}
+diff --git a/crates/emu/src/emit/regs.rs b/crates/emu/src/emit/regs.rs
+index 07b8058..d8db270 100644
+--- a/crates/emu/src/emit/regs.rs
++++ b/crates/emu/src/emit/regs.rs
+@@ -129,9 +129,7 @@ impl<'a> Emitter<'a> {
+             self.forget_modifier(idx - reg::M0, val);
+         }
+         if idx == reg::SR {
+-            if self.mode.take().is_some() && self.scope_stack.len() > 1 {
+-                self.mode_unsound = true;
+-            }
++            self.mode = None;
+             self.discard_pending_flags();
+         }
+         let mask = REG_MASKS[idx];
+@@ -280,26 +278,8 @@ impl<'a> Emitter<'a> {
+         self.conditional_snapshot()
+     }
+ 
+-    /// `begin_conditional` for an inline forward skip (`emit_do_inline`):
+-    /// materializes pending flags and cycles, then flushes the promotion
+-    /// cache so memory is current on both the skip and fall-through
+-    /// paths. The fall-through arm may contain arbitrary body
+-    /// instructions whose helper calls flush and invalidate the cache;
+-    /// with memory current at the branch, the merge can soundly reload
+-    /// whatever the arm invalidated (`record_invalidations`).
+-    pub(super) fn begin_conditional_skip(&mut self) -> ConditionalState {
+-        self.flush_pending_flags();
+-        self.flush_pending_cycles();
+-        self.flush_promoted();
+-        self.cond_depth += 1;
+-        let mut state = self.conditional_snapshot();
+-        state.record_invalidations = true;
+-        state
+-    }
+-
+     fn conditional_snapshot(&mut self) -> ConditionalState {
+         ConditionalState {
+-            record_invalidations: false,
+             saved_dirty: self.promoted.dirty,
+             saved_acc_dirty: self.promoted.acc_dirty,
+             saved_valid: self.promoted.valid,
+@@ -325,20 +305,8 @@ impl<'a> Emitter<'a> {
+                 self.flush_reg(idx);
+                 state.modified[idx] = true;
+             }
+-            // A helper call inside the arm can invalidate a register that
+-            // was valid at the branch (and may have rewritten its memory,
+-            // e.g. an SR L/S OR-write). The other path still holds the
+-            // pre-branch variable, so the merge must reload from memory -
+-            // current on every path because the skip opener flushed.
+-            if state.record_invalidations && state.saved_valid[idx] && !self.promoted.valid[idx] {
+-                state.modified[idx] = true;
+-            }
+         }
+         for i in 0..2 {
+-            if state.record_invalidations && state.saved_acc_valid[i] && !self.promoted.acc_valid[i]
+-            {
+-                state.modified_acc[i] = true;
+-            }
+             if self.promoted.acc_dirty[i] && !state.saved_acc_dirty[i] {
+                 let acc = if i == 0 {
+                     Accumulator::A
+diff --git a/crates/emu/src/jit.rs b/crates/emu/src/jit.rs
+index 0ec44a1..9dc77f3 100644
+--- a/crates/emu/src/jit.rs
++++ b/crates/emu/src/jit.rs
+@@ -380,7 +380,8 @@ pub struct JitStats {
+     /// per-cycle cost is dispatch rather than generated code.
+     pub block_entries: u64,
+     /// Dispatches whose block was cut short by the enclosing DO loop's LA+1.
+-    /// The run loop's loop-back is what these pay for.
++    /// The run loop's loop-back is what these pay for. Like the next, only
++    /// counted while profiling blocks.
+     pub block_ends_do_boundary: u64,
+     /// Dispatches whose block hit the instruction cap. Every one of these
+     /// forces a further dispatch that a larger cap would have absorbed.
+@@ -1255,6 +1256,13 @@ impl DspState {
+         self.find_ram();
+ 
+         while self.cycle_budget > 0 && !self.halt_requested {
++            if jit.block_profile.is_none() {
++                self.run_cached_blocks(jit);
++                if self.cycle_budget <= 0 || self.halt_requested {
++                    break;
++                }
++            }
++
+             // One read at the top of every iteration when profiling: the
+             // pre/step phases start here, so the loop's own checks are
+             // inside a timed region rather than a residual.
+@@ -1308,7 +1316,8 @@ impl DspState {
+             // Armed stepping above ends with loop_rep still set) or when a
+             // block ended on the legacy fallback for an uninlineable REP
+             // target; step until the REP context retires.
+-            if self.loop_rep {
++            if self.loop_rep || self.step_next {
++                self.step_next = false;
+                 let consumed = self.step_one(jit);
+                 self.cycle_budget -= consumed;
+                 if let Some(ref mut profile) = jit.block_profile {
+@@ -1429,43 +1438,80 @@ impl DspState {
+                     t0.wrapping_sub(t_top).saturating_sub(compile_ticks_here);
+             }
+ 
+-            self.cycle_count += consumed as u32;
+-            self.cycle_budget -= consumed;
++            self.finish_block(consumed);
+ 
+-            // Sticky unimplemented-feature warnings: the single-step path
+-            // checks in advance_pc, but compiled blocks bypass it, so a
+-            // mode bit set inside a block would otherwise go unnoticed.
+-            self.check_unimplemented_modes();
++            if let Some(ref mut profile) = jit.block_profile {
++                profile.dispatch.post_ticks += read_ticks().wrapping_sub(t1);
++            }
++        }
++    }
+ 
+-            // Only sequential fall-through from LA triggers the loop-back
+-            // (pc_advance != 0); a branch landing on LA+1 does not. Matches
+-            // hardware BRKcc, which jumps to LA+1 leaving the loop state live.
+-            if (self.registers[reg::SR] & (1 << sr::LF)) != 0
+-                && self.pc_advance != 0
+-                && self.pc == mask_pc(self.registers[reg::LA] + 1)
++    /// Run blocks that are compiled and up to date, one after the other, until
++    /// there is anything else to do: the rest of `run` in few instructions.
++    fn run_cached_blocks(&mut self, jit: &mut JitEngine) {
++        let modifiers_id = jit.modifiers.id;
++        while self.cycle_budget > 0 {
++            let special = u8::from(self.halt_requested)
++                | u8::from(self.loop_rep)
++                | u8::from(self.step_next)
++                | u8::from(self.modifiers_changed)
++                | self.power_state as u8
++                | self.interrupts.state as u8;
++            let Some(Some(block)) = jit.cache.blocks.get(self.pc as usize) else {
++                return;
++            };
++            let sr = self.registers[reg::SR];
++            let loop_end = mask_pc(self.registers[reg::LA] + 1);
++            if special != 0
++                || block.modifiers_id != modifiers_id
++                || block.generation != self.pram_dirty.generation
++                || (block.mode != ANY_MODE && block.mode != sr & MODE_BITS)
++                || (sr & (1 << sr::LF) != 0 && self.pc < loop_end && loop_end < block.end_pc)
+             {
+-                self.registers[reg::LC] =
+-                    self.registers[reg::LC].wrapping_sub(1) & REG_MASKS[reg::LC];
+-                if self.registers[reg::LC] == 0 && (self.registers[reg::SR] & (1 << sr::FV)) == 0 {
+-                    let (_saved_pc, saved_sr) = self.stack_pop();
+-                    let lf_fv_mask = (1 << sr::LF) | (1 << sr::FV);
+-                    self.registers[reg::SR] =
+-                        (self.registers[reg::SR] & !lf_fv_mask) | (saved_sr & lf_fv_mask);
+-                    let (la, lc) = self.stack_pop();
+-                    self.registers[reg::LA] = la;
+-                    self.registers[reg::LC] = lc;
+-                } else {
+-                    self.pc = self.registers[reg::SSH];
+-                }
++                return;
+             }
++            jit.stats.block_entries += 1;
++            let consumed = unsafe { (block.func)(self as *mut DspState) };
++            self.exit_requested = false;
++            self.finish_block(consumed);
++        }
++    }
+ 
+-            if self.interrupts.state != InterruptState::None || self.interrupts.has_pending() {
+-                self.process_pending_interrupts();
++    /// After a block: count its cycles, go back to the top of a DO loop that
++    /// it ended at the end of, and take interrupts.
++    #[inline(always)]
++    fn finish_block(&mut self, consumed: i32) {
++        self.cycle_count += consumed as u32;
++        self.cycle_budget -= consumed;
++
++        // Sticky unimplemented-feature warnings: the single-step path
++        // checks in advance_pc, but compiled blocks bypass it, so a
++        // mode bit set inside a block would otherwise go unnoticed.
++        self.check_unimplemented_modes();
++
++        // Only sequential fall-through from LA triggers the loop-back
++        // (pc_advance != 0); a branch landing on LA+1 does not. Matches
++        // hardware BRKcc, which jumps to LA+1 leaving the loop state live.
++        if (self.registers[reg::SR] & (1 << sr::LF)) != 0
++            && self.pc_advance != 0
++            && self.pc == mask_pc(self.registers[reg::LA] + 1)
++        {
++            self.registers[reg::LC] = self.registers[reg::LC].wrapping_sub(1) & REG_MASKS[reg::LC];
++            if self.registers[reg::LC] == 0 && (self.registers[reg::SR] & (1 << sr::FV)) == 0 {
++                let (_saved_pc, saved_sr) = self.stack_pop();
++                let lf_fv_mask = (1 << sr::LF) | (1 << sr::FV);
++                self.registers[reg::SR] =
++                    (self.registers[reg::SR] & !lf_fv_mask) | (saved_sr & lf_fv_mask);
++                let (la, lc) = self.stack_pop();
++                self.registers[reg::LA] = la;
++                self.registers[reg::LC] = lc;
++            } else {
++                self.pc = self.registers[reg::SSH];
+             }
++        }
+ 
+-            if let Some(ref mut profile) = jit.block_profile {
+-                profile.dispatch.post_ticks += read_ticks().wrapping_sub(t1);
+-            }
++        if self.interrupts.state != InterruptState::None || self.interrupts.has_pending() {
++            self.process_pending_interrupts();
+         }
+     }
+ }
+diff --git a/crates/emu/tests/emu/loops.rs b/crates/emu/tests/emu/loops.rs
+index 6c43359..8f5fc72 100644
+--- a/crates/emu/tests/emu/loops.rs
++++ b/crates/emu/tests/emu/loops.rs
+@@ -827,7 +827,7 @@ fn test_do_body_nested_inner_overflows() {
+ #[test]
+ fn test_do_body_rep_unsafe_repeated() {
+     // DO body contains REP + movem (writes P memory) as repeated instruction
+-    // is_do_body_inlineable detects unsafe REP target -> returns false (line 862)
++    // scan_forward_region detects unsafe REP target
+     let mut jit = JitEngine::new(PRAM_SIZE);
+     let mut xram = [0u32; XRAM_SIZE];
+     let mut yram = [0u32; YRAM_SIZE];
+@@ -847,7 +847,7 @@ fn test_do_body_rep_unsafe_repeated() {
+ #[test]
+ fn test_do_body_rep_past_la() {
+     // REP at the end of DO body where repeated inst extends past LA
+-    // is_do_body_inlineable: rep_next + rep_len > la + 1 -> false (line 866)
++    // scan_forward_region: rep_next + rep_len > la + 1
+     let mut jit = JitEngine::new(PRAM_SIZE);
+     let mut xram = [0u32; XRAM_SIZE];
+     let mut yram = [0u32; YRAM_SIZE];
+@@ -889,7 +889,7 @@ fn test_do_body_count_gt_64() {
+ #[test]
+ fn test_do_body_nested_inner_not_inlineable() {
+     // Outer DO contains inner DO whose body has a block terminator
+-    // Recursive is_do_body_inlineable returns false -> outer not inlined (line 830)
++    // inline_do_length refuses it -> outer not inlined
+     let mut jit = JitEngine::new(PRAM_SIZE);
+     let mut xram = [0u32; XRAM_SIZE];
+     let mut yram = [0u32; YRAM_SIZE];
+@@ -2731,7 +2731,7 @@ fn test_nested_do_sharing_an_la_is_not_inlined() {
+     //
+     // The inlined loop shape cannot express that - the block's own
+     // end-of-loop handling fires at the same instruction as the inline
+-    // loop's exit and pops twice - so `is_do_body_inlineable` refuses the
++    // loop's exit and pops twice - so `inline_do_length` refuses the
+     // shape and leaves it to the block-boundary path. Run it both ways and
+     // against the instruction-at-a-time path; all three must agree.
+     fn program(pram: &mut [u32]) {
+diff --git a/crates/emu/tests/modediff.rs b/crates/emu/tests/modediff.rs
+index 315f28d..3d8a5e1 100644
+--- a/crates/emu/tests/modediff.rs
++++ b/crates/emu/tests/modediff.rs
+@@ -4,7 +4,7 @@
+ //! and all kinds of address arithmetic, and compare the machines.
+ //!
+ //!   MODEDIFF_ITERS=2000000 cargo test --release --test modediff
+-use dsp56300_emu::core::{DspState, MemoryMap, REG_MASKS, mask_reg, reg, sr};
++use dsp56300_emu::core::{DspState, MemoryMap, PowerState, REG_MASKS, mask_reg, reg, sr};
+ use dsp56300_emu::jit::JitEngine;
+ 
+ const PRAM: usize = 64;
+@@ -57,9 +57,10 @@ fn any_word(rng: &mut Rng) -> u32 {
+         21 => 0x40_4000 | (rng.n(4) << 20) | (rng.n(16) << 16) | (rng.n(2) << 15) | rng.n(0x4000),
+         // Any opcode
+         0..=2 => rng.n(0x100_0000),
+-        // Change the mode: ori/andi #xx,mr
++        // Change the mode: ori/andi #xx,mr. LF stays set: an inline loop does
++        // not look at it.
+         3 if rng.n(3) == 0 => 0x0000F8 | (rng.n(16) << 8),
+-        3 if rng.n(2) == 0 => 0x0000B8 | (rng.n(256) << 8),
++        3 if rng.n(2) == 0 => 0x0080B8 | (rng.n(128) << 8),
+         // bset/bclr/bchg #n,sr
+         3 => [0x0AF960, 0x0AF940, 0x0BF940][rng.n(3) as usize] | MODES[rng.n(4) as usize],
+         // Multiplies and multiply-accumulates, no move
+@@ -78,6 +79,22 @@ fn any_word(rng: &mut Rng) -> u32 {
+     }
+ }
+ 
++/// Put a branch over some of the instructions from `first` to `last` in their
++/// place, maybe with an else.
++fn branch(rng: &mut Rng, p: &mut [u32], first: usize, last: usize) {
++    let at = first + rng.n((last - first - 2) as u32) as usize;
++    let to = at + 2 + rng.n((last - at - 1) as u32) as usize;
++    p[at] = match rng.n(2) {
++        0 => 0x0D1040 | rng.n(16),                 // bcc
++        _ => 0x0CC480 | rng.n(2) << 5 | rng.n(24), // brclr/brset #n,x0
++    };
++    p[at + 1] = (to - at) as u32;
++    if to >= at + 4 && rng.n(2) == 0 {
++        p[to - 2] = 0x0D10C0; // bra
++        p[to - 1] = 2 + rng.n((last - to + 1) as u32);
++    }
++}
++
+ struct Case {
+     p: Vec<u32>,
+     x: Vec<u32>,
+@@ -93,6 +110,13 @@ fn case(rng: &mut Rng) -> Case {
+         let body = 1 + rng.n(12);
+         p[at] = 0x060080 | ((1 + rng.n(8)) << 8);
+         p[at + 1] = at as u32 + 1 + body;
++        if body > 4 && rng.n(2) == 0 {
++            branch(rng, &mut p, at + 2, at + 1 + body as usize);
++        }
++    }
++    if rng.n(3) == 0 {
++        let at = 34 + rng.n(10) as usize;
++        branch(rng, &mut p, at, at + 10);
+     }
+     if rng.n(4) == 0 {
+         let at = 30 + rng.n(20) as usize;
+@@ -159,15 +183,23 @@ impl Machine {
+         }
+     }
+ 
+-    fn run(&mut self, c: &Case) -> Vec<u32> {
++    /// Run in blocks or, with `steps`, one instruction at a time for that many
++    /// cycles.
++    fn run(&mut self, c: &Case, steps: Option<u32>) -> Vec<u32> {
+         self.x.copy_from_slice(&c.x);
+         self.y.copy_from_slice(&c.y);
+         self.p.copy_from_slice(&c.p);
+         self.jit.invalidate_blocks();
+         let mut s = DspState::new(MemoryMap::test(&mut self.x, &mut self.y, &mut self.p));
+         s.registers = c.regs;
+-        for _ in 0..4 {
+-            s.run(&mut self.jit, CYCLES / 4);
++        if let Some(cycles) = steps {
++            while s.cycle_count < cycles && s.power_state == PowerState::Normal {
++                s.execute_one(&mut self.jit);
++            }
++        } else {
++            for _ in 0..4 {
++                s.run(&mut self.jit, CYCLES / 4);
++            }
+         }
+         let mut v = vec![s.pc, s.cycle_count, s.power_state as u32];
+         v.extend_from_slice(&s.registers);
+@@ -206,12 +238,70 @@ fn mode_changes_inside_a_loop() {
+             y: vec![0; RAM],
+             regs,
+         };
+-        let (a, b) = (Machine::new(true).run(&c), Machine::new(false).run(&c));
++        let a = Machine::new(true).run(&c, None);
++        let b = Machine::new(false).run(&c, None);
+         assert_eq!(a[3 + reg::SR] >> bit & 1, 1, "the mode did not change");
+         assert_eq!(a, b, "SR bit {bit}");
+     }
+ }
+ 
++/// REP with a count of 0 that a block starts with, at the end of a DO loop:
++/// what comes after it is not the target of a branch.
++#[test]
++fn skipped_rep_at_the_end_of_a_loop() {
++    let mut p = vec![0u32; PRAM];
++    // do #3,$6: inc a / jset #0,x0,$30 / rep #0 / inc b (never). With a branch
++    // out of it, the loop is not inline, and a block starts at the rep.
++    let code = [0x060380, 6, 8, 0x0AC420, 0x30, 0x0600A0, 9, 0x0C0007];
++    p[..8].copy_from_slice(&code);
++    let mut regs = [0u32; reg::COUNT];
++    regs[reg::SR] = 0xC0_0300;
++    let c = Case {
++        p,
++        x: vec![0; RAM],
++        y: vec![0; RAM],
++        regs,
++    };
++    let v = Machine::new(true).run(&c, None);
++    assert_eq!(v[0], 7, "the loop did not end");
++    assert_eq!(v[3 + reg::A0], 3);
++    assert_eq!(v[3 + reg::B0], 0);
++}
++
++/// REP with a store that replaces the instruction after it.
++#[test]
++fn repeated_store_changes_the_code_behind_it() {
++    let mut p = vec![0u32; PRAM];
++    // rep #1 / movem x0,p:(r0)+ / inc a, which becomes inc b / jmp *
++    p[..4].copy_from_slice(&[0x0601A0, 0x075884, 0x000008, 0x0C0003]);
++    let mut regs = [0u32; reg::COUNT];
++    regs[reg::SR] = 0xC0_0300;
++    regs[reg::M0] = REG_MASKS[reg::M0];
++    regs[reg::R0] = 2;
++    regs[reg::X0] = 0x000009;
++    let c = Case {
++        p,
++        x: vec![0; RAM],
++        y: vec![0; RAM],
++        regs,
++    };
++    let v = Machine::new(true).run(&c, None);
++    assert_eq!((v[3 + reg::A0], v[3 + reg::B0]), (0, 1));
++}
++
++/// Blocks leave the machine as single steps do.
++#[test]
++fn blocks_match_steps() {
++    let mut rng = Rng(0x5DEE_CE66_D1CE_4E5B);
++    let (mut a, mut b) = (Machine::new(true), Machine::new(true));
++    for i in 0..DEFAULT_ITERS {
++        let c = case(&mut rng);
++        let blocks = a.run(&c, None);
++        let steps = b.run(&c, Some(blocks[1]));
++        assert!(blocks == steps, "case {i}: P {:06x?}", c.p);
++    }
++}
++
+ #[test]
+ fn modes_do_not_change_results() {
+     let env = |k: &str, d| {
+@@ -226,7 +316,12 @@ fn modes_do_not_change_results() {
+     let mut changed = 0;
+     for i in 0..iters {
+         let c = case(&mut rng);
+-        let (ra, rb) = (a.run(&c), b.run(&c));
++        let (ra, mut rb) = (a.run(&c, None), b.run(&c, None));
++        // A block for a known mode ends where the mode changes, so the last
++        // one may stop elsewhere
++        if ra[1] != rb[1] {
++            rb = b.run(&c, Some(ra[1]));
++        }
+         if ra != rb {
+             for (at, (va, vb)) in ra.iter().zip(&rb).enumerate() {
+                 if va != vb {
