@@ -6,16 +6,17 @@
  * app's CPU power (log d4367008). At utility priority iOS can use the
  * efficiency cores: slower, but there is time.
  *
- * Unlike for sound, nothing is queued that could cover a late frame. So one
- * vblank before a frame is due (at 30 fps: when half of its time is over), the
- * vblank thread, which stays at normal priority, looks whether the GPU thread
- * is done with it. If not, it raises both threads until the frame is shown.
- * Only games where both threads work for less than a vblank per frame at normal
- * priority get this, so even a frame that was not worked on at all until then
- * can still be done in time.
+ * Unlike for sound, nothing is queued that could cover a late frame. So
+ * LOOK_AFTER_NS into the last vblank before a frame is due (at 30 fps: a little
+ * after half of its time), the vblank thread, which stays at normal priority,
+ * looks whether the GPU thread is done with it. If not, it raises both threads
+ * until the frame is shown. Not right at that vblank: Halo 2 waits for it
+ * before it hands over its frames, 0.6 ms later (log 8212ad1b), so all looked
+ * late.
  *
- * That leaves out games at 60 fps. A frame that is late anyway, or many close
- * calls, end it for a while, and for longer if that happens again soon.
+ * Games at 60 fps have no vblank to spare and are left out. A frame that is
+ * late anyway, or many close calls, end it for a while, and for longer if that
+ * happens again soon.
  *
  * Off by default. XEMU_IOS_GAME_LOW_QOS=1 turns it on.
  *
@@ -27,12 +28,16 @@
 #include <pthread/qos.h>
 #include "xemu-ios-game-qos.h"
 
+/* When to look for a frame, after the last vblank before it is due */
+#define LOOK_AFTER_NS (3 * SCALE_MS)
 /*
- * How long both threads together may work on a frame at normal priority, in
- * vblanks: on average, and any one frame while waiting to try the low priority
+ * How long both threads together may work on a frame on average, in vblanks: at
+ * normal priority to try the low one, and at that to stay there. They work side
+ * by side. In Halo 2 at half the usual clock these are 1.1 and 1.4, and 3000
+ * frames in a row were on time.
  */
-#define MAX_AVG_BUSY 0.75
 #define MAX_BUSY 1.25
+#define MAX_BUSY_LOW 2.0
 /* The time between two frames, in vblanks */
 #define MIN_PACE 2
 #define MAX_PACE 4
@@ -48,8 +53,11 @@
 /* Not again for this long after a failure, doubled each time */
 #define MIN_WAIT_NS (10 * NANOSECONDS_PER_SECOND)
 #define MAX_WAIT_NS (160 * NANOSECONDS_PER_SECOND)
-/* It worked for this long before it failed: MIN_WAIT_NS again */
-#define CALM_NS (120 * NANOSECONDS_PER_SECOND)
+/*
+ * It worked for this long before it failed: MIN_WAIT_NS again. Halo 2 has about
+ * one late frame a minute at normal priority too.
+ */
+#define CALM_NS (30 * NANOSECONDS_PER_SECOND)
 /* Paused, or loading: says nothing about the priority */
 #define PAUSE_NS NANOSECONDS_PER_SECOND
 
@@ -75,8 +83,8 @@ static struct {
     int64_t flip_ns, ready_ns; /* The last flip; since when the next can come */
     /* CPU time of the threads: at the last flip or ready frame, for this one */
     int64_t cpu_ns[XEMU_IOS_GAME_THREADS], busy_ns[XEMU_IOS_GAME_THREADS];
-    /* Averages at normal priority */
-    double avg_busy_ns, avg_spare_ns;
+    double avg_busy_ns[2]; /* at normal and at low priority */
+    double avg_spare_ns; /* at normal priority */
     unsigned int pace; /* Vblanks from flip to flip */
     int64_t steady_since_ns, low_since_ns, failed_ns, wait_ns;
     bool low; /* Low priority but for frames that need more */
@@ -187,6 +195,9 @@ static void set_low(bool low, int64_t now)
     state.low = low;
     state.raised = false;
     state.close_calls = 0.0;
+    if (low) {
+        state.avg_busy_ns[1] = state.avg_busy_ns[0];
+    }
     state.steady_since_ns = now;
     set_normal_priority(!low);
 }
@@ -266,27 +277,28 @@ void xemu_ios_game_qos_flip(void)
         s->max_busy_ns = MAX(s->max_busy_ns, busy);
         s->busy_ns += busy;
         s->frames++;
+        double *avg_busy = &state.avg_busy_ns[state.low];
+        *avg_busy += (busy - *avg_busy) / 64;
 
         if (state.low) {
             bool close = spare < MIN(CLOSE_NS, state.avg_spare_ns / 2);
             state.log_close += close;
             state.close_calls += close - state.close_calls / 64;
-            if (state.close_calls > MAX_CLOSE) {
+            if (state.close_calls > MAX_CLOSE ||
+                *avg_busy > MAX_BUSY_LOW * state.interval_ns) {
                 give_up(now);
             } else if (state.raised) {
                 state.raised = false;
                 set_normal_priority(false);
             }
         } else {
-            state.avg_busy_ns += (busy - state.avg_busy_ns) / 64;
             state.avg_spare_ns += (spare - state.avg_spare_ns) / 64;
-            if (pace < MIN_PACE || pace > MAX_PACE || !spare ||
-                busy > MAX_BUSY * state.interval_ns) {
+            if (pace < MIN_PACE || pace > MAX_PACE || !spare) {
                 state.steady_since_ns = now;
             } else if (now - state.steady_since_ns >= STEADY_NS &&
                        (!state.failed_ns ||
                         now - state.failed_ns >= state.wait_ns) &&
-                       state.avg_busy_ns < MAX_AVG_BUSY * state.interval_ns &&
+                       *avg_busy < MAX_BUSY * state.interval_ns &&
                        state.registered == (1 << XEMU_IOS_GAME_THREADS) - 1 &&
                        !state.no_override) {
                 set_low(true, now);
@@ -296,12 +308,28 @@ void xemu_ios_game_qos_flip(void)
     pthread_mutex_unlock(&state.lock);
 }
 
-void xemu_ios_game_qos_vblank(int64_t next_ns, int64_t interval_ns)
+/* Whether a frame is due at the vblank at @next_ns, and not done yet */
+static bool is_missing(int64_t next_ns)
+{
+    return state.low && !state.raised && !state.ready_ns &&
+           next_ns - state.flip_ns >=
+               state.pace * state.interval_ns - state.interval_ns / 2;
+}
+
+int64_t xemu_ios_game_qos_vblank(int64_t next_ns, int64_t interval_ns)
 {
     pthread_mutex_lock(&state.lock);
     state.interval_ns = interval_ns;
-    if (state.low && !state.raised && !state.ready_ns &&
-        next_ns - state.flip_ns >= state.pace * interval_ns - interval_ns / 2) {
+    int64_t check_ns =
+        is_missing(next_ns) ? next_ns - interval_ns + LOOK_AFTER_NS : 0;
+    pthread_mutex_unlock(&state.lock);
+    return check_ns;
+}
+
+void xemu_ios_game_qos_check(int64_t next_ns)
+{
+    pthread_mutex_lock(&state.lock);
+    if (is_missing(next_ns)) {
         state.raised = true;
         state.log_raised++;
         set_normal_priority(true);

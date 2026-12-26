@@ -1502,7 +1502,12 @@ static void *vblank_timer_thread(void *opaque)
         next_vblank += vblank_interval_ns;
 #ifdef CONFIG_IOS
         next_vblank += xemu_ios_frame_lock_slew_ns();
-        xemu_ios_game_qos_vblank(next_vblank, vblank_interval_ns);
+        int64_t check =
+            xemu_ios_game_qos_vblank(next_vblank, vblank_interval_ns);
+        if (check) {
+            ios_sleep_until(check);
+            xemu_ios_game_qos_check(next_vblank);
+        }
 #endif
 
         // Wait until deadline
