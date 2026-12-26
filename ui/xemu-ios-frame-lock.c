@@ -96,6 +96,13 @@
 #define MAX_ODD 0.05
 /* Once a 120 Hz screen was seen, expect it for this long */
 #define FAST_US (30 * 1000 * 1000LL)
+/*
+ * But not if more frames than this are a whole refresh of 60 Hz sooner or later
+ * than the one before, with few odd gaps: then the screen is back at 60 Hz, and
+ * the target for 120 is a close call there. In Halo 2 up to half of the frames
+ * were uneven like that for 40 s (log 78efc75e).
+ */
+#define MAX_WHOLE 0.05
 
 /*
  * After a late frame at 60 fps every later one waits in the queue for one
@@ -127,6 +134,7 @@ static struct {
     int64_t last_us;
     double last_shown;
     double odd; /* Share of gaps that only a 120 Hz screen has */
+    double whole; /* Share of frames for MAX_WHOLE */
     int64_t fast_until_us;
     bool fast;
 
@@ -152,6 +160,7 @@ static struct {
     double wait_ms; /* From the flip to the present */
     float latency[USUAL_FRAMES]; /* From the flip to the screen */
     unsigned int num_latency;
+    double last_latency_ms;
     double usual_ms; /* Median */
 
     unsigned int queued_frames;
@@ -446,6 +455,12 @@ static void note_latency(double latency_ms)
         state.uneven += state.frames > SETTLE_FRAMES;
         state.log_uneven++;
     }
+    if (state.num_latency) {
+        double change_ms = fabs(latency_ms - state.last_latency_ms);
+        int half_refreshes = (int)(change_ms / (REFRESH_MS / 2) + 0.5);
+        state.whole += ((half_refreshes == 2) - state.whole) * 0.02;
+    }
+    state.last_latency_ms = latency_ms;
     state.latency[state.num_latency++ % USUAL_FRAMES] = latency_ms;
     n = MIN(state.num_latency, USUAL_FRAMES);
     memcpy(sorted, state.latency, n * sizeof(sorted[0]));
@@ -483,9 +498,12 @@ void xemu_ios_frame_lock_shown(double flip, double ready, double shown,
     state.last_shown = MAX(shown, state.last_shown);
     if (state.odd > MAX_ODD) {
         state.fast_until_us = now + FAST_US;
+    } else if (state.whole > MAX_WHOLE) {
+        state.fast_until_us = now;
     }
     if (state.fast != (now < state.fast_until_us)) {
         state.fast = !state.fast;
+        state.whole = 0.0;
         state.c = state.s = 0.0;
         state.frames = state.uneven = state.num_latency = 0;
     }
