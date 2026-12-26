@@ -377,9 +377,10 @@ static void voice_off(MCPXAPUState *d, uint16_t v)
 
 #ifdef CONFIG_IOS
 /*
- * The only thread waiting on d->cond is the APU frame thread, and only for
- * frame timing, pause/resume and halted/trapped polling; none of those
- * depend on voice locks.  Signalling it on every voice lock/unlock wakes it
+ * The only thread waiting on d->cond is the APU frame thread, mostly for
+ * frame timing, pause/resume and halted/trapped polling, which do not depend
+ * on voice locks.  If it does wait for the emulated CPU, waits_for_cpu is set
+ * and it is woken.  Signalling it on every voice lock/unlock wakes it
  * early (it goes straight back to sleep) and makes it retake d->lock, which
  * the vCPU then waits for.  Halo 1's loading screens do this thousands of
  * times a second (signal 14% + lock wait 7% of vCPU time, apu_thread 16-21%
@@ -408,7 +409,9 @@ static void voice_lock(MCPXAPUState *d, uint16_t v, bool lock)
 #ifdef CONFIG_IOS
     if (qemu_mutex_trylock(&d->lock)) {
         int64_t start = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+        qatomic_inc(&d->lock_waiters); /* see offer_lock() */
         qemu_mutex_lock(&d->lock);
+        qatomic_dec(&d->lock_waiters);
         mcpx_apu_note_lock_wait(qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - start);
     }
 #else
@@ -423,7 +426,7 @@ static void voice_lock(MCPXAPUState *d, uint16_t v, bool lock)
     }
 
 #ifdef CONFIG_IOS
-    if (voice_lock_signal())
+    if (d->waits_for_cpu || voice_lock_signal())
 #endif
     qemu_cond_signal(&d->cond);
     qemu_mutex_unlock(&d->lock);
@@ -2176,7 +2179,9 @@ voice_work_dispatch(MCPXAPUState *d,
             break;
         }
 
+        d->waits_for_cpu = true;
         qemu_cond_timedwait(&d->cond, &d->lock, 1);
+        d->waits_for_cpu = false;
     }
     mcpx_apu_frame_part_done(APU_PART_LOCKED_VOICE);
 

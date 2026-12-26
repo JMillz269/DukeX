@@ -84,6 +84,8 @@ typedef struct MCPXAPUState {
     QemuCond idle_cond;
     bool pause_requested;
     bool is_idle;
+    int lock_waiters; /* the emulated CPU waits for lock */
+    bool waits_for_cpu; /* the APU thread waits on cond for voice_lock() */
 
     MemoryRegion *ram;
     uint8_t *ram_ptr;

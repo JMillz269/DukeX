@@ -334,6 +334,21 @@ static void frame_time_end(MCPXAPUState *d, int64_t start_ns)
     frame_time.frames = 0;
     frame_time.window_start_ns = now;
 }
+
+/*
+ * This thread computes up to 8 frames without waiting, so without releasing
+ * d->lock. Releasing it for a moment is not enough, this thread would have it
+ * back before the other one runs: wait until the emulated CPU had it. Its wait
+ * is then one frame at most.
+ */
+static void offer_lock(MCPXAPUState *d)
+{
+    d->waits_for_cpu = true;
+    while (qatomic_read(&d->lock_waiters)) {
+        qemu_cond_timedwait(&d->cond, &d->lock, 1);
+    }
+    d->waits_for_cpu = false;
+}
 #endif
 
 static void se_frame(MCPXAPUState *d)
@@ -427,6 +442,9 @@ static void *mcpx_apu_frame_thread(void *arg)
 
         throttle(d);
         se_frame(d);
+#ifdef CONFIG_IOS
+        offer_lock(d);
+#endif
     }
     qemu_mutex_unlock(&d->lock);
     return NULL;
