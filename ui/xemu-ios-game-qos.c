@@ -33,11 +33,11 @@
 /*
  * How long both threads together may work on a frame on average, in vblanks: at
  * normal priority to try the low one, and at that to stay there. They work side
- * by side. In Halo 2 at half the usual clock these are 1.1 and 1.4, and 3000
- * frames in a row were on time.
+ * by side, so 4 is all there is at 30 fps. In Halo 2 at half the usual clock
+ * these are up to 1.4 and 2.3, and the frames were ready in time.
  */
-#define MAX_BUSY 1.25
-#define MAX_BUSY_LOW 2.0
+#define MAX_BUSY 1.6
+#define MAX_BUSY_LOW 3.0
 /* The time between two frames, in vblanks */
 #define MIN_PACE 2
 #define MAX_PACE 4
