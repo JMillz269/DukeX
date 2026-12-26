@@ -107,6 +107,62 @@ static uint32_t dma_read_word(DSPDMAState *s, const uint32_t *ptr, int space,
                  s->mem_read(s->mem_opaque, space, addr + i);
 }
 
+/* Copy words of DSP memory to every @step-th sample of @buf */
+static void dma_read_words(DSPDMAState *s, const uint32_t *ptr, int space,
+                           uint32_t addr, uint32_t count, uint8_t *buf,
+                           unsigned int item_size, uint32_t step)
+{
+    if (item_size == 2) {
+        uint16_t *out = (uint16_t *)buf;
+        for (uint32_t i = 0; i < count; i++) {
+            out[i * step] = dma_read_word(s, ptr, space, addr, i) >> 8;
+        }
+        return;
+    }
+
+    assert((!count || item_size == 4) && "Invalid dsp dma item size");
+    uint32_t *restrict out = (uint32_t *)buf;
+    if (ptr && step == 1) {
+        for (uint32_t i = 0; i < count; i++) {
+            out[i] = ptr[i] & 0xffffff;
+        }
+        return;
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        out[i * step] = dma_read_word(s, ptr, space, addr, i);
+    }
+}
+
+/* Copy the samples in @buf to words of DSP memory */
+static void dma_write_words(DSPDMAState *s, uint32_t *restrict ptr, int space,
+                            uint32_t addr, uint32_t count, const uint8_t *buf,
+                            unsigned int item_size)
+{
+    const uint16_t *in16 = (const uint16_t *)buf;
+    const uint32_t *in32 = (const uint32_t *)buf;
+
+    assert((!count || item_size == 2 || item_size == 4) &&
+           "Invalid dsp dma item size");
+    if (ptr && space != DSP_SPACE_P) {
+        if (item_size == 2) {
+            for (uint32_t i = 0; i < count; i++) {
+                ptr[i] = in16[i] << 8;
+            }
+        } else {
+            for (uint32_t i = 0; i < count; i++) {
+                ptr[i] = in32[i] & 0xffffff;
+            }
+        }
+        return;
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t v = item_size == 2 ? in16[i] << 8 : in32[i] & 0xffffff;
+        if (!ptr || (ptr[i] & 0xffffff) != v) {
+            s->mem_write(s->mem_opaque, space, addr + i, v);
+        }
+    }
+}
+
 static void dsp_dma_run(DSPDMAState *s)
 {
     if (!(s->control & DMA_CONTROL_RUNNING)
@@ -135,14 +191,22 @@ static void dsp_dma_run(DSPDMAState *s)
             assert(!"Dsp dma space address out of range");
         }
 
-        uint32_t next_block = s->mem_read(s->mem_opaque, block_space, block_addr);
-        uint32_t control = s->mem_read(s->mem_opaque, block_space, block_addr+1);
-        uint32_t count = s->mem_read(s->mem_opaque, block_space, block_addr+2);
+        /* A call for each word took longer than the rest of the transfer */
+        uint32_t *node = s->mem_ptr ? s->mem_ptr(s->mem_ptr_opaque, block_space,
+                                                 block_addr, 7) :
+                                      NULL;
+        uint32_t fields[7];
+        for (int i = 0; i < ARRAY_SIZE(fields); i++) {
+            fields[i] = dma_read_word(s, node, block_space, block_addr, i);
+        }
 
-        uint32_t dsp_offset = s->mem_read(s->mem_opaque, block_space, block_addr+3);
-        uint32_t scratch_offset = s->mem_read(s->mem_opaque, block_space, block_addr+4);
-        uint32_t scratch_base = s->mem_read(s->mem_opaque, block_space, block_addr+5);
-        uint32_t scratch_size = s->mem_read(s->mem_opaque, block_space, block_addr+6)+1;
+        uint32_t next_block = fields[0];
+        uint32_t control = fields[1];
+        uint32_t count = fields[2];
+        uint32_t dsp_offset = fields[3];
+        uint32_t scratch_offset = fields[4];
+        uint32_t scratch_base = fields[5];
+        uint32_t scratch_size = fields[6] + 1;
 
         s->next_block = next_block;
         if (s->next_block & NODE_POINTER_EOL) {
@@ -169,22 +233,18 @@ static void dsp_dma_run(DSPDMAState *s)
         uint32_t block_count = count >> 4;
 
         unsigned int item_size = 4;
-        uint32_t item_mask = 0xffffffff;
         // bool lsb = (format == 6); // FIXME
 
         switch(format) {
         case 0:
             item_size = 1;
-            item_mask = 0x000000ff;
             break;
         case 1:
             item_size = 2;
-            item_mask = 0x0000ffff;
             break;
         case 2:
         case 6:
             item_size = 4;
-            item_mask = 0x00ffffff;
             break;
         default:
             fprintf(stderr, "Unknown dsp dma format: 0x%x\n", format);
@@ -215,7 +275,6 @@ static void dsp_dma_run(DSPDMAState *s)
 
         size_t transfer_size = count * item_size;
 
-        /* A call for each word took longer than the rest of the transfer */
         uint32_t *mem = NULL;
         if (s->mem_ptr) {
             uint32_t words = direction && dsp_interleave ?
@@ -239,41 +298,16 @@ static void dsp_dma_run(DSPDMAState *s)
                 transfer_size = block_count * item_size * channel_count;
 
                 // Interleave samples
-                for (int i = 0; i < block_count; i++) {
-                    for (int ch = 0; ch < channel_count; ch++) {
-                        uint32_t v =
-                            dma_read_word(s, mem, mem_space, mem_address,
-                                          ch * block_count + i);
-                        switch(item_size) {
-                        case 2:
-                            *(uint16_t*)(scratch_buf + i*2*channel_count + ch*2) = v >> 8;
-                            break;
-                        case 4:
-                            *(uint32_t*)(scratch_buf + i*4*channel_count + ch*4) = v;
-                            break;
-                        default:
-                            assert(!"Invalid dsp dma item size for interleaved samples");
-                            break;
-                        }
-                    }
+                for (uint32_t ch = 0; ch < channel_count; ch++) {
+                    uint32_t at = ch * block_count;
+                    dma_read_words(s, mem ? mem + at : NULL, mem_space,
+                                   mem_address + at, block_count,
+                                   scratch_buf + ch * item_size, item_size,
+                                   channel_count);
                 }
             } else {
-                for (int i = 0; i < count; i++) {
-                    uint32_t v =
-                        dma_read_word(s, mem, mem_space, mem_address, i);
-                    switch(item_size) {
-                    case 2:
-                        *(uint16_t*)(scratch_buf + i*2) = v >> 8;
-                        break;
-                    case 4:
-                        *(uint32_t*)(scratch_buf + i*4) = v;
-                        break;
-                    default:
-                        assert(!"Invalid dsp dma item size");
-                        break;
-                    }
-                }
-
+                dma_read_words(s, mem, mem_space, mem_address, count,
+                               scratch_buf, item_size, 1);
             }
 
             /* FIXME: Move to function; then reuse for both directions */
@@ -307,33 +341,17 @@ static void dsp_dma_run(DSPDMAState *s)
                 assert(!"Unhandled dsp dma buffer");
             }
 
-            for (int i = 0; i < count; i++) {
-                uint32_t v;
-                switch(item_size) {
-                case 2:
-                    v = *(uint16_t*)(scratch_buf + i*2) << 8;
-                    break;
-                case 4:
-                    v = (*(uint32_t*)(scratch_buf + i*4)) & item_mask;
-                    break;
-                default:
-                    v = 0;
-                    assert(!"Invalid dsp dma item size");
-                    break;
-                }
-
-                if (!mem) {
-                    s->mem_write(s->mem_opaque, mem_space, mem_address + i, v);
-                } else if (mem_space != DSP_SPACE_P) {
-                    mem[i] = v;
-                } else if ((mem[i] & 0xffffff) != v) {
-                    s->mem_write(s->mem_opaque, mem_space, mem_address + i, v);
-                }
-            }
+            dma_write_words(s, mem, mem_space, mem_address, count, scratch_buf,
+                            item_size);
         }
 
         if (buffer_offset_writeback) {
-            s->mem_write(s->mem_opaque, block_space, block_addr+4, scratch_offset);
+            if (node && block_space != DSP_SPACE_P) {
+                node[4] = scratch_offset & 0xffffff;
+            } else {
+                s->mem_write(s->mem_opaque, block_space, block_addr + 4,
+                             scratch_offset);
+            }
         }
 
     }
