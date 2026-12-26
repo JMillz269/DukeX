@@ -708,6 +708,26 @@ void xemu_save_peripheral_settings(int player_index, int peripheral_index,
         peripheral_parameter == NULL ? "" : peripheral_parameter);
 }
 
+#ifdef CONFIG_IOS
+/*
+ * SDL starts iOS's haptics engines at the first rumble. That takes 80 to 140 ms
+ * and happens with the main lock held: a hitch once in 24 of 27 logs with a
+ * Backbone, none of 8 without. So start them when the controller connects.
+ * Asking for a hint of trigger rumble does it, even if there is none to feel.
+ */
+static void xemu_input_start_haptics(ControllerState *state)
+{
+    if (!state->controller_map->enable_rumble) {
+        return;
+    }
+
+    int64_t start = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
+    SDL_RumbleGamepadTriggers(state->sdl_gamepad, 1, 0, 1);
+    IOS_INPUT_LOG("started haptics of %s in %.1f ms", state->name,
+                  (qemu_clock_get_us(QEMU_CLOCK_REALTIME) - start) / 1e3);
+}
+#endif
+
 void xemu_input_process_sdl_events(const SDL_Event *event)
 {
     if (event->type == SDL_EVENT_GAMEPAD_ADDED) {
@@ -755,6 +775,9 @@ void xemu_input_process_sdl_events(const SDL_Event *event)
 
         QTAILQ_INSERT_TAIL(&available_controllers, new_con, entry);
         xemu_input_bindings_reload_map(new_con);
+#ifdef CONFIG_IOS
+        xemu_input_start_haptics(new_con);
+#endif
 
         // Do not replace binding for a currently bound device. In the case that
         // the same GUID is specified multiple times, on different ports, allow
