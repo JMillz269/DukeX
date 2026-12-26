@@ -63,8 +63,11 @@ static void scatter_gather_rw(MCPXAPUState *d, hwaddr sge_base,
     while (len > 0) {
         assert(page_entry <= max_sge);
 
-        uint32_t prd_address = ldl_le_phys(&address_space_memory,
-                                           sge_base + page_entry * 8 + 0);
+        hwaddr prd = sge_base + page_entry * 8;
+        /* As a rule in RAM: no need to go through QEMU's address space */
+        uint32_t prd_address = prd + 4 <= d->ram_size ?
+                                   ldl_le_p(d->ram_ptr + prd) :
+                                   ldl_le_phys(&address_space_memory, prd);
         // uint32_t prd_control = ldl_le_phys(&address_space_memory,
         //                                     sge_base + page_entry * 8 + 4);
 
