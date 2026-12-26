@@ -1,0 +1,85 @@
+diff --git a/crates/emu/src/jit.rs b/crates/emu/src/jit.rs
+index 67bc715..b23bc60 100644
+--- a/crates/emu/src/jit.rs
++++ b/crates/emu/src/jit.rs
+@@ -1172,17 +1172,17 @@ impl DspState {
+                 continue;
+             }
+ 
+-            let stop_pc = if (self.registers[reg::SR] & (1 << sr::LF)) != 0 {
+-                mask_pc(self.registers[reg::LA] + 1)
+-            } else {
+-                u32::MAX
++            // The end of the DO loop we are in. When it is behind us (e.g. in a
++            // subroutine called from inside a DO loop) it doesn't affect this
++            // block, which must not be cut short for it either.
++            let stop_pc = match mask_pc(self.registers[reg::LA] + 1) {
++                end if (self.registers[reg::SR] & (1 << sr::LF)) != 0 && end > pc => end,
++                _ => u32::MAX,
+             };
+ 
+             // Evict if dirty or if a DO loop boundary falls within the block.
+-            // When stop_pc <= pc, the loop boundary is behind us (e.g. subroutine
+-            // called from inside a DO loop) and doesn't affect this block.
+             if let Some(block) = &mut jit.cache.blocks[pc as usize] {
+-                let needs_evict = (stop_pc > pc && stop_pc < block.end_pc)
++                let needs_evict = stop_pc < block.end_pc
+                     || (block.mode != ANY_MODE
+                         && block.mode != self.registers[reg::SR] & MODE_BITS)
+                     || (block.generation != self.pram_dirty.generation
+diff --git a/crates/emu/tests/emu/loops.rs b/crates/emu/tests/emu/loops.rs
+index caaf7d0..6c43359 100644
+--- a/crates/emu/tests/emu/loops.rs
++++ b/crates/emu/tests/emu/loops.rs
+@@ -2764,16 +2764,19 @@ fn test_nested_do_sharing_an_la_is_not_inlined() {
+         state_of(&s)
+     }
+ 
+-    let mut jit = JitEngine::new(PRAM_SIZE);
+-    let mut xram = [0u32; XRAM_SIZE];
+-    let mut yram = [0u32; YRAM_SIZE];
+-    let mut pram = [0u32; PRAM_SIZE];
+-    let mut s = DspState::new(MemoryMap::test(&mut xram, &mut yram, &mut pram));
+-    program(&mut pram);
+-    while s.cycle_count < 20 {
+-        run_one(&mut s, &mut jit);
++    fn steps(cycles: u32) -> Vec<u32> {
++        let mut jit = JitEngine::new(PRAM_SIZE);
++        let mut xram = [0u32; XRAM_SIZE];
++        let mut yram = [0u32; YRAM_SIZE];
++        let mut pram = [0u32; PRAM_SIZE];
++        let mut s = DspState::new(MemoryMap::test(&mut xram, &mut yram, &mut pram));
++        program(&mut pram);
++        while s.cycle_count < cycles {
++            run_one(&mut s, &mut jit);
++        }
++        state_of(&s)
+     }
+-    let stepped = state_of(&s);
++    let stepped = steps(20);
+ 
+     // The inner loop ran twice and popped once; the outer loop is still live
+     // with its own LA and LC, and the PC has left it behind.
+@@ -2787,14 +2790,18 @@ fn test_nested_do_sharing_an_la_is_not_inlined() {
+     assert_eq!(stepped[2 + reg::LC], 1);
+     assert!(stepped[0] > 0x0004, "execution ran past the shared LA");
+ 
++    // The last block runs past the 20 cycles: the loop is behind it, so
++    // nothing cuts it short.
++    let whole = blocks(20);
+     assert_eq!(
+-        blocks(20),
+-        stepped,
++        whole,
++        steps(whole[1]),
+         "block path diverged from single-stepping"
+     );
++    let sliced = blocks(1);
+     assert_eq!(
+-        blocks(1),
+-        stepped,
++        sliced,
++        steps(sliced[1]),
+         "sliced block path diverged from single-stepping"
+     );
+ }

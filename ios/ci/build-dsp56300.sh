@@ -29,7 +29,7 @@ fi
 git -C "${CHECKOUT}" checkout -q -- .
 git -C "${CHECKOUT}" clean -qfd -e target
 # Then: compile blocks for the arithmetic mode they are entered in, and optimize
-for patch in ios-jit known-mode optimize; do
+for patch in ios-jit known-mode optimize loop-end; do
   git -C "${CHECKOUT}" apply "${SOURCE_DIR}/ios/ci/patches/dsp56300-${patch}.patch"
 done
 
