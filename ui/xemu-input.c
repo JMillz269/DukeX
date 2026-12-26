@@ -1095,6 +1095,33 @@ static void xemu_input_update_ios_touch_controller_state(ControllerState *state)
 }
 #endif
 
+#ifdef CONFIG_IOS
+/* With the main lock held, like every rumble: how long the game waited */
+static void xemu_input_log_rumble(bool rumbles, bool ok, int64_t took_us)
+{
+    static int64_t since_us, total_us, max_us;
+    static unsigned int calls, failed;
+    int64_t now = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
+
+    if (rumbles || took_us > 1000) {
+        calls++;
+        failed += !ok;
+        total_us += took_us;
+        max_us = MAX(max_us, took_us);
+    }
+    if (now - since_us < 5000000) {
+        return;
+    }
+    if (calls) {
+        IOS_INPUT_LOG("rumble: calls=%u failed=%u total=%.1fms max=%.1fms",
+                      calls, failed, total_us / 1e3, max_us / 1e3);
+    }
+    since_us = now;
+    total_us = max_us = 0;
+    calls = failed = 0;
+}
+#endif
+
 void xemu_input_update_rumble(ControllerState *state)
 {
     if (state->type != INPUT_DEVICE_SDL_GAMEPAD) {
@@ -1111,8 +1138,13 @@ void xemu_input_update_rumble(ControllerState *state)
         return;
     }
 
-    SDL_RumbleGamepad(state->sdl_gamepad, state->rumble_l, state->rumble_r, 250);
+    bool ok = SDL_RumbleGamepad(state->sdl_gamepad, state->rumble_l,
+                                state->rumble_r, 250);
     state->last_rumble_updated_ts = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
+#ifdef CONFIG_IOS
+    xemu_input_log_rumble(state->rumble_l || state->rumble_r, ok,
+                          state->last_rumble_updated_ts - now);
+#endif
 }
 
 ControllerState *xemu_input_get_bound(int index)
