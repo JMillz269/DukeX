@@ -152,7 +152,12 @@ void pgraph_glsl_set_psh_state(PGRAPHState *pg, PshState *state)
             pgraph_reg_r(pg, NV_PGRAPH_COMBINEALPHAI0 + i * 4);
         state->alpha_outputs[i] =
             pgraph_reg_r(pg, NV_PGRAPH_COMBINEALPHAO0 + i * 4);
+        if ((state->rgb_outputs[i] | state->alpha_outputs[i]) &
+            (PS_COMBINEROUTPUT_AB_CD_MUX << 12)) {
+            state->guest_texels = true;
+        }
     }
+    state->guest_texels &= !state->depth_test && pgraph_surface_scale(pg) > 1;
 
     for (int i = 0; i < 4; i++) {
         for (int j = 0; j < 4; j++) {
@@ -1126,6 +1131,36 @@ static void psh_append_msl_entry(const struct PixelShader *ps, MString *out)
     }
 }
 
+/*
+ * Games draw gauges (ammo, health) as an image with a level in one of its
+ * channels: the combiners compare it with the current value to pick a color.
+ * One texel covers one guest pixel, so the hardware never filters the level.
+ * With a higher resolution there are pixels between two texels, where a level
+ * comes out that neither has: the edges of Halo 2's empty shells lit up. Move
+ * the coordinates of such an image to the center of the guest pixel. Render
+ * targets have the detail, so leave them alone.
+ */
+static void psh_append_at_guest_pixel(const struct PixelShader *ps,
+                                      MString *out)
+{
+    mstring_append_fmt(
+        out,
+        "vec4 at_guest_pixel(vec4 p, vec2 size, float tex_scale,\n"
+        "                    vec2 pos, vec2 scale) {\n"
+        "    vec2 st = p.xy / p.w;\n"
+        "    vec2 dx = %s(st) * scale.x;\n"
+        "    vec2 dy = %s(st) * scale.y;\n"
+        "    vec2 error = abs(dx * size - vec2(1.0, 0.0)) +\n"
+        "                 abs(dy * size - vec2(0.0, 1.0));\n"
+        "    if (tex_scale == 1.0 && error.x + error.y < 1.0 / 32.0) {\n"
+        "        vec2 move = floor(pos / scale) + 0.5 - pos / scale;\n"
+        "        p.xy = (st + dx * move.x + dy * move.y) * p.w;\n"
+        "    }\n"
+        "    return p;\n"
+        "}\n",
+        ps->opts.msl ? "dfdx" : "dFdx", ps->opts.msl ? "dfdy" : "dFdy");
+}
+
 static MString* psh_convert(struct PixelShader *ps)
 {
     MString *preflight = mstring_new();
@@ -1258,6 +1293,10 @@ static MString* psh_convert(struct PixelShader *ps)
 
     if (pgraph_glsl_psh_has_border_color(ps->state)) {
         psh_append_border_functions(ps, preflight);
+    }
+
+    if (ps->state->guest_texels) {
+        psh_append_at_guest_pixel(ps, preflight);
     }
 
     mstring_append(preflight, ps->opts.msl ? psh_msl_tables : psh_glsl_tables);
@@ -1526,6 +1565,20 @@ static MString* psh_convert(struct PixelShader *ps)
                                 "vec4 t%d = texture(texSamp%d, remap2DToCube(%s(pT%d.xyw)));\n",
                                 i, i, tex_remap, i);
                         } else {
+                            if (ps->state->guest_texels) {
+                                g_autofree char *args = psh_size_args(ps, i);
+                                g_autofree char *size =
+                                    ps->state->rect_tex[i] ?
+                                        g_strdup("vec2(1.0)") :
+                                        g_strdup_printf(
+                                            "vec2(textureSize(%s, 0))", args);
+                                mstring_append_fmt(
+                                    vars,
+                                    "pT%d = at_guest_pixel(pT%d, %s, "
+                                    "texScale[%d], gl_FragCoord.xy, "
+                                    "surfaceScale);\n",
+                                    i, i, size, i);
+                            }
                             mstring_append_fmt(
                                 vars,
                                 "vec4 t%d = textureProj(texSamp%d, %s(pT%d.xyw));\n",

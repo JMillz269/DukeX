@@ -64,6 +64,7 @@ typedef struct PshState {
      * to get any border color: see PGRAPHState
      */
     bool blend_border[4];
+    bool guest_texels; /* Do not sample between them: see at_guest_pixel() */
     bool compare_mode[4][4];
     bool alphakill[4];
     int colorkey_mode[4];
