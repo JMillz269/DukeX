@@ -1,0 +1,1951 @@
+diff --git a/crates/emu/src/core.rs b/crates/emu/src/core.rs
+index 09f248c..dc73fdc 100644
+--- a/crates/emu/src/core.rs
++++ b/crates/emu/src/core.rs
+@@ -69,6 +69,35 @@ impl MemoryMap {
+         }
+     }
+ 
++    /// The space's RAM: its first region, when that is a buffer starting at
++    /// address 0 - every embedder's layout. Returns where it is and its size.
++    pub fn ram(&self, space: MemSpace) -> Option<(*mut u32, u32)> {
++        match self.regions(space).first() {
++            Some(MemoryRegion {
++                start: 0,
++                end,
++                kind: RegionKind::Buffer { base, offset },
++            }) => Some((unsafe { base.add(*offset as usize) }, *end)),
++            _ => None,
++        }
++    }
++
++    /// Another range of addresses for a part of the space's RAM, if it has
++    /// one. Returns its first address, its size, and the word of RAM there.
++    pub fn ram_mirror(&self, space: MemSpace) -> Option<(u32, u32, u32)> {
++        let (ram, size) = self.ram(space)?;
++        self.regions(space)[1..].iter().find_map(|r| match r.kind {
++            RegionKind::Buffer { base, offset } => {
++                let len = r.end - r.start;
++                let at = (unsafe { base.add(offset as usize) } as usize)
++                    .checked_sub(ram as usize)?
++                    / size_of::<u32>();
++                (at < size as usize && len <= size - at as u32).then_some((r.start, len, at as u32))
++            }
++            _ => None,
++        })
++    }
++
+     /// Look up the region containing `addr` in the given space.
+     pub fn lookup(&self, space: MemSpace, addr: u32) -> Option<&MemoryRegion> {
+         self.regions(space)
+@@ -469,11 +498,6 @@ pub struct DspState {
+     pub pc: u32,
+     /// PC advance after instruction execution (word count added to PC)
+     pub pc_advance: u32,
+-    /// Where a dynamic-address store lands when its address misses the
+-    /// space's RAM: the emitter selects between the RAM element and this
+-    /// word so the store itself is unconditional (`write_mem_dyn`). Never
+-    /// read.
+-    pub mem_write_sink: u32,
+     /// Total cycle count
+     pub cycle_count: u32,
+     /// General registers (indexed by reg::* constants)
+@@ -507,6 +531,18 @@ pub struct DspState {
+     /// external RESET.
+     pub power_state: PowerState,
+ 
++    /// Set by translated code when it stores one of M0-M7.
++    pub modifiers_changed: bool,
++    /// A copy of the last word written to a dynamic address, see
++    /// `Emitter::write_mem_dyn`. Never read.
++    pub mem_write_sink: u32,
++    /// What a memory read outside of the space's RAM returned, for translated
++    /// code: the stub it calls keeps all registers, so it returns nothing.
++    pub mem_read_result: u32,
++    /// The RAM of each space (`MemoryMap::ram`), null without. Set when `run`
++    /// and `execute_one` begin.
++    pub ram: [*mut u32; 3],
++
+     /// Tracks PRAM modifications for JIT block invalidation.
+     pub pram_dirty: PramDirtyBitmap,
+ 
+@@ -539,7 +575,6 @@ impl DspState {
+         Self {
+             pc: 0,
+             pc_advance: 0,
+-            mem_write_sink: 0,
+             cycle_count: 0,
+             registers,
+             stack: [[0; 16]; 2],
+@@ -551,6 +586,10 @@ impl DspState {
+             fault_budget_hint: INVALID_FAULT_BUDGET,
+             power_state: PowerState::Normal,
+             interrupts: InterruptPipeline::new(),
++            modifiers_changed: true,
++            mem_write_sink: 0,
++            mem_read_result: 0,
++            ram: [std::ptr::null_mut(); 3],
+             pram_dirty: PramDirtyBitmap::new(map.p_space_end() as usize),
+             map,
+             warned_bits: 0,
+diff --git a/crates/emu/src/emit/agu.rs b/crates/emu/src/emit/agu.rs
+index a05157b..dae8535 100644
+--- a/crates/emu/src/emit/agu.rs
++++ b/crates/emu/src/emit/agu.rs
+@@ -92,96 +92,213 @@ impl<'a> Emitter<'a> {
+         self.builder.ins().sshr(shifted, c8)
+     }
+ 
+-    /// Emit address register update with modulo/bit-reverse support.
+-    ///
+-    /// Fast path (M[numreg] == $FFFFFF): inline linear `Rn += modifier`.
+-    /// Slow path: call `jit_update_rn` helper for modulo/bit-reverse.
++    /// Emit address register update with modulo/bit-reverse support, as
++    /// `DspState::update_rn`. If Mn is not known the common modes are inline,
++    /// and `jit_update_rn` does the others.
+     pub(super) fn emit_update_rn(&mut self, numreg: usize, modifier: Value) {
++        if let Some(m) = self.known_modifier(numreg)
++            && self.emit_update_rn_known(numreg, modifier, m)
++        {
++            return;
++        }
++        let r_idx = reg::R0 + numreg;
++        let rn = self.load_reg(r_idx);
+         let mn = self.load_reg(reg::M0 + numreg);
+-        let linear_mode = self
++        let sum = self.builder.ins().iadd(rn, modifier);
++
++        let other_blk = self.builder.create_block();
++        let modulo_blk = self.builder.create_block();
++        let far_blk = self.builder.create_block();
++        let merge_blk = self.builder.create_block();
++        self.builder.append_block_param(merge_blk, types::I32);
++        self.builder.set_cold_block(far_blk);
++        let is_linear = self
+             .builder
+             .ins()
+-            .iconst(types::I32, REG_MASKS[reg::M0] as i64);
+-        let is_linear = self.builder.ins().icmp(IntCC::Equal, mn, linear_mode);
++            .icmp_imm_u(IntCC::Equal, mn, REG_MASKS[reg::M0] as i64);
++        self.builder.ins().brif(
++            is_linear,
++            merge_blk,
++            &[BlockArg::Value(sum)],
++            other_blk,
++            &[],
++        );
+ 
+-        let linear_blk = self.builder.create_block();
+-        let nonlinear_blk = self.builder.create_block();
+-        let merge_blk = self.builder.create_block();
++        // Modulo is a modifier of 1 to $7FFF, and a step of at most that size
++        self.builder.switch_to_block(other_blk);
++        self.builder.seal_block(other_blk);
++        let size = self.builder.ins().iadd_imm_s(mn, 1);
++        let from_one = self.builder.ins().iadd_imm_s(mn, -1);
++        let is_modulo = self
++            .builder
++            .ins()
++            .icmp_imm_u(IntCC::UnsignedLessThan, from_one, 0x7FFF);
++        let is_near = self
++            .builder
++            .ins()
++            .icmp(IntCC::SignedLessThanOrEqual, modifier, size);
++        let inline = self.builder.ins().band(is_modulo, is_near);
++        self.builder
++            .ins()
++            .brif(inline, modulo_blk, &[], far_blk, &[]);
+ 
+-        // Flush R/M/N[numreg] to memory before the branch so the nonlinear
+-        // C helper sees current values.
+-        let r_idx = reg::R0 + numreg;
+-        self.flush_reg(r_idx);
+-        self.flush_reg(reg::M0 + numreg);
+-        self.flush_reg(reg::N0 + numreg);
+-        // Clear Rn's dirty flag after flushing so the linear arm's store_reg
+-        // is detected as "newly dirty" by end_conditional_arm.  Without this,
+-        // Rn stays dirty from before the branch, neither arm marks it as
+-        // modified, merge_conditional never invalidates it, and subsequent
+-        // code keeps using the stale promoted value -- overwriting whatever
+-        // jit_update_rn wrote in the nonlinear path.
+-        self.promoted.dirty[r_idx] = false;
+-
+-        // Carry any pending flag computation across this conditional:
+-        // neither arm touches SR or defers flags, and materializing here
+-        // put one `jit_update_nz` call on every post-update parallel move,
+-        // nearly all of them overwritten unread by the next instruction.
+-        // Deferring lets that instruction's writer elide the dead ones at
+-        // `set_pending`.
+-        let mut cond_state = self.begin_conditional_keep_flags();
++        self.builder.switch_to_block(modulo_blk);
++        self.builder.seal_block(modulo_blk);
++        // The buffer starts at a multiple of the power of 2 it fits in
++        let zeros = self.builder.ins().clz(mn);
++        let ones = self.builder.ins().iconst(types::I32, 0xFFFF_FFFF);
++        let block = self.builder.ins().ushr(ones, zeros);
++        let low = self.builder.ins().band_not(rn, block);
++        let new_rn = self.emit_modulo_step(modifier, sum, low, mn, size);
+         self.builder
+             .ins()
+-            .brif(is_linear, linear_blk, &[], nonlinear_blk, &[]);
+-
+-        // Fast path: linear addressing
+-        self.builder.switch_to_block(linear_blk);
+-        self.builder.seal_block(linear_blk);
+-        let rn = self.load_reg(reg::R0 + numreg);
+-        let new_rn = self.builder.ins().iadd(rn, modifier);
+-        let r_mask = self
++            .jump(merge_blk, &[BlockArg::Value(new_rn)]);
++
++        self.emit_update_rn_far(numreg, modifier, rn, mn, far_blk, merge_blk);
++
++        self.builder.switch_to_block(merge_blk);
++        self.builder.seal_block(merge_blk);
++        let new_rn = self.builder.block_params(merge_blk)[0];
++        self.store_reg(r_idx, new_rn);
++    }
++
++    /// The result of a modulo update by `modifier`, at most `size`. `sum` is
++    /// without a correction, `low` the start of the buffer, `last` + 1 = `size`.
++    /// As `DspState::update_rn_modulo`, see there: only a step forward is
++    /// corrected at the end, only one back at the start.
++    fn emit_modulo_step(
++        &mut self,
++        modifier: Value,
++        sum: Value,
++        low: Value,
++        last: Value,
++        size: Value,
++    ) -> Value {
++        let constant = self.const_u32(modifier).map(|v| v as i32);
++        let forward = (constant != Some(-1)).then(|| {
++            let high = self.builder.ins().iadd(low, last);
++            let over = self.builder.ins().icmp(IntCC::SignedGreaterThan, sum, high);
++            let wrapped = self.builder.ins().isub(sum, size);
++            self.builder.ins().select(over, wrapped, sum)
++        });
++        if constant == Some(1) {
++            return forward.unwrap();
++        }
++        let under = self.builder.ins().icmp(IntCC::SignedLessThan, sum, low);
++        let wrapped = self.builder.ins().iadd(sum, size);
++        let back = self.builder.ins().select(under, wrapped, sum);
++        let Some(forward) = forward else {
++            return back;
++        };
++        // A step of the whole size is not corrected, and neither is none
++        let whole = self.builder.ins().icmp(IntCC::Equal, modifier, size);
++        let forward = self.builder.ins().select(whole, sum, forward);
++        let is_back = self
+             .builder
+             .ins()
+-            .iconst(types::I32, REG_MASKS[reg::R0] as i64);
+-        let new_rn = self.builder.ins().band(new_rn, r_mask);
+-        self.store_reg(reg::R0 + numreg, new_rn);
+-        self.end_conditional_arm(&mut cond_state);
+-        self.builder.ins().jump(merge_blk, &[]);
+-
+-        // Slow path: call jit_update_rn(state_ptr, numreg, modifier)
+-        // jit_update_rn reads R/M/N[numreg] from memory (flushed above)
+-        // and writes R[numreg] back.
+-        self.builder.switch_to_block(nonlinear_blk);
+-        self.builder.seal_block(nonlinear_blk);
+-        let fn_ptr = self
++            .icmp_imm_s(IntCC::SignedLessThan, modifier, 0);
++        let moved = self.builder.ins().select(is_back, back, forward);
++        let none = self.builder.ins().icmp_imm_u(IntCC::Equal, modifier, 0);
++        self.builder.ins().select(none, sum, moved)
++    }
++
++    /// Fill `far_blk`: leave the update to `jit_update_rn`. Rn goes there and
++    /// back through memory, whose image of it may be ahead of the variable
++    /// then. Nothing reads it: the caller stores the variable next.
++    fn emit_update_rn_far(
++        &mut self,
++        numreg: usize,
++        modifier: Value,
++        rn: Value,
++        mn: Value,
++        far_blk: Block,
++        merge_blk: Block,
++    ) {
++        self.builder.switch_to_block(far_blk);
++        self.builder.seal_block(far_blk);
++        let r_off = Self::reg_offset(reg::R0 + numreg);
++        self.store_u32(r_off, rn);
++        self.store_u32(Self::reg_offset(reg::M0 + numreg), mn);
++        let number = self.builder.ins().iconst(types::I32, numreg as i64);
++        self.emit_call_stub(Stub::UpdateRn, &[number, modifier]);
++        let new_rn = self.load_u32(r_off);
++        self.builder
++            .ins()
++            .jump(merge_blk, &[BlockArg::Value(new_rn)]);
++    }
++
++    /// `emit_update_rn` for a known Mn. Returns false for bit-reverse mode,
++    /// which is left to the helper. As `DspState::update_rn` otherwise.
++    fn emit_update_rn_known(&mut self, numreg: usize, modifier: Value, m: u32) -> bool {
++        let r_idx = reg::R0 + numreg;
++        if m == REG_MASKS[reg::M0] {
++            let rn = self.load_reg(r_idx);
++            let new_rn = self.builder.ins().iadd(rn, modifier);
++            self.store_reg(r_idx, new_rn);
++        } else if m == 0 {
++            return false;
++        } else if m & 0xC000 == 0x8000 {
++            // Multiple wrap-around modulo
++            let rn = self.load_reg(r_idx);
++            let mask = self.builder.ins().iconst(types::I32, m as i64 & 0x3FFF);
++            let offset = self.builder.ins().band(rn, mask);
++            let moved = self.builder.ins().iadd(offset, modifier);
++            let new_rn = self.emit_merge_low(rn, moved, m & 0x3FFF);
++            self.store_reg(r_idx, new_rn);
++        } else if m <= 0x7F_FFFF {
++            self.emit_update_rn_modulo(numreg, modifier, m);
++        }
++        // else: reserved, does nothing
++        true
++    }
++
++    /// `high` with the bits in `mask` from `low`.
++    fn emit_merge_low(&mut self, high: Value, low: Value, mask: u32) -> Value {
++        let keep = self.builder.ins().iconst(types::I32, !mask as i64);
++        let take = self.builder.ins().iconst(types::I32, mask as i64);
++        let high = self.builder.ins().band(high, keep);
++        let low = self.builder.ins().band(low, take);
++        self.builder.ins().bor(high, low)
++    }
++
++    /// A modulo update for a known Mn.
++    fn emit_update_rn_modulo(&mut self, numreg: usize, modifier: Value, m: u32) {
++        let r_idx = reg::R0 + numreg;
++        let block = (m + 1).next_power_of_two();
++        let rn = self.load_reg(r_idx);
++        let sum = self.builder.ins().iadd(rn, modifier);
++        let constant = self.const_u32(modifier).map(|v| v as i32);
++        if constant == Some(1) && m + 1 == block {
++            let new_rn = self.emit_merge_low(rn, sum, m);
++            self.store_reg(r_idx, new_rn);
++            return;
++        }
++
++        let base_mask = self.builder.ins().iconst(types::I32, !(block - 1) as i64);
++        let low = self.builder.ins().band(rn, base_mask);
++        let last = self.builder.ins().iconst(types::I32, m as i64);
++        let size = self.builder.ins().iconst(types::I32, m as i64 + 1);
++        let new_rn = self.emit_modulo_step(modifier, sum, low, last, size);
++        // The assembler's own steps are +1 and -1, the others come from Nn
++        if matches!(constant, Some(1 | -1)) {
++            self.store_reg(r_idx, new_rn);
++            return;
++        }
++        let is_far = self
+             .builder
+             .ins()
+-            .iconst(self.ptr_ty, jit_update_rn as *const () as usize as i64);
+-        let mut sig = Signature::new(HOST_CALL_CONV);
+-        sig.params.push(AbiParam::new(self.ptr_ty)); // *mut DspState
+-        sig.params.push(AbiParam::new(types::I32)); // numreg
+-        sig.params.push(AbiParam::new(types::I32)); // modifier (i16 sign-extended to i32)
+-        let sig_ref = self.builder.import_signature(sig);
+-        let numreg_val = self.builder.ins().iconst(types::I32, numreg as i64);
++            .icmp(IntCC::SignedGreaterThan, modifier, size);
++        let far_blk = self.builder.create_block();
++        let merge_blk = self.builder.create_block();
++        self.builder.append_block_param(merge_blk, types::I32);
++        self.builder.set_cold_block(far_blk);
+         self.builder
+             .ins()
+-            .call_indirect(sig_ref, fn_ptr, &[self.state_ptr, numreg_val, modifier]);
+-        // The helper writes Rn in memory. Eagerly reload the promoted
+-        // variable rather than leaving it to `merge_conditional`'s lazy
+-        // invalidation (see refresh_promoted_reg): the address load at the
+-        // top of a REP or inline-DO body is emitted BEFORE this point, so it
+-        // reuses the variable across the backedge - and on this arm nothing
+-        // else redefines it. Iterations 2..n would then address off the
+-        // value Rn had on entry, so a REP'd `move a,y:(r5)-` under modulo
+-        // or reverse-carry addressing would write one cell n times while Rn
+-        // itself ended up correct. The linear arm defines the variable
+-        // through store_reg, so only this arm needs it.
+-        self.refresh_promoted_reg(r_idx);
+-        self.end_conditional_arm(&mut cond_state);
+-        self.builder.ins().jump(merge_blk, &[]);
+-
++            .brif(is_far, far_blk, &[], merge_blk, &[BlockArg::Value(new_rn)]);
++        self.emit_update_rn_far(numreg, modifier, rn, last, far_blk, merge_blk);
+         self.builder.switch_to_block(merge_blk);
+         self.builder.seal_block(merge_blk);
+-        self.merge_conditional(&cond_state);
+-        self.end_conditional_keep_flags();
++        let new_rn = self.builder.block_params(merge_blk)[0];
++        self.store_reg(r_idx, new_rn);
+     }
+ }
+diff --git a/crates/emu/src/emit/alu.rs b/crates/emu/src/emit/alu.rs
+index c4aa526..2698d8c 100644
+--- a/crates/emu/src/emit/alu.rs
++++ b/crates/emu/src/emit/alu.rs
+@@ -589,14 +589,17 @@ impl<'a> Emitter<'a> {
+         let s1_32 = self.load_reg(s1);
+         let s2_32 = self.load_reg(s2);
+ 
+-        let s1_64 = self.sext24_to_i64(s1_32);
+-        let s2_64 = self.sext24_to_i64(s2_32);
+-
++        // With both numbers in the high bits the product is 2^16 times as
++        // large, 2^15 times the fractional one (which has an extra sign bit
++        // less). It is exact, so shifting it down is.
++        let s1_32 = self.before_mask24(s1_32);
++        let s2_32 = self.before_mask24(s2_32);
++        let s1_high = self.builder.ins().ishl_imm_u(s1_32, 8);
++        let s2_high = self.builder.ins().ishl_imm_u(s2_32, 8);
++        let s1_64 = self.builder.ins().sextend(types::I64, s1_high);
++        let s2_64 = self.builder.ins().sextend(types::I64, s2_high);
+         let product = self.builder.ins().imul(s1_64, s2_64);
+-
+-        // Shift left 1 (fractional format: remove extra sign bit)
+-        let c1 = self.builder.ins().iconst(types::I32, 1);
+-        let product_shifted = self.builder.ins().ishl(product, c1);
++        let product_shifted = self.builder.ins().sshr_imm_u(product, 15);
+ 
+         let result = if negate {
+             let zero = self.builder.ins().iconst(types::I64, 0);
+diff --git a/crates/emu/src/emit/flags.rs b/crates/emu/src/emit/flags.rs
+index 46f887b..a097355 100644
+--- a/crates/emu/src/emit/flags.rs
++++ b/crates/emu/src/emit/flags.rs
+@@ -71,12 +71,6 @@ impl<'a> Emitter<'a> {
+         let Some(flags) = self.pending_flags.take() else {
+             return;
+         };
+-        assert!(
+-            self.cond_keep_flags == 0,
+-            "flag flush inside a keep-flags conditional arm would strand \
+-             the pending computation on one path (pc=${:06x})",
+-            self.cur_inst_pc,
+-        );
+         // The flush's own SR loads are internal RMWs, not backedge-deferral
+         // hazards - see `in_flag_flush`. Re-entrant flushes (load_reg(SR)
+         // from the flag code) take() None and return above, so a plain
+@@ -510,12 +504,10 @@ impl<'a> Emitter<'a> {
+     /// Compute V from MAC accumulation overflow (C unchanged).
+     /// Uses standard signed overflow formula: both input signs agree but differ from result.
+     pub(super) fn mac_set_vl(&mut self, product: Value, acc: Value, result: Value) {
+-        let sign_s = self.extract_bit_i64(product, 55);
+-        let sign_d = self.extract_bit_i64(acc, 55);
+-        let sign_r = self.extract_bit_i64(result, 55);
+-        let sr_xr = self.builder.ins().bxor(sign_s, sign_r);
+-        let dr_xr = self.builder.ins().bxor(sign_d, sign_r);
++        let sr_xr = self.builder.ins().bxor(product, result);
++        let dr_xr = self.builder.ins().bxor(acc, result);
+         let overflow = self.builder.ins().band(sr_xr, dr_xr);
++        let overflow = self.extract_bit_i64(overflow, 55);
+         self.set_vl_overflow(overflow);
+     }
+ 
+@@ -556,24 +548,19 @@ impl<'a> Emitter<'a> {
+         // Carry = bit 56 of the unmasked result
+         let carry = self.extract_bit_i64(result, 56);
+ 
+-        // Extract sign bits (bit 55)
+-        let sign_s = self.extract_bit_i64(source, 55);
+-        let sign_d = self.extract_bit_i64(dest, 55);
+-        let result56 = self.mask56(result);
+-        let sign_r = self.extract_bit_i64(result56, 55);
+-
+-        // Overflow formula differs for add vs sub
++        // Overflow formula differs for add vs sub, on the sign bits (55)
+         let overflow = if is_sub {
+             // Sub: (sign_s ^ sign_d) & (sign_r ^ sign_d)
+-            let sd = self.builder.ins().bxor(sign_s, sign_d);
+-            let rd = self.builder.ins().bxor(sign_r, sign_d);
++            let sd = self.builder.ins().bxor(source, dest);
++            let rd = self.builder.ins().bxor(result, dest);
+             self.builder.ins().band(sd, rd)
+         } else {
+             // Add: (sign_s ^ sign_r) & (sign_d ^ sign_r)
+-            let sr = self.builder.ins().bxor(sign_s, sign_r);
+-            let dr = self.builder.ins().bxor(sign_d, sign_r);
++            let sr = self.builder.ins().bxor(source, result);
++            let dr = self.builder.ins().bxor(dest, result);
+             self.builder.ins().band(sr, dr)
+         };
++        let overflow = self.extract_bit_i64(overflow, 55);
+ 
+         // Update SR: clear V|C, set C (bit 0), V and L (sticky)
+         let sr_new = self.clear_sr_flags((1u32 << sr::V) | (1u32 << sr::C));
+diff --git a/crates/emu/src/emit/loops.rs b/crates/emu/src/emit/loops.rs
+index f49cbbc..bc5e031 100644
+--- a/crates/emu/src/emit/loops.rs
++++ b/crates/emu/src/emit/loops.rs
+@@ -486,6 +486,7 @@ impl<'a> Emitter<'a> {
+         // defer its final flag computation across the back edge only if it
+         // emits no site that could observe SR mid-iteration.
+         let hazard_mark = self.defer_hazard_sites;
++        let sync_mark = self.sync_sites;
+         // Each iteration re-enters here with the quarter possibly elided.
+         self.eunz_current = false;
+         let lc_cur = self.load_reg(reg::LC);
+@@ -511,8 +512,13 @@ impl<'a> Emitter<'a> {
+         // conditional-arm merges invalidate their destinations, and the
+         // resulting inline memory reloads re-execute every iteration -
+         // memory must be current at each iteration boundary for those
+-        // reloads to be sound (mirrors emit_do_inline).
+-        self.flush_promoted();
++        // reloads to be sound (mirrors emit_do_inline). A body that has none
++        // keeps its registers in variables; they stay marked dirty, and the
++        // exit writes them once.
++        let synced = self.sync_sites != sync_mark;
++        if synced {
++            self.flush_promoted();
++        }
+         // Decrement the top-of-body SSA value (lc_cur), not a load_reg: a
+         // flush/invalidate inside the body (callback reads, P writes)
+         // would otherwise turn this into a stale memory reload and the
+@@ -524,7 +530,9 @@ impl<'a> Emitter<'a> {
+         // Keep LC's memory image current across the backedge (see
+         // emit_lc_decrement_and_branch): the store lands after the
+         // body-bottom flush.
+-        self.flush_reg(reg::LC);
++        if synced {
++            self.flush_reg(reg::LC);
++        }
+         let done = self.builder.ins().icmp(IntCC::Equal, new_lc, zero);
+         self.builder.ins().brif(done, loop_exit, &[], loop_top, &[]);
+ 
+@@ -640,6 +648,7 @@ impl<'a> Emitter<'a> {
+         // computation across the back edge only if it emits no site that
+         // could observe SR (or leave compiled code) mid-iteration.
+         let hazard_mark = self.defer_hazard_sites;
++        let sync_mark = self.sync_sites;
+         // Each iteration re-enters here with the quarter possibly elided.
+         self.eunz_current = false;
+         let body_start = do_pc + 2;
+@@ -730,14 +739,19 @@ impl<'a> Emitter<'a> {
+         // resulting inline memory reloads re-execute EVERY iteration - a
+         // loop-carried value living only in a variable would be resurrected
+         // stale from memory on paths that skip the arm. Iteration-boundary
+-        // memory currency makes every in-body reload sound.
+-        self.flush_promoted();
++        // memory currency makes every in-body reload sound. A body without
++        // any keeps its registers in variables; they stay marked dirty, and
++        // whatever leaves the loop writes them.
++        let synced = self.sync_sites != sync_mark;
++        if synced {
++            self.flush_promoted();
++        }
+         // Route the backedge through a budget check so inline loops stay
+         // preemptible (see emit_loop_preemption_check). DO FOREVER never
+         // reaches here: emit_block excludes it from inlining and nested
+         // FOREVER fails is_do_body_inlineable.
+         let backedge = self.builder.create_block();
+-        self.emit_lc_decrement_and_branch(backedge, loop_exit);
++        self.emit_lc_decrement_and_branch(backedge, loop_exit, synced);
+         self.builder.switch_to_block(backedge);
+         self.builder.seal_block(backedge);
+         self.emit_loop_preemption_check(body_start, deferred_nz);
+@@ -1035,7 +1049,7 @@ impl<'a> Emitter<'a> {
+     }
+ 
+     /// Decrement LC, mask it, store it, and branch back to loop_header or to loop_exit.
+-    fn emit_lc_decrement_and_branch(&mut self, loop_header: Block, loop_exit: Block) {
++    fn emit_lc_decrement_and_branch(&mut self, loop_header: Block, loop_exit: Block, synced: bool) {
+         let lc = self.load_reg(reg::LC);
+         let one = self.builder.ins().iconst(types::I32, 1);
+         let new_lc = self.builder.ins().isub(lc, one);
+@@ -1047,7 +1061,9 @@ impl<'a> Emitter<'a> {
+         // mid-body flush/invalidate point emitted earlier than this store,
+         // whose flush set was fixed at emission time) would see a stale
+         // count forever and never terminate.
+-        self.flush_reg(reg::LC);
++        if synced {
++            self.flush_reg(reg::LC);
++        }
+         let zero = self.builder.ins().iconst(types::I32, 0);
+         let done = self.builder.ins().icmp(IntCC::Equal, new_lc, zero);
+         self.builder
+diff --git a/crates/emu/src/emit/mem.rs b/crates/emu/src/emit/mem.rs
+index f5a53c2..35e101d 100644
+--- a/crates/emu/src/emit/mem.rs
++++ b/crates/emu/src/emit/mem.rs
+@@ -23,45 +23,6 @@ impl<'a> Emitter<'a> {
+             .store(MemFlagsData::trusted(), val, base_val, byte_off as i32);
+     }
+ 
+-    /// Compute the native address of `base[(addr - adj) as usize]` where
+-    /// `adj = start.wrapping_sub(offset)`.
+-    fn emit_buffer_elem_addr(
+-        &mut self,
+-        base: *mut u32,
+-        start: u32,
+-        offset: u32,
+-        addr: Value,
+-    ) -> Value {
+-        let base_val = self.builder.ins().iconst(self.ptr_ty, base as i64);
+-        let adj = start.wrapping_sub(offset);
+-        let index = if adj == 0 {
+-            addr
+-        } else {
+-            self.builder.ins().iadd_imm_s(addr, -(adj as i64))
+-        };
+-        let byte_off = self.builder.ins().ishl_imm_u(index, 2);
+-        let byte_off_ext = if self.ptr_ty == types::I64 {
+-            self.builder.ins().uextend(types::I64, byte_off)
+-        } else {
+-            byte_off
+-        };
+-        self.builder.ins().iadd(base_val, byte_off_ext)
+-    }
+-
+-    /// Emit an inline load from a Buffer region at a dynamic address.
+-    pub(super) fn emit_buffer_load_dyn(
+-        &mut self,
+-        base: *mut u32,
+-        start: u32,
+-        offset: u32,
+-        addr: Value,
+-    ) -> Value {
+-        let elem_addr = self.emit_buffer_elem_addr(base, start, offset, addr);
+-        self.builder
+-            .ins()
+-            .load(types::I32, MemFlagsData::trusted(), elem_addr, 0)
+-    }
+-
+     /// Emit an indirect call to a Callback region's read function.
+     /// Does NOT flush/reload promoted registers -- caller is responsible.
+     pub(super) fn emit_callback_read_dyn(
+@@ -163,165 +124,148 @@ impl<'a> Emitter<'a> {
+         }
+     }
+ 
+-    /// The space's RAM: its first region, when that is a buffer starting
+-    /// at address 0 - every embedder's layout. Returns (base, offset, end).
+-    fn ram_region(regions: &[crate::core::MemoryRegion]) -> Option<(*mut u32, u32, u32)> {
+-        match regions.first() {
+-            Some(crate::core::MemoryRegion {
+-                start: 0,
+-                end,
+-                kind: RegionKind::Buffer { base, offset },
+-            }) => Some((*base, *offset, *end)),
+-            _ => None,
+-        }
+-    }
+-
+-    /// Bounds test against `end` plus an index that is in range whether
+-    /// or not the address is: a power-of-two size masks, anything else
+-    /// selects. Returns (in_range, clamped index).
+-    fn emit_clamped_index(&mut self, addr: Value, end: u32) -> (Value, Value) {
++    /// Where in the space's RAM (`DspState::ram`) a dynamic address is, and
++    /// whether it is in there at all. An address in the mirror of a part of
++    /// it, as the mix buffer of the MCPX has at $1400, counts as RAM too.
++    fn emit_ram_index(&mut self, space: MemSpace, addr: Value, size: u32) -> (Value, Value) {
++        let index = match self.map.ram_mirror(space) {
++            Some((start, len, at)) if start >= size => {
++                let from_start = self.builder.ins().iadd_imm_s(addr, -(start as i64));
++                let in_mirror =
++                    self.builder
++                        .ins()
++                        .icmp_imm_u(IntCC::UnsignedLessThan, from_start, len as i64);
++                let moved = self
++                    .builder
++                    .ins()
++                    .iadd_imm_s(addr, at as i64 - start as i64);
++                self.builder.ins().select(in_mirror, moved, addr)
++            }
++            _ => addr,
++        };
+         let ok = self
+             .builder
+             .ins()
+-            .icmp_imm_u(IntCC::UnsignedLessThan, addr, end as i64);
+-        let safe = if end.is_power_of_two() {
+-            let mask = self.builder.ins().iconst(types::I32, (end - 1) as i64);
+-            self.builder.ins().band(addr, mask)
+-        } else {
+-            let zero = self.builder.ins().iconst(types::I32, 0);
+-            self.builder.ins().select(ok, addr, zero)
+-        };
+-        (ok, safe)
+-    }
+-
+-    /// `jit_read_mem(state, space, addr)`: the run-time region walk, for
+-    /// addresses outside the space's RAM.
+-    fn emit_read_mem_helper(&mut self, space: MemSpace, addr: Value) -> Value {
+-        let fn_ptr = self.builder.ins().iconst(
+-            self.ptr_ty,
+-            crate::core::jit_read_mem as *const () as usize as i64,
+-        );
+-        let space_val = self.builder.ins().iconst(types::I32, space as u32 as i64);
+-        let mut sig = Signature::new(HOST_CALL_CONV);
+-        sig.params.push(AbiParam::new(self.ptr_ty));
+-        sig.params.push(AbiParam::new(types::I32));
+-        sig.params.push(AbiParam::new(types::I32));
+-        sig.returns.push(AbiParam::new(types::I32));
+-        let sig_ref = self.builder.import_signature(sig);
+-        let call =
+-            self.builder
+-                .ins()
+-                .call_indirect(sig_ref, fn_ptr, &[self.state_ptr, space_val, addr]);
+-        self.builder.inst_results(call)[0]
++            .icmp_imm_u(IntCC::UnsignedLessThan, index, size as i64);
++        (index, ok)
+     }
+ 
+-    /// `jit_write_mem(state, space, addr, val)` for X/Y addresses outside
+-    /// the space's RAM.
+-    fn emit_write_mem_helper(&mut self, space: MemSpace, addr: Value, val: Value) {
+-        let fn_ptr = self
++    /// The address of a word of the space's RAM.
++    fn emit_ram_elem_addr(&mut self, space: MemSpace, index: Value) -> Value {
++        let off = offset_of!(DspState, ram) + space as usize * size_of::<*mut u32>();
++        // Nothing changes it while translated code runs, so one load does for
++        // the whole block
++        let flags = MemFlagsData::trusted().with_readonly().with_can_move();
++        let ram = self
+             .builder
+             .ins()
+-            .iconst(self.ptr_ty, jit_write_mem as *const () as usize as i64);
+-        let space_val = self.builder.ins().iconst(types::I32, space as u32 as i64);
+-        let mut sig = Signature::new(HOST_CALL_CONV);
+-        sig.params.push(AbiParam::new(self.ptr_ty));
+-        sig.params.push(AbiParam::new(types::I32));
+-        sig.params.push(AbiParam::new(types::I32));
+-        sig.params.push(AbiParam::new(types::I32));
+-        let sig_ref = self.builder.import_signature(sig);
+-        self.builder
+-            .ins()
+-            .call_indirect(sig_ref, fn_ptr, &[self.state_ptr, space_val, addr, val]);
++            .load(self.ptr_ty, flags, self.state_ptr, off as i32);
++        let index = if self.ptr_ty == types::I64 {
++            self.builder.ins().uextend(types::I64, index)
++        } else {
++            index
++        };
++        let offset = self.builder.ins().ishl_imm_u(index, 2);
++        self.builder.ins().iadd(ram, offset)
+     }
+ 
+     /// Read memory at a dynamic address.
+     ///
+-    /// The space's RAM is the fast path. Its bounds check clamps the index
+-    /// instead of guarding the load, so the load is unconditional and the
+-    /// common case is straight-line code that falls through; in a space
+-    /// with no other region the miss value is a `select` as well and the
+-    /// access has no control flow at all. Every other region - a
+-    /// peripheral, a ROM, an alias - is reached from one cold block
+-    /// through `jit_read_mem`, whose run-time region walk is cheaper than
+-    /// a per-region branch tree is to compile: under a map with a
+-    /// peripheral region a tree turns a 32-instruction block into hundreds
+-    /// of Cranelift blocks, and register allocation, priced per block, is
+-    /// most of a compile.
++    /// The space's RAM is the fast path, a load behind a bounds check. Every
++    /// other region - a peripheral, a ROM - is reached from one cold block
++    /// through `jit_read_mem`, whose run-time region walk is cheaper than a
++    /// per-region branch tree is to compile.
+     ///
+     /// Nothing is spilled around the call: callbacks may not touch the
+     /// register file (`RegionKind::Callback`), and the helper does not.
+-    /// Spilling every dirty promoted register before the dispatch and
+-    /// invalidating all of them after it - on the buffer path too, since
+-    /// the branch is resolved at run time - would add ~100 loads and ~44
+-    /// stores to that same block.
+     pub(super) fn read_mem_dyn(&mut self, space: MemSpace, addr: Value) -> Value {
+-        let regions = self.map.regions(space);
+-        let Some((base, offset, end)) = Self::ram_region(regions) else {
+-            let raw = self.emit_read_mem_helper(space, addr);
++        let Some((_, size)) = self.map.ram(space) else {
++            let raw = self.emit_read_mem_stub(space, addr);
+             return self.mask24(raw);
+         };
+-        let single = regions.len() == 1;
+-        let (ok, safe) = self.emit_clamped_index(addr, end);
+-        let hit = self.emit_buffer_load_dyn(base, 0, offset, safe);
+-        let raw = if single {
+-            let zero = self.builder.ins().iconst(types::I32, 0);
+-            self.builder.ins().select(ok, hit, zero)
++        let (index, ok) = self.emit_ram_index(space, addr, size);
++        let ram_blk = self.builder.create_block();
++        let other_blk = self.builder.create_block();
++        let merge_blk = self.builder.create_block();
++        self.builder.append_block_param(merge_blk, types::I32);
++        self.builder.set_cold_block(other_blk);
++        self.builder.ins().brif(ok, ram_blk, &[], other_blk, &[]);
++
++        self.builder.switch_to_block(other_blk);
++        self.builder.seal_block(other_blk);
++        let value = if self.map.regions(space).len() > 1 {
++            self.emit_read_mem_stub(space, addr)
+         } else {
+-            let merge_blk = self.builder.create_block();
+-            self.builder.append_block_param(merge_blk, types::I32);
+-            let slow_blk = self.builder.create_block();
+-            self.builder.set_cold_block(slow_blk);
+-            self.builder
+-                .ins()
+-                .brif(ok, merge_blk, &[BlockArg::Value(hit)], slow_blk, &[]);
+-            self.builder.switch_to_block(slow_blk);
+-            self.builder.seal_block(slow_blk);
+-            let miss = self.emit_read_mem_helper(space, addr);
+-            self.builder.ins().jump(merge_blk, &[BlockArg::Value(miss)]);
+-            self.builder.switch_to_block(merge_blk);
+-            self.builder.seal_block(merge_blk);
+-            self.builder.block_params(merge_blk)[0]
++            self.builder.ins().iconst(types::I32, 0)
+         };
+-        self.mask24(raw)
++        self.builder
++            .ins()
++            .jump(merge_blk, &[BlockArg::Value(value)]);
++
++        self.builder.switch_to_block(ram_blk);
++        self.builder.seal_block(ram_blk);
++        let at = self.emit_ram_elem_addr(space, index);
++        let value = self
++            .builder
++            .ins()
++            .load(types::I32, MemFlagsData::trusted(), at, 0);
++        self.builder
++            .ins()
++            .jump(merge_blk, &[BlockArg::Value(value)]);
++
++        self.builder.switch_to_block(merge_blk);
++        self.builder.seal_block(merge_blk);
++        let value = self.builder.block_params(merge_blk)[0];
++        self.mask24(value)
++    }
++
++    fn emit_read_mem_stub(&mut self, space: MemSpace, addr: Value) -> Value {
++        let space = self.builder.ins().iconst(types::I32, space as i64);
++        self.emit_call_stub(Stub::ReadMem, &[space, addr]);
++        self.load_u32(offset_of!(DspState, mem_read_result) as i32)
+     }
+ 
+     /// Write memory at a dynamic address; the mirror of `read_mem_dyn`.
+-    /// The store is unconditional too: its address selects between the
+-    /// RAM element and `DspState::mem_write_sink`, so a miss lands in a
+-    /// word nothing reads and only then takes the cold path. P-space
+-    /// writes keep the helper form for their dirty tracking.
++    /// P-space writes keep the helper form for their dirty tracking.
+     pub(super) fn write_mem_dyn(&mut self, space: MemSpace, addr: Value, val: Value) {
+         if space == MemSpace::P {
+             return self.write_mem_dyn_p(addr, val);
+         }
+-        let regions = self.map.regions(space);
+-        let masked = self.mask24(val);
+-        let Some((base, offset, end)) = Self::ram_region(regions) else {
+-            self.emit_write_mem_helper(space, addr, masked);
++        let value = self.mask24(val);
++        let space_val = self.builder.ins().iconst(types::I32, space as i64);
++        let Some((_, size)) = self.map.ram(space) else {
++            self.emit_call_stub(Stub::WriteMem, &[space_val, addr, value]);
+             return;
+         };
+-        let (ok, safe) = self.emit_clamped_index(addr, end);
+-        let elem = self.emit_buffer_elem_addr(base, 0, offset, safe);
+-        let sink = self
+-            .builder
+-            .ins()
+-            .iadd_imm_s(self.state_ptr, OFF_MEM_WRITE_SINK as i64);
+-        let ptr = self.builder.ins().select(ok, elem, sink);
++        let (index, ok) = self.emit_ram_index(space, addr, size);
++        let ram_blk = self.builder.create_block();
++        let other_blk = self.builder.create_block();
++        let merge_blk = self.builder.create_block();
++        self.builder.set_cold_block(other_blk);
++        // Nothing reads this store. It has the value computed before the
++        // branch: if it were only used behind it, Cranelift would compute it
++        // there, and all of it again for whatever needs it later, as the
++        // flags of a multiplication do.
++        self.store_u32(OFF_MEM_WRITE_SINK, value);
++        self.builder.ins().brif(ok, ram_blk, &[], other_blk, &[]);
++
++        self.builder.switch_to_block(other_blk);
++        self.builder.seal_block(other_blk);
++        if self.map.regions(space).len() > 1 {
++            self.emit_call_stub(Stub::WriteMem, &[space_val, addr, value]);
++        }
++        self.builder.ins().jump(merge_blk, &[]);
++
++        self.builder.switch_to_block(ram_blk);
++        self.builder.seal_block(ram_blk);
++        let at = self.emit_ram_elem_addr(space, index);
+         self.builder
+             .ins()
+-            .store(MemFlagsData::trusted(), masked, ptr, 0);
+-        if regions.len() > 1 {
+-            let merge_blk = self.builder.create_block();
+-            let slow_blk = self.builder.create_block();
+-            self.builder.set_cold_block(slow_blk);
+-            self.builder.ins().brif(ok, merge_blk, &[], slow_blk, &[]);
+-            self.builder.switch_to_block(slow_blk);
+-            self.builder.seal_block(slow_blk);
+-            self.emit_write_mem_helper(space, addr, masked);
+-            self.builder.ins().jump(merge_blk, &[]);
+-            self.builder.switch_to_block(merge_blk);
+-            self.builder.seal_block(merge_blk);
+-        }
++            .store(MemFlagsData::trusted(), value, at, 0);
++        self.builder.ins().jump(merge_blk, &[]);
++
++        self.builder.switch_to_block(merge_blk);
++        self.builder.seal_block(merge_blk);
+     }
+ 
+     /// P-space form of `write_mem_dyn`: the runtime helper, for its dirty
+diff --git a/crates/emu/src/emit/mod.rs b/crates/emu/src/emit/mod.rs
+index 24d7338..2744b01 100644
+--- a/crates/emu/src/emit/mod.rs
++++ b/crates/emu/src/emit/mod.rs
+@@ -11,7 +11,7 @@ use cranelift_codegen::ir::{
+     self, AbiParam, Block, BlockArg, InstBuilder, MemFlagsData, Signature, Value, types,
+ };
+ use cranelift_codegen::isa::{CallConv, TargetFrontendConfig};
+-use cranelift_frontend::{FunctionBuilder, Variable};
++use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
+ 
+ /// The calling convention used by `extern "C"` functions on the host platform.
+ #[cfg(target_os = "windows")]
+@@ -26,8 +26,8 @@ const HOST_CALL_CONV: CallConv = CallConv::SystemV;
+ 
+ use crate::core::{
+     DspState, InterruptState, MemSpace, MemoryMap, PowerState, RegionKind, interrupt,
+-    jit_read_accu24, jit_read_ssh, jit_rnd56, jit_update_rn, jit_write_mem, jit_write_sp,
+-    jit_write_ssh, jit_write_ssh_tos, jit_write_ssl, reg, sr,
++    jit_read_accu24, jit_read_mem, jit_read_ssh, jit_rnd56, jit_update_rn, jit_write_mem,
++    jit_write_sp, jit_write_ssh, jit_write_ssh_tos, jit_write_ssl, reg, sr,
+ };
+ use dsp56300_core::{
+     Accumulator, CondCode, Instruction, MulShiftOp, PERIPH_BASE, ParallelAlu, ParallelMoveType,
+@@ -57,8 +57,9 @@ const OFF_REGS: i32 = offset_of!(DspState, registers) as i32;
+ const OFF_STACK: i32 = offset_of!(DspState, stack) as i32;
+ const OFF_LOOP_REP: i32 = offset_of!(DspState, loop_rep) as i32;
+ const OFF_PC_ON_REP: i32 = offset_of!(DspState, pc_on_rep) as i32;
+-const OFF_PC_ADVANCE: i32 = offset_of!(DspState, pc_advance) as i32;
+ const OFF_MEM_WRITE_SINK: i32 = offset_of!(DspState, mem_write_sink) as i32;
++const OFF_MODIFIERS_CHANGED: i32 = offset_of!(DspState, modifiers_changed) as i32;
++const OFF_PC_ADVANCE: i32 = offset_of!(DspState, pc_advance) as i32;
+ const OFF_INTERRUPT_STATE: i32 = offset_of!(DspState, interrupts.state) as i32;
+ 
+ const OFF_INTERRUPT_PENDING_BITS: i32 = offset_of!(DspState, interrupts.pending_bits) as i32;
+@@ -374,11 +375,6 @@ pub struct Emitter<'a> {
+     sm_needs_sat_var: Variable,
+     /// Deferred flag computation. Set by ALU ops, flushed when SR is read.
+     pending_flags: Option<PendingFlags>,
+-    /// Depth of `begin_conditional_keep_flags` regions. While non-zero, a
+-    /// materializing flag flush or a pending-discarding SR store is an
+-    /// emission-time panic - it would strand the carried computation on
+-    /// one arm of the conditional.
+-    pub(crate) cond_keep_flags: u32,
+     /// Emission-time dataflow flag: SR's E/U/N/Z bits are architecturally
+     /// current at this point of the body on every iteration - a full
+     /// quarter materialization was emitted at conditional depth 0 since
+@@ -451,12 +447,121 @@ pub struct Emitter<'a> {
+     /// emitted earlier in the body relies on it and runs again after the
+     /// store, so the block has to be compiled without it.
+     mode_unsound: bool,
++    /// The modifier registers M0-M7 at this point, as far as known: like
++    /// `mode`, from what the machine has when the block is compiled, or from
++    /// a constant the block stored. Address updates then need no test, and
++    /// modulo ones no call.
++    m_known: [Option<u32>; 8],
++    /// Whether to use `m_known` at all.
++    m_tracked: bool,
++    /// Which of `m_known` are still from the block's entry.
++    m_entry: [bool; 8],
++    /// Which modifiers the code relies on having at entry, one bit each.
++    m_used: u8,
++    /// As `mode_unsound`, for a modifier.
++    m_unsound: bool,
++    /// Emission sites that sync the promotion cache with memory: flushes,
++    /// reloads and invalidations. A loop body without any never looks at the
++    /// memory image of a promoted register, so that image need not be current
++    /// at each iteration, only where the loop is left.
++    sync_sites: u32,
++    stubs: Stubs,
++}
++
++/// Helpers that translated code calls where it rarely gets to: memory outside
++/// of the space's RAM, and address updates that are not done inline. They go
++/// through a stub that keeps all registers, or the common path would pay for
++/// the call in registers it cannot use and values it has to spill.
++#[derive(Clone, Copy)]
++pub enum Stub {
++    /// (state, space, address), result in `DspState::mem_read_result`
++    ReadMem,
++    /// (state, space, address, value)
++    WriteMem,
++    /// (state, number, modifier), works on Rn and Mn in memory
++    UpdateRn,
++}
++
++/// Their addresses, by `Stub`.
++pub type Stubs = [usize; 3];
++
++impl Stub {
++    pub const ALL: [Self; 3] = [Self::ReadMem, Self::WriteMem, Self::UpdateRn];
++
++    fn arguments(self) -> usize {
++        match self {
++            Self::ReadMem | Self::UpdateRn => 2,
++            Self::WriteMem => 3,
++        }
++    }
++
++    fn signature(self, call_conv: CallConv, ptr_ty: ir::Type) -> Signature {
++        let mut sig = Signature::new(call_conv);
++        sig.params.push(AbiParam::new(ptr_ty));
++        for _ in 0..self.arguments() {
++            sig.params.push(AbiParam::new(types::I32));
++        }
++        sig
++    }
++}
++
++/// Emit a `Stub` into an empty function.
++pub fn build_stub(
++    stub: Stub,
++    func: &mut ir::Function,
++    func_ctx: &mut FunctionBuilderContext,
++    ptr_ty: ir::Type,
++    frontend_config: TargetFrontendConfig,
++) {
++    func.signature = stub.signature(CallConv::PreserveAll, ptr_ty);
++    let mut builder = FunctionBuilder::new(func, func_ctx);
++    let block = builder.create_block();
++    builder.append_block_params_for_function_params(block);
++    builder.switch_to_block(block);
++    builder.seal_block(block);
++    let args = builder.block_params(block).to_vec();
++
++    let helper = match stub {
++        Stub::ReadMem => jit_read_mem as *const (),
++        Stub::WriteMem => jit_write_mem as *const (),
++        Stub::UpdateRn => jit_update_rn as *const (),
++    };
++    let mut sig = stub.signature(HOST_CALL_CONV, ptr_ty);
++    if matches!(stub, Stub::ReadMem) {
++        sig.returns.push(AbiParam::new(types::I32));
++    }
++    let sig_ref = builder.import_signature(sig);
++    let helper = builder.ins().iconst(ptr_ty, helper as usize as i64);
++    let call = builder.ins().call_indirect(sig_ref, helper, &args);
++    if let Some(&result) = builder.inst_results(call).first() {
++        builder.ins().store(
++            MemFlagsData::trusted(),
++            result,
++            args[0],
++            offset_of!(DspState, mem_read_result) as i32,
++        );
++    }
++    builder.ins().return_(&[]);
++    builder.finalize(frontend_config);
++}
++
++/// What a block relies on, from `finalize_and_return`.
++pub struct Assumed {
++    pub mode: bool,
++    pub mode_unsound: bool,
++    pub m: u8,
++    pub m_unsound: bool,
+ }
+ 
+ impl<'a> Emitter<'a> {
+     /// Create a new emitter. Sets up the entry block and extracts the
+     /// state pointer parameter.
+-    pub fn new(mut builder: FunctionBuilder<'a>, ptr_ty: ir::Type, map: &'a MemoryMap) -> Self {
++    pub fn new(
++        mut builder: FunctionBuilder<'a>,
++        ptr_ty: ir::Type,
++        map: &'a MemoryMap,
++        stubs: Stubs,
++    ) -> Self {
+         let total_cycles = builder.declare_var(types::I32);
+         let inst_len = builder.declare_var(types::I32);
+         let sm_needs_sat_var = builder.declare_var(types::I32);
+@@ -533,7 +638,6 @@ impl<'a> Emitter<'a> {
+             instructions_block,
+             sm_needs_sat_var,
+             pending_flags: None,
+-            cond_keep_flags: 0,
+             eunz_current: false,
+             cond_depth: 0,
+             defer_hazard_sites: 0,
+@@ -549,6 +653,89 @@ impl<'a> Emitter<'a> {
+             mode: None,
+             mode_used: false,
+             mode_unsound: false,
++            m_known: [None; 8],
++            m_tracked: false,
++            m_entry: [false; 8],
++            m_used: 0,
++            m_unsound: false,
++            sync_sites: 0,
++            stubs,
++        }
++    }
++
++    /// Compile for these modifier registers, or for any with None. See
++    /// `m_known`.
++    pub fn set_modifiers(&mut self, m: Option<[u32; 8]>) {
++        if let Some(m) = m {
++            self.m_tracked = true;
++            self.m_known = m.map(|v| Some(v & REG_MASKS[reg::M0]));
++            self.m_entry = [true; 8];
++        }
++    }
++
++    /// Mn if known, for code that relies on it.
++    pub(super) fn known_modifier(&mut self, n: usize) -> Option<u32> {
++        if self.m_known[n].is_some() && self.m_entry[n] {
++            self.m_used |= 1 << n;
++        }
++        self.m_known[n]
++    }
++
++    /// Mn is about to be stored.
++    pub(super) fn forget_modifier(&mut self, n: usize, val: Value) {
++        if !self.m_tracked {
++            return;
++        }
++        if self.scope_stack.len() > 1 {
++            // Code emitted earlier in this loop runs again after the store
++            self.m_unsound |= self.m_known[n].is_some();
++            self.m_known[n] = None;
++        } else if self.cond_depth > 0 {
++            // Only one of the paths stores it
++            self.m_known[n] = None;
++        } else {
++            self.m_known[n] = self.const_u32(val).map(|v| v & REG_MASKS[reg::M0]);
++        }
++        self.m_entry[n] = false;
++    }
++
++    /// Call a `Stub`, from a cold block.
++    pub(super) fn emit_call_stub(&mut self, stub: Stub, args: &[Value]) {
++        let sig = stub.signature(CallConv::PreserveAll, self.ptr_ty);
++        let sig_ref = self.builder.import_signature(sig);
++        let at = self
++            .builder
++            .ins()
++            .iconst(self.ptr_ty, self.stubs[stub as usize] as i64);
++        let args: Vec<Value> = [self.state_ptr].iter().chain(args).copied().collect();
++        self.builder.ins().call_indirect(sig_ref, at, &args);
++    }
++
++    /// What `mask24` was applied to, for a use that ignores the bits above.
++    pub(super) fn before_mask24(&self, mut val: Value) -> Value {
++        let dfg = &self.builder.func.dfg;
++        while let Some(inst) = dfg.value_def(dfg.resolve_aliases(val)).inst()
++            && let ir::InstructionData::Binary {
++                opcode: ir::Opcode::Band,
++                args: [from, mask],
++            } = dfg.insts[inst]
++            && self.const_u32(mask) == Some(0x00FF_FFFF)
++        {
++            val = from;
++        }
++        val
++    }
++
++    /// The value if it is a constant.
++    pub(super) fn const_u32(&self, val: Value) -> Option<u32> {
++        let func = &self.builder.func;
++        let inst = func.dfg.value_def(func.dfg.resolve_aliases(val)).inst()?;
++        match func.dfg.insts[inst] {
++            ir::InstructionData::UnaryImm {
++                opcode: ir::Opcode::Iconst,
++                imm,
++            } => Some(imm.bits() as u32),
++            _ => None,
+         }
+     }
+ 
+@@ -1509,8 +1696,7 @@ impl<'a> Emitter<'a> {
+ 
+     /// Emit a return instruction and finalize the function.
+     /// Pops the entry scope and emits deferred loads in the entry pre-block.
+-    /// Returns `mode_used` and `mode_unsound`.
+-    pub fn finalize_and_return(mut self, frontend_config: TargetFrontendConfig) -> (bool, bool) {
++    pub fn finalize_and_return(mut self, frontend_config: TargetFrontendConfig) -> Assumed {
+         // Flush any deferred flag computation before writing registers to memory.
+         self.flush_pending_flags();
+         // Finalize the current (instructions) block.
+@@ -1538,7 +1724,12 @@ impl<'a> Emitter<'a> {
+         self.builder.ins().jump(self.instructions_block, &[]);
+         self.builder.seal_block(self.instructions_block);
+         self.builder.finalize(frontend_config);
+-        (self.mode_used, self.mode_unsound)
++        Assumed {
++            mode: self.mode_used,
++            mode_unsound: self.mode_unsound,
++            m: self.m_used,
++            m_unsound: self.m_unsound,
++        }
+     }
+ 
+     /// Returns true if the instruction is a block terminator (branches,
+@@ -2376,9 +2567,6 @@ impl<'a> Emitter<'a> {
+     /// and SR, calls the helper, invalidates SR (modified by helper).
+     /// Returns the raw u32 result (bits 23:0 = value, bit 24 = no_limit).
+     fn emit_call_read_accu24(&mut self, acc_idx: u32) -> Value {
+-        if self.known_no_scaling() {
+-            return self.emit_read_accu24_unscaled(acc_idx);
+-        }
+         // A pending CCR computation is deliberately NOT materialized here.
+         // The helper reads SR only for the S0/S1 scaling bits, which no
+         // pending kind writes, and writes back only L and S, both by OR.
+@@ -2433,8 +2621,9 @@ impl<'a> Emitter<'a> {
+         self.builder.inst_results(call)[0]
+     }
+ 
+-    /// `jit_read_accu24` without scaling, inline.
+-    fn emit_read_accu24_unscaled(&mut self, acc_idx: u32) -> Value {
++    /// `jit_read_accu24` without scaling, inline. Returns the value and
++    /// whether it was not limited.
++    fn emit_read_accu24_unscaled(&mut self, acc_idx: u32) -> (Value, Value) {
+         let acc = self.load_acc(if acc_idx == 0 {
+             Accumulator::A
+         } else {
+@@ -2450,8 +2639,8 @@ impl<'a> Emitter<'a> {
+         let limited = self.builder.ins().smax(limited, min);
+         let ok = self.builder.ins().icmp(IntCC::Equal, limited, wide);
+         let ok = self.builder.ins().uextend(types::I32, ok);
+-        let one = self.builder.ins().iconst(types::I32, 1);
+-        let clamped = self.builder.ins().bxor(ok, one);
++        let clamped = self.builder.ins().icmp(IntCC::NotEqual, limited, wide);
++        let clamped = self.builder.ins().uextend(types::I32, clamped);
+ 
+         // S: bits 46 and 45 differ (sticky). Moved to S's place in one go.
+         let shifted = self.builder.ins().ushr_imm_u(acc, 1);
+@@ -2467,9 +2656,7 @@ impl<'a> Emitter<'a> {
+         let bits = self.builder.ins().bor(s_bit, l_bit);
+         self.or_into_sr_keeping_flags(bits);
+ 
+-        let value = self.mask24(limited);
+-        let ok_bit = self.builder.ins().ishl_imm_u(ok, 24);
+-        self.builder.ins().bor(value, ok_bit)
++        (self.mask24(limited), ok)
+     }
+ 
+     /// Emit a call to an extern "C" fn(*mut DspState, u32) helper.
+diff --git a/crates/emu/src/emit/regs.rs b/crates/emu/src/emit/regs.rs
+index 77ffe8a..07b8058 100644
+--- a/crates/emu/src/emit/regs.rs
++++ b/crates/emu/src/emit/regs.rs
+@@ -36,6 +36,7 @@ impl<'a> Emitter<'a> {
+                 } else {
+                     // Was valid at scope entry, invalidated during body (e.g.
+                     // after an external call) -> inline load from memory.
++                    self.sync_sites += 1;
+                     let val = self.load_u32(Self::reg_offset(idx));
+                     self.builder.def_var(var, val);
+                 }
+@@ -98,37 +99,40 @@ impl<'a> Emitter<'a> {
+     }
+ 
+     /// `store_reg(SR)` for a value made from SR itself that differs in
+-    /// nothing but the CCR, LF and FV: the mode bits stay as they are.
++    /// nothing but the CCR, LF and FV: the mode bits stay as they are, and
++    /// there are no others to mask out.
+     pub(super) fn store_ccr(&mut self, val: Value) {
+-        let mode = self.mode;
+-        self.mode = None;
+-        self.store_reg(reg::SR, val);
+-        self.mode = mode;
++        self.discard_pending_flags();
++        self.builder
++            .def_var(self.promoted.vars[reg::SR].unwrap(), val);
++        self.promoted.valid[reg::SR] = true;
++        self.promoted.dirty[reg::SR] = true;
++    }
++
++    /// Discard pending flags - a direct SR write supersedes them.
++    fn discard_pending_flags(&mut self) {
++        // Discarding a pending computation also orphans any deferred
++        // SM saturation marker: a later flag flush would OR the stale
++        // needs_sat V/L into the freshly written SR. Zero it ONLY when
++        // a pending computation is actually discarded — flag-machinery
++        // stores run after take() and must not clobber a marker their
++        // own flush still consumes.
++        if self.pending_flags.take().is_some() {
++            self.pending_sm_marker = None;
++            let zero = self.builder.ins().iconst(types::I32, 0);
++            self.builder.def_var(self.sm_needs_sat_var, zero);
++        }
+     }
+ 
+     pub(super) fn store_reg(&mut self, idx: usize, val: Value) {
++        if (reg::M0..reg::M0 + 8).contains(&idx) {
++            self.forget_modifier(idx - reg::M0, val);
++        }
+         if idx == reg::SR {
+             if self.mode.take().is_some() && self.scope_stack.len() > 1 {
+                 self.mode_unsound = true;
+             }
+-            // Discard pending flags — the direct SR write supersedes them.
+-            // Discarding a pending computation also orphans any deferred
+-            // SM saturation marker: a later flag flush would OR the stale
+-            // needs_sat V/L into the freshly written SR. Zero it ONLY when
+-            // a pending computation is actually discarded — flag-machinery
+-            // stores run after take() and must not clobber a marker their
+-            // own flush still consumes.
+-            if self.pending_flags.take().is_some() {
+-                assert!(
+-                    self.cond_keep_flags == 0,
+-                    "SR store discarding pending flags inside a keep-flags \
+-                     conditional arm (pc=${:06x})",
+-                    self.cur_inst_pc,
+-                );
+-                self.pending_sm_marker = None;
+-                let zero = self.builder.ins().iconst(types::I32, 0);
+-                self.builder.def_var(self.sm_needs_sat_var, zero);
+-            }
++            self.discard_pending_flags();
+         }
+         let mask = REG_MASKS[idx];
+         let v = if mask != 0xFFFFFFFF {
+@@ -196,9 +200,14 @@ impl<'a> Emitter<'a> {
+     /// Does NOT clear the dirty flag -- safe for use before conditional
+     /// branches where one path may re-dirty the register.
+     pub(super) fn flush_reg(&mut self, idx: usize) {
++        self.sync_sites += 1;
+         if self.promoted.dirty[idx] {
+             let val = self.builder.use_var(self.promoted.vars[idx].unwrap());
+             self.store_u32(Self::reg_offset(idx), val);
++            if (reg::M0..reg::M0 + 8).contains(&idx) {
++                let one = self.builder.ins().iconst(types::I8, 1);
++                self.store_bool(OFF_MODIFIERS_CHANGED, one);
++            }
+         }
+     }
+ 
+@@ -209,6 +218,7 @@ impl<'a> Emitter<'a> {
+     /// backedge (emission order != execution order) and would see a stale
+     /// pre-call value on iterations >= 2.
+     pub(super) fn refresh_promoted_reg(&mut self, idx: usize) {
++        self.sync_sites += 1;
+         let val = self.load_u32(Self::reg_offset(idx));
+         self.builder.def_var(self.promoted.vars[idx].unwrap(), val);
+         self.promoted.valid[idx] = true;
+@@ -234,6 +244,7 @@ impl<'a> Emitter<'a> {
+     /// Used after external calls where we've already flushed everything.
+     /// The next `load_reg`/`load_acc` will lazily reload from memory on demand.
+     pub(super) fn invalidate_promoted(&mut self) {
++        self.sync_sites += 1;
+         for &idx in &PROMOTED_REGS {
+             self.promoted.valid[idx] = false;
+         }
+@@ -286,32 +297,6 @@ impl<'a> Emitter<'a> {
+         state
+     }
+ 
+-    /// `begin_conditional` that carries a pending flag computation across
+-    /// the conditional instead of materializing it. Sound only when neither
+-    /// arm can read or write SR or defer flags of its own - the pending SSA
+-    /// values were defined before the brif, so they dominate the merge and
+-    /// the computation may materialize later on either path. The guard
+-    /// (`cond_keep_flags`) turns any materializing flush inside the region
+-    /// into an emission-time panic, so a violating arm cannot silently
+-    /// strand the update on one path. End the region with
+-    /// `end_conditional_keep_flags` after `merge_conditional`.
+-    ///
+-    /// Used by `emit_update_rn`, whose linear/modulo split would otherwise
+-    /// materialize every mac loop's flags once per parallel move, almost
+-    /// always dead, before the next instruction's writer could elide them.
+-    pub(super) fn begin_conditional_keep_flags(&mut self) -> ConditionalState {
+-        self.cond_keep_flags += 1;
+-        self.cond_depth += 1;
+-        self.conditional_snapshot()
+-    }
+-
+-    /// Close a `begin_conditional_keep_flags` region. Call after
+-    /// `merge_conditional`.
+-    pub(super) fn end_conditional_keep_flags(&mut self) {
+-        debug_assert!(self.cond_keep_flags > 0);
+-        self.cond_keep_flags -= 1;
+-    }
+-
+     fn conditional_snapshot(&mut self) -> ConditionalState {
+         ConditionalState {
+             record_invalidations: false,
+@@ -333,13 +318,8 @@ impl<'a> Emitter<'a> {
+         // Arm-scoped deferred flags must materialize inside the arm; past
+         // the merge their SSA values don't dominate and the update would
+         // apply on paths that didn't take this arm. (No current instruction
+-        // defers flags inside an arm; this guards the invariant.) In a
+-        // keep-flags region the pending computation predates the branch
+-        // and is deliberately carried past the merge - flushing it here
+-        // would defeat the region (and trip its guard).
+-        if self.cond_keep_flags == 0 {
+-            self.flush_pending_flags();
+-        }
++        // defers flags inside an arm; this guards the invariant.)
++        self.flush_pending_flags();
+         for &idx in &PROMOTED_REGS {
+             if self.promoted.dirty[idx] && !state.saved_dirty[idx] {
+                 self.flush_reg(idx);
+@@ -382,6 +362,7 @@ impl<'a> Emitter<'a> {
+     pub(super) fn merge_conditional(&mut self, state: &ConditionalState) {
+         debug_assert!(self.cond_depth > 0);
+         self.cond_depth -= 1;
++        self.sync_sites += 1;
+         let scope = self.scope_stack.last_mut().unwrap();
+         for &idx in &PROMOTED_REGS {
+             if state.modified[idx] {
+@@ -512,6 +493,7 @@ impl<'a> Emitter<'a> {
+ 
+     /// Decompose packed i64 accumulator into three i32 memory stores.
+     pub(super) fn flush_acc_to_memory(&mut self, acc: Accumulator) {
++        self.sync_sites += 1;
+         let (r2, r1, r0) = Self::acc_regs(acc);
+         let val = self.load_acc(acc);
+         let lo = self.extract_acc_lo(val);
+@@ -533,6 +515,7 @@ impl<'a> Emitter<'a> {
+     /// would then depend on how many instructions a block happened to
+     /// cover, since the first flush masks the register.
+     pub(super) fn reload_acc(&mut self, acc: Accumulator) {
++        self.sync_sites += 1;
+         let (r2, r1, r0) = Self::acc_regs(acc);
+         let v0 = self.load_masked_u32(Self::reg_offset(r0), 0x00FF_FFFF);
+         let v1 = self.load_masked_u32(Self::reg_offset(r1), 0x00FF_FFFF);
+@@ -545,6 +528,7 @@ impl<'a> Emitter<'a> {
+     /// Place a 24-bit i32 value at A1 position (bits 47:24), sign-extending
+     /// bit 23 to A2 (bits 55:48). Used by add/sub immediates.
+     pub(super) fn val24_to_acc56(&mut self, val32: Value) -> Value {
++        let val32 = self.before_mask24(val32);
+         let val64 = self.builder.ins().uextend(types::I64, val32);
+         let c24 = self.builder.ins().iconst(types::I32, 24);
+         let shifted = self.builder.ins().ishl(val64, c24);
+@@ -627,6 +611,9 @@ impl<'a> Emitter<'a> {
+     /// and S/L flag updates. Returns (24-bit value, no_limit flag).
+     pub(super) fn read_accu24_inner(&mut self, idx: usize) -> (Value, Value) {
+         let acc_idx = if idx == reg::A { 0u32 } else { 1u32 };
++        if self.known_no_scaling() {
++            return self.emit_read_accu24_unscaled(acc_idx);
++        }
+         let raw = self.emit_call_read_accu24(acc_idx);
+ 
+         // Extract 24-bit result and no_limit flag from packed return value
+@@ -786,6 +773,7 @@ impl<'a> Emitter<'a> {
+ 
+     /// Sign-extend a 24-bit i32 value to full i64 (for multiplication).
+     pub(super) fn sext24_to_i64(&mut self, val: Value) -> Value {
++        let val = self.before_mask24(val);
+         let c8 = self.builder.ins().iconst(types::I32, 8);
+         let shifted = self.builder.ins().ishl(val, c8);
+         let sext32 = self.builder.ins().sshr(shifted, c8);
+diff --git a/crates/emu/src/jit.rs b/crates/emu/src/jit.rs
+index b23bc60..0ec44a1 100644
+--- a/crates/emu/src/jit.rs
++++ b/crates/emu/src/jit.rs
+@@ -12,8 +12,10 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+ use cranelift_jit::{JITBuilder, JITModule};
+ use cranelift_module::Module;
+ 
+-use crate::core::{DspState, InterruptState, MemoryMap, PowerState, REG_MASKS, interrupt, reg, sr};
+-use crate::emit::{Emitter, MODE_BITS};
++use crate::core::{
++    DspState, InterruptState, MemSpace, MemoryMap, PowerState, REG_MASKS, interrupt, reg, sr,
++};
++use crate::emit::{Emitter, MODE_BITS, Stub, Stubs, build_stub};
+ use dsp56300_core::{Instruction, decode, mask_pc};
+ 
+ /// Longest block the translator will build.
+@@ -42,8 +44,87 @@ struct CompiledBlock {
+     ends_open: bool,
+     /// The SR mode bits this code is for, or `ANY_MODE`.
+     mode: u32,
++    /// The modifier registers this code is for.
++    modifiers: Modifiers,
++    /// `ModifierSet::id` when `modifiers` were last compared with the machine.
++    modifiers_id: u32,
+ }
+ 
++/// Values of M0-M7 that code relies on: those with their bit in `used`.
++#[derive(Clone, Copy, Default, PartialEq, Eq)]
++struct Modifiers {
++    used: u8,
++    values: [u32; 8],
++}
++
++impl Modifiers {
++    fn new(used: u8, registers: &[u32; reg::COUNT]) -> Self {
++        let mut values = [0; 8];
++        for (n, v) in values.iter_mut().enumerate() {
++            if used & (1 << n) != 0 {
++                *v = registers[reg::M0 + n] & REG_MASKS[reg::M0];
++            }
++        }
++        Self { used, values }
++    }
++
++    fn match_registers(&self, registers: &[u32; reg::COUNT]) -> bool {
++        let mut left = self.used;
++        while left != 0 {
++            let n = left.trailing_zeros() as usize;
++            if registers[reg::M0 + n] & REG_MASKS[reg::M0] != self.values[n] {
++                return false;
++            }
++            left &= left - 1;
++        }
++        true
++    }
++}
++
++/// Numbers the values that M0-M7 have as a whole. Programs change them rarely
++/// next to how often they enter a block, and then to one of a few sets, so
++/// comparing numbers is nearly always enough.
++struct ModifierSet {
++    current: [u32; 8],
++    id: u32,
++    known: Vec<([u32; 8], u32)>,
++    next_id: u32,
++}
++
++impl ModifierSet {
++    /// Blocks have 0 before they are compared.
++    fn new() -> Self {
++        Self {
++            current: [u32::MAX; 8],
++            id: 1,
++            known: Vec::new(),
++            next_id: 2,
++        }
++    }
++
++    fn update(&mut self, registers: &[u32; reg::COUNT]) {
++        let now: [u32; 8] = registers[reg::M0..reg::M0 + 8].try_into().unwrap();
++        if now == self.current {
++            return;
++        }
++        self.current = now;
++        if let Some((_, id)) = self.known.iter().find(|(set, _)| *set == now) {
++            self.id = *id;
++            return;
++        }
++        if self.known.len() >= 64 {
++            self.known.clear();
++        }
++        self.id = self.next_id;
++        self.next_id = self.next_id.wrapping_add(1).max(1);
++        self.known.push((now, self.id));
++    }
++}
++
++/// How many versions of a block to make for different modifiers, before one
++/// that does for all.
++const MAX_MODIFIER_VERSIONS: usize = 4;
++
+ /// A block that does the same in every mode (not a value of `MODE_BITS`).
+ const ANY_MODE: u32 = u32::MAX;
+ 
+@@ -269,6 +350,11 @@ pub struct JitEngine {
+     module_code_bytes: u64,
+     /// Compile blocks for the SR mode they are entered in.
+     specialize_modes: bool,
++    /// Compile blocks for the modifier registers they are entered with.
++    specialize_modifiers: bool,
++    modifiers: ModifierSet,
++    /// In `module`, made before the first translation.
++    stubs: Option<Stubs>,
+ }
+ 
+ /// Translation counters.
+@@ -317,7 +403,7 @@ pub struct JitStats {
+ /// A retained translation: the words it was compiled from, the function,
+ /// and whether the block ended at the instruction cap rather than at a
+ /// terminator.
+-type Translation = (Box<[u32]>, CompiledFn, bool, u32);
++type Translation = (Box<[u32]>, CompiledFn, bool, u32, Modifiers);
+ 
+ /// Whether PRAM still holds `words` starting at `start_pc`. Two translations
+ /// of a range are interchangeable exactly when its words are unchanged, so
+@@ -364,6 +450,9 @@ impl JitEngine {
+             stats: JitStats::default(),
+             module_code_bytes: 0,
+             specialize_modes: true,
++            specialize_modifiers: true,
++            modifiers: ModifierSet::new(),
++            stubs: None,
+         }
+     }
+ 
+@@ -485,9 +574,15 @@ impl JitEngine {
+         self.specialize_modes = on;
+     }
+ 
++    /// The same for the modifier registers M0-M7.
++    pub fn set_modifier_specialization(&mut self, on: bool) {
++        self.specialize_modifiers = on;
++    }
++
+     /// Invalidate all cached blocks and release compiled code memory.
+     pub fn invalidate_cache(&mut self) {
+         self.module_code_bytes = 0;
++        self.stubs = None;
+         self.cache.invalidate_all();
+         self.instr_cache.clear();
+         // Retained translations point into the module's code memory, which
+@@ -792,6 +887,7 @@ impl JitEngine {
+         next_word: u32,
+         map: &MemoryMap,
+     ) -> CompiledFn {
++        let stubs = self.stubs();
+         self.ctx
+             .func
+             .signature
+@@ -805,7 +901,7 @@ impl JitEngine {
+ 
+         {
+             let builder = FunctionBuilder::new(&mut self.ctx.func, &mut self.func_ctx);
+-            let mut emitter = Emitter::new(builder, self.ptr_ty, map);
++            let mut emitter = Emitter::new(builder, self.ptr_ty, map, stubs);
+             emitter.set_loop_quantum(self.loop_quantum);
+             // Single-instruction functions are cached by opcode and reused
+             // at other addresses; fault shadow budgets are opcode
+@@ -840,14 +936,20 @@ impl JitEngine {
+         start_pc: u32,
+         stop_pc: u32,
+         mode: u32,
++        registers: &[u32; reg::COUNT],
+         generation: u32,
+         map: &MemoryMap,
+     ) -> CompiledBlock {
++        let mut versions = 0;
+         if let Some(candidates) = self.translations.get(&(start_pc, stop_pc)) {
+-            for (words, func, ends_open, for_mode) in candidates {
++            for (words, func, ends_open, for_mode, modifiers) in candidates {
+                 if (*for_mode == ANY_MODE || *for_mode == mode)
+                     && pram_matches(map, start_pc, words)
+                 {
++                    if !modifiers.match_registers(registers) {
++                        versions += 1;
++                        continue;
++                    }
+                     self.stats.cache_hits += 1;
+                     return CompiledBlock {
+                         func: *func,
+@@ -855,6 +957,8 @@ impl JitEngine {
+                         generation,
+                         ends_open: *ends_open,
+                         mode: *for_mode,
++                        modifiers: *modifiers,
++                        modifiers_id: self.modifiers.id,
+                     };
+                 }
+             }
+@@ -862,7 +966,9 @@ impl JitEngine {
+ 
+         self.trim_exec_region();
+         let t0 = std::time::Instant::now();
+-        let block = self.compile_block(start_pc, stop_pc, mode, generation, map);
++        let known =
++            (self.specialize_modifiers && versions < MAX_MODIFIER_VERSIONS).then_some(registers);
++        let block = self.compile_block(start_pc, stop_pc, mode, known, generation, map);
+         let dt = t0.elapsed().as_nanos() as u64;
+         self.stats.compiles += 1;
+         self.stats.compile_ns += dt;
+@@ -880,12 +986,31 @@ impl JitEngine {
+                 block.func,
+                 block.ends_open,
+                 block.mode,
++                block.modifiers,
+             ));
+         self.translation_count += 1;
+         self.stats.retained = self.translation_count as u64;
+         block
+     }
+ 
++    fn stubs(&mut self) -> Stubs {
++        if let Some(stubs) = self.stubs {
++            return stubs;
++        }
++        let stubs = Stub::ALL.map(|stub| {
++            let frontend_config = self.module.as_ref().unwrap().isa().frontend_config();
++            build_stub(
++                stub,
++                &mut self.ctx.func,
++                &mut self.func_ctx,
++                self.ptr_ty,
++                frontend_config,
++            );
++            self.finalize_function("stub") as usize
++        });
++        *self.stubs.insert(stubs)
++    }
++
+     /// With an embedder's exec region, start over before this engine's code
+     /// outgrows its share. Call only between blocks, before building IR.
+     fn trim_exec_region(&mut self) {
+@@ -900,25 +1025,40 @@ impl JitEngine {
+         start_pc: u32,
+         stop_pc: u32,
+         mode: u32,
++        registers: Option<&[u32; reg::COUNT]>,
+         generation: u32,
+         map: &MemoryMap,
+     ) -> CompiledBlock {
+-        let known = self.specialize_modes.then_some(mode);
+-        self.compile_block_for(start_pc, stop_pc, known, generation, map)
+-            .or_else(|| self.compile_block_for(start_pc, stop_pc, None, generation, map))
+-            .unwrap()
++        let mut mode = self.specialize_modes.then_some(mode);
++        let mut registers = registers;
++        loop {
++            match self.compile_block_for(start_pc, stop_pc, mode, registers, generation, map) {
++                Ok(block) => return block,
++                Err((drop_mode, drop_modifiers)) => {
++                    if drop_mode {
++                        mode = None;
++                    }
++                    if drop_modifiers {
++                        registers = None;
++                    }
++                }
++            }
++        }
+     }
+ 
+-    /// Compile a block for a known mode, or for all with None. Returns None if
+-    /// the block may change the mode where code before that relies on it.
++    /// Compile a block for a known mode and known modifiers, or for all with
++    /// None. If the block may change one of them where code before that relies
++    /// on it, tells which to do without: (mode, modifiers).
+     fn compile_block_for(
+         &mut self,
+         start_pc: u32,
+         stop_pc: u32,
+         mode: Option<u32>,
++        registers: Option<&[u32; reg::COUNT]>,
+         generation: u32,
+         map: &MemoryMap,
+-    ) -> Option<CompiledBlock> {
++    ) -> Result<CompiledBlock, (bool, bool)> {
++        let stubs = self.stubs();
+         self.ctx
+             .func
+             .signature
+@@ -932,36 +1072,41 @@ impl JitEngine {
+ 
+         let end_pc;
+         let ends_open;
+-        let mode_used;
+-        let mode_unsound;
++        let assumed;
+         let t_emit = std::time::Instant::now();
+         {
+             let builder = FunctionBuilder::new(&mut self.ctx.func, &mut self.func_ctx);
+-            let mut emitter = Emitter::new(builder, self.ptr_ty, map);
++            let mut emitter = Emitter::new(builder, self.ptr_ty, map, stubs);
+             emitter.set_loop_quantum(self.loop_quantum);
+             emitter.set_mode(mode);
++            emitter.set_modifiers(registers.map(|r| r[reg::M0..reg::M0 + 8].try_into().unwrap()));
+             (end_pc, ends_open) = emitter.emit_block(start_pc, self.max_block_len, stop_pc);
+             let frontend_config = self.module.as_ref().unwrap().isa().frontend_config();
+-            (mode_used, mode_unsound) = emitter.finalize_and_return(frontend_config);
++            assumed = emitter.finalize_and_return(frontend_config);
+         }
+         self.stats.emit_ns += t_emit.elapsed().as_nanos() as u64;
+ 
+-        if mode_unsound {
++        if assumed.mode_unsound || assumed.m_unsound {
+             self.module.as_ref().unwrap().clear_context(&mut self.ctx);
+-            return None;
++            return Err((assumed.mode_unsound, assumed.m_unsound));
+         }
+ 
+         let label = format!("dsp_block_{:04x}_{:04x}", start_pc, end_pc);
+         let func = self.finalize_function(&label);
+-        Some(CompiledBlock {
++        Ok(CompiledBlock {
+             func,
+             end_pc,
+             generation,
+             ends_open,
+             mode: match mode {
+-                Some(mode) if mode_used => mode & MODE_BITS,
++                Some(mode) if assumed.mode => mode & MODE_BITS,
+                 _ => ANY_MODE,
+             },
++            modifiers: match registers {
++                Some(registers) => Modifiers::new(assumed.m, registers),
++                None => Modifiers::default(),
++            },
++            modifiers_id: self.modifiers.id,
+         })
+     }
+ 
+@@ -1016,9 +1161,19 @@ impl Default for JitEngine {
+ }
+ 
+ impl DspState {
++    fn find_ram(&mut self) {
++        self.ram = [MemSpace::X, MemSpace::Y, MemSpace::P].map(|space| {
++            self.map
++                .ram(space)
++                .map_or(std::ptr::null_mut(), |(ram, _)| ram)
++        });
++    }
++
+     /// Execute exactly one instruction at the current PC.
+     /// Returns cycles consumed. Does not touch cycle_budget.
+     pub fn execute_one(&mut self, jit: &mut JitEngine) -> i32 {
++        self.registers[reg::SR] &= REG_MASKS[reg::SR];
++        self.find_ram();
+         self.step_one(jit)
+     }
+ 
+@@ -1094,6 +1249,10 @@ impl DspState {
+     /// blocks end at LA+1 and the run loop handles loop-back/exit.
+     pub fn run(&mut self, jit: &mut JitEngine, cycles: i32) {
+         self.cycle_budget += cycles;
++        // The embedder may have stored registers
++        self.modifiers_changed = true;
++        self.registers[reg::SR] &= REG_MASKS[reg::SR];
++        self.find_ram();
+ 
+         while self.cycle_budget > 0 && !self.halt_requested {
+             // One read at the top of every iteration when profiling: the
+@@ -1159,6 +1318,11 @@ impl DspState {
+                 continue;
+             }
+ 
++            if self.modifiers_changed {
++                self.modifiers_changed = false;
++                jit.modifiers.update(&self.registers);
++            }
++
+             let pc = self.pc;
+ 
+             // PC outside the configured PRAM: fall back to single-step.
+@@ -1185,11 +1349,14 @@ impl DspState {
+                 let needs_evict = stop_pc < block.end_pc
+                     || (block.mode != ANY_MODE
+                         && block.mode != self.registers[reg::SR] & MODE_BITS)
++                    || (block.modifiers_id != jit.modifiers.id
++                        && !block.modifiers.match_registers(&self.registers))
+                     || (block.generation != self.pram_dirty.generation
+                         && self.pram_dirty.is_range_dirty(pc, block.end_pc));
+                 if needs_evict {
+                     jit.cache.blocks[pc as usize] = None;
+                 } else {
++                    block.modifiers_id = jit.modifiers.id;
+                     block.generation = self.pram_dirty.generation;
+                 }
+             }
+@@ -1206,6 +1373,7 @@ impl DspState {
+                     pc,
+                     stop_pc,
+                     self.registers[reg::SR] & MODE_BITS,
++                    &self.registers,
+                     self.pram_dirty.generation,
+                     &self.map,
+                 );
+@@ -1231,21 +1399,22 @@ impl DspState {
+                 }
+             }
+ 
+-            let block = jit.cache.blocks[pc as usize].unwrap();
++            let block = jit.cache.blocks[pc as usize].as_ref().unwrap();
++            let (func, end_pc, ends_open) = (block.func, block.end_pc, block.ends_open);
+             jit.stats.block_entries += 1;
+             // Order matters: the REP and inlined-DO paths break at stop_pc
+             // without marking a terminator, so the boundary test has to run
+             // first or those land in the cap's bucket.
+-            if block.end_pc == stop_pc {
++            if end_pc == stop_pc {
+                 jit.stats.block_ends_do_boundary += 1;
+-            } else if block.ends_open {
++            } else if ends_open {
+                 jit.stats.block_ends_open += 1;
+             }
+             // Bracket the call and nothing else: what the dispatch around
+             // it costs is timed on its own in `dispatch`, and folding it
+             // in here would hide it.
+             let t0 = if profiling { read_ticks() } else { 0 };
+-            let consumed = unsafe { (block.func)(self as *mut DspState) };
++            let consumed = unsafe { func(self as *mut DspState) };
+             let t1 = if profiling { read_ticks() } else { 0 };
+             self.exit_requested = false;
+ 
+@@ -1253,7 +1422,7 @@ impl DspState {
+                 let stat = &mut profile.stats[pc as usize];
+                 stat.hits += 1;
+                 stat.cycles += consumed as u64;
+-                stat.words += (block.end_pc - pc) as u64;
++                stat.words += (end_pc - pc) as u64;
+                 stat.ticks += t1.wrapping_sub(t0);
+                 profile.dispatch.iters += 1;
+                 profile.dispatch.pre_ticks +=
+@@ -1290,7 +1459,9 @@ impl DspState {
+                 }
+             }
+ 
+-            self.process_pending_interrupts();
++            if self.interrupts.state != InterruptState::None || self.interrupts.has_pending() {
++                self.process_pending_interrupts();
++            }
+ 
+             if let Some(ref mut profile) = jit.block_profile {
+                 profile.dispatch.post_ticks += read_ticks().wrapping_sub(t1);
+diff --git a/crates/emu/tests/modediff.rs b/crates/emu/tests/modediff.rs
+index 83eb6b4..315f28d 100644
+--- a/crates/emu/tests/modediff.rs
++++ b/crates/emu/tests/modediff.rs
+@@ -1,6 +1,7 @@
+-//! Compiling for the SR mode a block is entered in must not change anything:
+-//! run random programs on an engine that does and on one that does not, in all
+-//! combinations of scaling, saturation and rounding, and compare the machines.
++//! Compiling for the SR mode and the modifier registers a block is entered with
++//! must not change anything: run random programs on an engine that does and on
++//! one that does not, in all combinations of scaling, saturation and rounding
++//! and all kinds of address arithmetic, and compare the machines.
+ //!
+ //!   MODEDIFF_ITERS=2000000 cargo test --release --test modediff
+ use dsp56300_emu::core::{DspState, MemoryMap, REG_MASKS, mask_reg, reg, sr};
+@@ -36,9 +37,24 @@ fn word(rng: &mut Rng) -> u32 {
+     }
+ }
+ 
++/// Linear, modulo, multiple wrap-around, bit-reverse, or reserved.
++fn modifier(rng: &mut Rng) -> u32 {
++    match rng.n(9) {
++        0..=3 => 0xFF_FFFF,
++        4 => (2 << rng.n(7)) - 1,
++        5..=6 => 1 + rng.n(90),
++        7 => [0, 0x8000 | ((2 << rng.n(7)) - 1)][rng.n(2) as usize],
++        _ => rng.n(0x100_0000),
++    }
++}
++
+ /// An arithmetic instruction with a parallel move, mostly.
+ fn any_word(rng: &mut Rng) -> u32 {
+-    match rng.n(20) {
++    match rng.n(22) {
++        // movec #xx,Mn
++        20 => 0x05_00A0 | rng.n(8) | (rng.n(256) << 8),
++        // Any address update: (Rn)+-Nn, (Rn)+-, (Rn), (Rn+Nn), -(Rn)
++        21 => 0x40_4000 | (rng.n(4) << 20) | (rng.n(16) << 16) | (rng.n(2) << 15) | rng.n(0x4000),
+         // Any opcode
+         0..=2 => rng.n(0x100_0000),
+         // Change the mode: ori/andi #xx,mr
+@@ -88,9 +104,9 @@ fn case(rng: &mut Rng) -> Case {
+     }
+     let mut regs = [0u32; reg::COUNT];
+     for i in 0..8 {
+-        regs[reg::M0 + i] = REG_MASKS[reg::M0];
++        regs[reg::M0 + i] = modifier(rng);
+         regs[reg::R0 + i] = rng.n(RAM as u32 / 2);
+-        regs[reg::N0 + i] = rng.n(8);
++        regs[reg::N0 + i] = [rng.n(8), 0xFF_FFFF - rng.n(40)][rng.n(2) as usize];
+     }
+     let mode = MODES
+         .iter()
+@@ -134,6 +150,7 @@ impl Machine {
+     fn new(specialize: bool) -> Self {
+         let mut jit = JitEngine::new(PRAM);
+         jit.set_mode_specialization(specialize);
++        jit.set_modifier_specialization(specialize);
+         Self {
+             jit,
+             x: vec![0; RAM],
