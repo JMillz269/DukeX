@@ -24,6 +24,7 @@
  */
 #include "qemu/osdep.h"
 #include "qemu/timer.h"
+#include <mach/mach.h>
 #include <pthread.h>
 #include <pthread/qos.h>
 #include "xemu-ios-game-qos.h"
@@ -60,12 +61,21 @@
 #define CALM_NS (30 * NANOSECONDS_PER_SECOND)
 /* Paused, or loading: says nothing about the priority */
 #define PAUSE_NS NANOSECONDS_PER_SECOND
+/* Late frames to describe in one line of the log */
+#define MAX_LOG_LATE 4
 
 typedef struct FrameStats {
     unsigned int frames, late;
     int64_t spare_ns, min_spare_ns;
     int64_t busy_ns, max_busy_ns;
 } FrameStats;
+
+typedef struct LateFrame {
+    bool low, raised;
+    bool was_busy[XEMU_IOS_GAME_THREADS]; /* when it was raised */
+    int64_t gap_ns, ready_ns; /* since the flip before: shown, ready */
+    int64_t busy_ns[XEMU_IOS_GAME_THREADS];
+} LateFrame;
 
 static struct {
     pthread_mutex_t lock;
@@ -89,11 +99,16 @@ static struct {
     int64_t steady_since_ns, low_since_ns, failed_ns, wait_ns;
     bool low; /* Low priority but for frames that need more */
     bool raised; /* This frame does */
+    /* Did not just wait for something, when this frame was raised */
+    bool was_busy[XEMU_IOS_GAME_THREADS];
     double close_calls; /* of the last frames, times 64 */
 
     /* For the log */
     FrameStats stats[2]; /* at normal and at low priority */
     unsigned int log_raised, log_close, log_ended;
+    unsigned int log_was_busy[XEMU_IOS_GAME_THREADS];
+    LateFrame late[MAX_LOG_LATE];
+    unsigned int log_late;
     int64_t log_low_ns, log_since_ns;
 } state = {
     .lock = PTHREAD_MUTEX_INITIALIZER,
@@ -224,6 +239,23 @@ static void note_cpu_time(XemuIosGameThread which)
     state.cpu_ns[which] = now;
 }
 
+/* Before anything is reset for the next frame */
+static void note_late(int64_t gap, int64_t spare)
+{
+    if (state.log_late == MAX_LOG_LATE) {
+        return;
+    }
+    LateFrame *l = &state.late[state.log_late++];
+    *l = (LateFrame){
+        .low = state.low,
+        .raised = state.raised,
+        .gap_ns = gap,
+        .ready_ns = gap - spare,
+    };
+    memcpy(l->was_busy, state.was_busy, sizeof(l->was_busy));
+    memcpy(l->busy_ns, state.busy_ns, sizeof(l->busy_ns));
+}
+
 void xemu_ios_game_qos_ready(void)
 {
     pthread_mutex_lock(&state.lock);
@@ -261,6 +293,9 @@ void xemu_ios_game_qos_flip(void)
     } else if (pace != state.pace) {
         if (pace > state.pace && state.pace) {
             state.stats[state.low].late++;
+            if (state.pace >= MIN_PACE) {
+                note_late(gap, spare);
+            }
             if (state.low) {
                 give_up(now);
             }
@@ -326,12 +361,28 @@ int64_t xemu_ios_game_qos_vblank(int64_t next_ns, int64_t interval_ns)
     return check_ns;
 }
 
+/* Whether a thread runs or wants to run, and does not wait for something */
+static bool is_busy(XemuIosGameThread which)
+{
+    thread_basic_info_data_t info;
+    mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
+
+    return thread_info(pthread_mach_thread_np(state.threads[which]),
+                       THREAD_BASIC_INFO, (thread_info_t)&info,
+                       &count) == KERN_SUCCESS &&
+           info.run_state == TH_STATE_RUNNING;
+}
+
 void xemu_ios_game_qos_check(int64_t next_ns)
 {
     pthread_mutex_lock(&state.lock);
     if (is_missing(next_ns)) {
         state.raised = true;
         state.log_raised++;
+        for (int i = 0; i < XEMU_IOS_GAME_THREADS; i++) {
+            state.was_busy[i] = is_busy(i);
+            state.log_was_busy[i] += state.was_busy[i];
+        }
         set_normal_priority(true);
     }
     pthread_mutex_unlock(&state.lock);
@@ -372,7 +423,26 @@ void xemu_ios_game_qos_log(void)
             s->min_spare_ns / 1e6, avg_ms(s->busy_ns, s->frames),
             s->max_busy_ns / 1e6);
     }
+    g_string_append_printf(line, " | busy when raised: cpu=%u gpu=%u",
+                           state.log_was_busy[XEMU_IOS_GAME_CPU],
+                           state.log_was_busy[XEMU_IOS_GAME_GPU]);
+    for (int i = 0; i < state.log_late; i++) {
+        const LateFrame *l = &state.late[i];
+        g_string_append_printf(
+            line, " | late: %s %.1fms ready=%.1fms cpu=%.1fms gpu=%.1fms",
+            names[l->low], l->gap_ns / 1e6, l->ready_ns / 1e6,
+            l->busy_ns[XEMU_IOS_GAME_CPU] / 1e6,
+            l->busy_ns[XEMU_IOS_GAME_GPU] / 1e6);
+        if (l->raised) {
+            g_string_append_printf(
+                line, " raised (cpu %s, gpu %s)",
+                l->was_busy[XEMU_IOS_GAME_CPU] ? "busy" : "waits",
+                l->was_busy[XEMU_IOS_GAME_GPU] ? "busy" : "waits");
+        }
+    }
     memset(state.stats, 0, sizeof(state.stats));
+    memset(state.log_was_busy, 0, sizeof(state.log_was_busy));
+    state.log_late = 0;
     state.log_raised = state.log_close = state.log_ended = 0;
     state.log_low_ns = 0;
     state.log_since_ns = now;
