@@ -6,13 +6,16 @@
  * app's CPU power (log d4367008). At utility priority iOS can use the
  * efficiency cores: slower, but there is time.
  *
- * Unlike for sound, nothing is queued that could cover a late frame. So
- * LOOK_AFTER_NS into the last vblank before a frame is due (at 30 fps: a little
- * after half of its time), the vblank thread, which stays at normal priority,
- * looks whether the GPU thread is done with it. If not, it raises both threads
- * until the frame is shown. Not right at that vblank: Halo 2 waits for it
- * before it hands over its frames, 0.6 ms later (log 8212ad1b), so all looked
- * late.
+ * Unlike for sound, nothing is queued that could cover a late frame. So the
+ * vblank thread, which stays at normal priority, looks at each frame twice and
+ * raises both threads until the frame is shown:
+ * - LOOK_EARLY_NS after the vblank before the last one that it has (at 30 fps:
+ *   after a third of its time), if one of them is still at work. Without this,
+ *   heavy frames were 1 to 8 ms late, twice a minute (log f1bd5499).
+ * - LOOK_AFTER_NS after the last one (at 30 fps: a little after half of its
+ *   time), if the GPU thread is not done with it. Not right at that vblank:
+ *   Halo 2 waits for it before it hands over its frames, 0.6 ms later (log
+ *   8212ad1b), so all looked late.
  *
  * Games at 60 fps have no vblank to spare and are left out. A frame that is
  * late anyway, or many close calls, end it for a while, and for longer if that
@@ -29,13 +32,15 @@
 #include <pthread/qos.h>
 #include "xemu-ios-game-qos.h"
 
-/* When to look for a frame, after the last vblank before it is due */
+/* When to look at a frame, after the last vblank before it is due */
 #define LOOK_AFTER_NS (3 * SCALE_MS)
+/* And after the one before that */
+#define LOOK_EARLY_NS (10 * SCALE_MS)
 /*
  * How long both threads together may work on a frame on average, in vblanks: at
  * normal priority to try the low one, and at that to stay there. They work side
  * by side, so 4 is all there is at 30 fps. In Halo 2 at half the usual clock
- * these are up to 1.4 and 2.3, and the frames were ready in time.
+ * these are up to 1.4 and 2.3.
  */
 #define MAX_BUSY 1.6
 #define MAX_BUSY_LOW 3.0
@@ -105,7 +110,7 @@ static struct {
 
     /* For the log */
     FrameStats stats[2]; /* at normal and at low priority */
-    unsigned int log_raised, log_close, log_ended;
+    unsigned int log_raised, log_early, log_close, log_ended;
     unsigned int log_was_busy[XEMU_IOS_GAME_THREADS];
     LateFrame late[MAX_LOG_LATE];
     unsigned int log_late;
@@ -344,21 +349,28 @@ void xemu_ios_game_qos_flip(void)
 }
 
 /* Whether a frame is due at the vblank at @next_ns, and not done yet */
-static bool is_missing(int64_t next_ns)
+/*
+ * Whether the frame is not ready, at low priority, and due at most this many
+ * vblanks after the next one
+ */
+static bool is_missing(int64_t next_ns, int vblanks)
 {
     return state.low && !state.raised && !state.ready_ns &&
            next_ns - state.flip_ns >=
-               state.pace * state.interval_ns - state.interval_ns / 2;
+               (state.pace - vblanks) * state.interval_ns -
+                   state.interval_ns / 2;
 }
 
 int64_t xemu_ios_game_qos_vblank(int64_t next_ns, int64_t interval_ns)
 {
     pthread_mutex_lock(&state.lock);
     state.interval_ns = interval_ns;
-    int64_t check_ns =
-        is_missing(next_ns) ? next_ns - interval_ns + LOOK_AFTER_NS : 0;
+    /* The guest may be about to show a frame: the early look is for the next */
+    int64_t after_ns = is_missing(next_ns, 0) ? LOOK_AFTER_NS :
+                       state.low              ? LOOK_EARLY_NS :
+                                                0;
     pthread_mutex_unlock(&state.lock);
-    return check_ns;
+    return after_ns ? next_ns - interval_ns + after_ns : 0;
 }
 
 /* Whether a thread runs or wants to run, and does not wait for something */
@@ -376,14 +388,22 @@ static bool is_busy(XemuIosGameThread which)
 void xemu_ios_game_qos_check(int64_t next_ns)
 {
     pthread_mutex_lock(&state.lock);
-    if (is_missing(next_ns)) {
-        state.raised = true;
-        state.log_raised++;
+    if (is_missing(next_ns, 1)) {
+        bool last = is_missing(next_ns, 0), busy = false;
+
         for (int i = 0; i < XEMU_IOS_GAME_THREADS; i++) {
             state.was_busy[i] = is_busy(i);
-            state.log_was_busy[i] += state.was_busy[i];
+            busy |= state.was_busy[i];
         }
-        set_normal_priority(true);
+        if (last || busy) {
+            state.raised = true;
+            state.log_raised++;
+            state.log_early += !last;
+            for (int i = 0; i < XEMU_IOS_GAME_THREADS; i++) {
+                state.log_was_busy[i] += state.was_busy[i];
+            }
+            set_normal_priority(true);
+        }
     }
     pthread_mutex_unlock(&state.lock);
 }
@@ -423,7 +443,8 @@ void xemu_ios_game_qos_log(void)
             s->min_spare_ns / 1e6, avg_ms(s->busy_ns, s->frames),
             s->max_busy_ns / 1e6);
     }
-    g_string_append_printf(line, " | busy when raised: cpu=%u gpu=%u",
+    g_string_append_printf(line, " | raised early=%u busy: cpu=%u gpu=%u",
+                           state.log_early,
                            state.log_was_busy[XEMU_IOS_GAME_CPU],
                            state.log_was_busy[XEMU_IOS_GAME_GPU]);
     for (int i = 0; i < state.log_late; i++) {
@@ -443,7 +464,8 @@ void xemu_ios_game_qos_log(void)
     memset(state.stats, 0, sizeof(state.stats));
     memset(state.log_was_busy, 0, sizeof(state.log_was_busy));
     state.log_late = 0;
-    state.log_raised = state.log_close = state.log_ended = 0;
+    state.log_raised = state.log_early = 0;
+    state.log_close = state.log_ended = 0;
     state.log_low_ns = 0;
     state.log_since_ns = now;
     pthread_mutex_unlock(&state.lock);
