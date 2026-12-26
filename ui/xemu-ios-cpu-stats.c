@@ -8,14 +8,21 @@
  * fast_cores= is the share of that time spent on performance cores. wakeups= is
  * how often a second a thread of the app woke a core, and idle_wakeups= how
  * often that took the chip out of idle; both cost power that no thread's time
- * shows.
+ * shows. fast_ghz= and slow_ghz= are the average clocks of the performance and
+ * the efficiency cores while the app ran on them, and fast_power= is the part
+ * of power= used on performance cores. iOS may run the same work at twice the
+ * clock on another day, in half the time and for more power: compare threads'
+ * times and power only between runs with similar clocks.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "qemu/osdep.h"
+#include <dlfcn.h>
 #include <mach/mach.h>
+#include <mach/mach_time.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
+#include <sys/resource.h>
 #include "xemu-ios-cpu-stats.h"
 
 #define MAX_THREADS 256
@@ -107,7 +114,40 @@ typedef struct Power {
     uint64_t energy_nj; /* the kernel's estimate for this process */
     uint64_t time, fast_time; /* on all cores, on performance cores */
     uint64_t wakeups, idle_wakeups;
+    /* In all and on performance cores */
+    uint64_t cycles, fast_cycles, cycles_ns, fast_cycles_ns, fast_energy_nj;
 } Power;
+
+static void read_clocks(Power *p)
+{
+#ifdef RUSAGE_INFO_V6
+    /* Not declared in the iOS SDK */
+    static int (*pid_rusage)(int pid, int flavor, void *info);
+    static mach_timebase_info_data_t timebase;
+    struct rusage_info_v6 info;
+
+    if (!timebase.denom) {
+        mach_timebase_info(&timebase);
+        pid_rusage = dlsym(RTLD_DEFAULT, "proc_pid_rusage");
+    }
+    if (!pid_rusage || pid_rusage(getpid(), RUSAGE_INFO_V6, &info) != 0) {
+        return;
+    }
+    p->cycles = info.ri_cycles;
+    p->fast_cycles = info.ri_pcycles;
+    p->cycles_ns = (info.ri_user_time + info.ri_system_time) * timebase.numer /
+                   timebase.denom;
+    p->fast_cycles_ns = (info.ri_user_ptime + info.ri_system_ptime) *
+                        timebase.numer / timebase.denom;
+    p->fast_energy_nj = info.ri_penergy_nj;
+#endif
+}
+
+/* Cycles per nanosecond */
+static double clock_ghz(uint64_t cycles, uint64_t ns)
+{
+    return ns ? (double)cycles / ns : 0;
+}
 
 /* Zeros if unavailable */
 static Power read_power(void)
@@ -125,6 +165,7 @@ static Power read_power(void)
         p.wakeups = info.cpu_energy.task_interrupt_wakeups;
         p.idle_wakeups = info.cpu_energy.task_platform_idle_wakeups;
     }
+    read_clocks(&p);
 #endif
     return p;
 }
@@ -222,6 +263,20 @@ void xemu_ios_cpu_stats_tick(void)
                 (power.wakeups - window_power.wakeups) * 1e6 / elapsed,
                 (power.idle_wakeups - window_power.idle_wakeups) * 1e6 /
                     elapsed);
+        }
+        if (power.cycles > window_power.cycles && window_power.cycles) {
+            uint64_t cycles = power.cycles - window_power.cycles;
+            uint64_t fast = power.fast_cycles - window_power.fast_cycles;
+            uint64_t ns = power.cycles_ns - window_power.cycles_ns;
+            uint64_t fast_ns =
+                power.fast_cycles_ns - window_power.fast_cycles_ns;
+
+            g_string_append_printf(
+                line, " fast_ghz=%.2f slow_ghz=%.2f fast_power=%.2fW",
+                clock_ghz(fast, fast_ns),
+                clock_ghz(cycles - fast, ns - fast_ns),
+                (power.fast_energy_nj - window_power.fast_energy_nj) / elapsed /
+                    1000);
         }
 
         qsort(names, num_names, sizeof(names[0]), compare_names);
