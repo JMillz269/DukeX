@@ -1,0 +1,353 @@
+/*
+ * iOS: run the game's threads at low priority while frames have time to spare
+ *
+ * The emulated CPU and GPU threads need about 10 of the 33 ms of a frame in
+ * Halo 2, and that on the performance cores at 3.6 GHz, which take most of the
+ * app's CPU power (log d4367008). At utility priority iOS can use the
+ * efficiency cores: slower, but there is time.
+ *
+ * Unlike for sound, nothing is queued that could cover a late frame. So one
+ * vblank before a frame is due (at 30 fps: when half of its time is over), the
+ * vblank thread, which stays at normal priority, looks whether the GPU thread
+ * is done with it. If not, it raises both threads until the frame is shown.
+ * Only games where both threads work for less than a vblank per frame at normal
+ * priority get this, so even a frame that was not worked on at all until then
+ * can still be done in time.
+ *
+ * That leaves out games at 60 fps. A frame that is late anyway, or many close
+ * calls, end it for a while, and for longer if that happens again soon.
+ *
+ * Off by default. XEMU_IOS_GAME_LOW_QOS=1 turns it on.
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+#include "qemu/osdep.h"
+#include "qemu/timer.h"
+#include <pthread.h>
+#include <pthread/qos.h>
+#include "xemu-ios-game-qos.h"
+
+/*
+ * How long both threads together may work on a frame at normal priority, in
+ * vblanks: on average, and any one frame while waiting to try the low priority
+ */
+#define MAX_AVG_BUSY 0.75
+#define MAX_BUSY 1.25
+/* The time between two frames, in vblanks */
+#define MIN_PACE 2
+#define MAX_PACE 4
+/*
+ * Done less than this before it is shown, and with half of the time to spare
+ * that there was at normal priority: a close call, the GPU still has to draw
+ */
+#define CLOSE_NS (5 * SCALE_MS)
+/* Close calls of the last 64 frames, more or less, that end it */
+#define MAX_CLOSE 8
+/* Steady for this long before the low priority */
+#define STEADY_NS (10 * NANOSECONDS_PER_SECOND)
+/* Not again for this long after a failure, doubled each time */
+#define MIN_WAIT_NS (10 * NANOSECONDS_PER_SECOND)
+#define MAX_WAIT_NS (160 * NANOSECONDS_PER_SECOND)
+/* It worked for this long before it failed: MIN_WAIT_NS again */
+#define CALM_NS (120 * NANOSECONDS_PER_SECOND)
+/* Paused, or loading: says nothing about the priority */
+#define PAUSE_NS NANOSECONDS_PER_SECOND
+
+typedef struct FrameStats {
+    unsigned int frames, late;
+    int64_t spare_ns, min_spare_ns;
+    int64_t busy_ns, max_busy_ns;
+} FrameStats;
+
+static struct {
+    pthread_mutex_t lock;
+
+    pthread_t threads[XEMU_IOS_GAME_THREADS];
+    /*
+     * The threads ask for utility priority themselves, as one thread cannot
+     * lower another. An override raises them: held at normal priority.
+     */
+    pthread_override_t overrides[XEMU_IOS_GAME_THREADS];
+    unsigned int registered; /* bit mask */
+    bool no_override; /* It failed: the threads have to go back themselves */
+
+    int64_t interval_ns; /* between vblanks */
+    int64_t flip_ns, ready_ns; /* The last flip; since when the next can come */
+    /* CPU time of the threads: at the last flip or ready frame, for this one */
+    int64_t cpu_ns[XEMU_IOS_GAME_THREADS], busy_ns[XEMU_IOS_GAME_THREADS];
+    /* Averages at normal priority */
+    double avg_busy_ns, avg_spare_ns;
+    unsigned int pace; /* Vblanks from flip to flip */
+    int64_t steady_since_ns, low_since_ns, failed_ns, wait_ns;
+    bool low; /* Low priority but for frames that need more */
+    bool raised; /* This frame does */
+    double close_calls; /* of the last frames, times 64 */
+
+    /* For the log */
+    FrameStats stats[2]; /* at normal and at low priority */
+    unsigned int log_raised, log_close, log_ended;
+    int64_t log_low_ns, log_since_ns;
+} state = {
+    .lock = PTHREAD_MUTEX_INITIALIZER,
+    .wait_ns = MIN_WAIT_NS,
+};
+
+static bool enabled(void)
+{
+    static int cached = -1;
+
+    if (cached < 0) {
+        const char *env = getenv("XEMU_IOS_GAME_LOW_QOS");
+        cached = env && atoi(env);
+    }
+    return cached;
+}
+
+/* With the lock held, from any thread */
+static void set_normal_priority(bool normal)
+{
+    if (state.registered != (1 << XEMU_IOS_GAME_THREADS) - 1) {
+        return;
+    }
+    for (int i = 0; i < XEMU_IOS_GAME_THREADS; i++) {
+        if (normal && !state.overrides[i]) {
+            state.overrides[i] = pthread_override_qos_class_start_np(
+                state.threads[i], QOS_CLASS_DEFAULT, 0);
+            if (!state.overrides[i] && !state.no_override) {
+                state.no_override = true;
+                fprintf(stderr, "xemu_ios: game qos: cannot raise threads\n");
+            }
+        } else if (!normal && state.overrides[i]) {
+            pthread_override_qos_class_end_np(state.overrides[i]);
+            state.overrides[i] = NULL;
+        }
+    }
+}
+
+/* On one of the threads, with the lock held */
+static void raise_self_if_failed(void)
+{
+    static __thread bool done;
+
+    if (state.no_override && !done) {
+        done = true;
+        pthread_set_qos_class_self_np(QOS_CLASS_DEFAULT, 0);
+    }
+}
+
+void xemu_ios_game_qos_register(XemuIosGameThread which)
+{
+    pthread_mutex_lock(&state.lock);
+    if (!enabled()) {
+        pthread_mutex_unlock(&state.lock);
+        return;
+    }
+    pthread_override_t override = pthread_override_qos_class_start_np(
+        pthread_self(), QOS_CLASS_DEFAULT, 0);
+    bool ok =
+        override && pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0) == 0;
+    if (ok) {
+        state.threads[which] = pthread_self();
+        state.overrides[which] = override;
+        state.registered |= 1 << which;
+    } else if (override) {
+        pthread_override_qos_class_end_np(override);
+    }
+    pthread_mutex_unlock(&state.lock);
+    fprintf(stderr, "xemu_ios: game qos: %s thread %s\n",
+            which == XEMU_IOS_GAME_CPU ? "CPU" : "GPU",
+            ok ? "can run at utility priority" : "keeps its normal priority");
+}
+
+void xemu_ios_game_qos_unregister(XemuIosGameThread which)
+{
+    pthread_mutex_lock(&state.lock);
+    if (state.registered & (1 << which)) {
+        set_normal_priority(true);
+        state.low = state.raised = false;
+        state.registered &= ~(1 << which);
+        if (state.overrides[which]) {
+            pthread_override_qos_class_end_np(state.overrides[which]);
+            state.overrides[which] = NULL;
+        }
+    }
+    pthread_mutex_unlock(&state.lock);
+}
+
+static void set_low(bool low, int64_t now)
+{
+    if (state.low == low) {
+        return;
+    }
+    if (low) {
+        state.low_since_ns = now;
+    } else {
+        state.log_low_ns += now - MAX(state.low_since_ns, state.log_since_ns);
+    }
+    state.low = low;
+    state.raised = false;
+    state.close_calls = 0.0;
+    state.steady_since_ns = now;
+    set_normal_priority(!low);
+}
+
+/* The low priority did not work out: not again too soon */
+static void give_up(int64_t now)
+{
+    state.wait_ns = now - state.low_since_ns > CALM_NS ?
+                        MIN_WAIT_NS :
+                        MIN(state.wait_ns * 2, MAX_WAIT_NS);
+    state.failed_ns = now;
+    state.log_ended++;
+    set_low(false, now);
+}
+
+/* On that thread, with the lock held */
+static void note_cpu_time(XemuIosGameThread which)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+    int64_t now = ts.tv_sec * NANOSECONDS_PER_SECOND + ts.tv_nsec;
+    state.busy_ns[which] = now - state.cpu_ns[which];
+    state.cpu_ns[which] = now;
+}
+
+void xemu_ios_game_qos_ready(void)
+{
+    pthread_mutex_lock(&state.lock);
+    note_cpu_time(XEMU_IOS_GAME_GPU);
+    if (!state.ready_ns) {
+        state.ready_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    }
+    raise_self_if_failed();
+    pthread_mutex_unlock(&state.lock);
+}
+
+void xemu_ios_game_qos_flip(void)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+
+    pthread_mutex_lock(&state.lock);
+    raise_self_if_failed();
+    note_cpu_time(XEMU_IOS_GAME_CPU);
+
+    int64_t gap = now - state.flip_ns;
+    int64_t spare = state.ready_ns ? now - state.ready_ns : 0;
+    state.flip_ns = now;
+    state.ready_ns = 0;
+    if (!state.interval_ns) {
+        pthread_mutex_unlock(&state.lock);
+        return;
+    }
+
+    unsigned int pace =
+        MAX((gap + state.interval_ns / 2) / state.interval_ns, 1);
+    if (gap > PAUSE_NS) {
+        set_low(false, now);
+        state.pace = 0;
+        state.steady_since_ns = now;
+    } else if (pace != state.pace) {
+        if (pace > state.pace && state.pace) {
+            state.stats[state.low].late++;
+            if (state.low) {
+                give_up(now);
+            }
+        }
+        set_low(false, now);
+        state.pace = pace;
+        state.steady_since_ns = now;
+    } else {
+        int64_t busy =
+            state.busy_ns[XEMU_IOS_GAME_CPU] + state.busy_ns[XEMU_IOS_GAME_GPU];
+        FrameStats *s = &state.stats[state.low];
+        s->min_spare_ns = s->frames ? MIN(s->min_spare_ns, spare) : spare;
+        s->spare_ns += spare;
+        s->max_busy_ns = MAX(s->max_busy_ns, busy);
+        s->busy_ns += busy;
+        s->frames++;
+
+        if (state.low) {
+            bool close = spare < MIN(CLOSE_NS, state.avg_spare_ns / 2);
+            state.log_close += close;
+            state.close_calls += close - state.close_calls / 64;
+            if (state.close_calls > MAX_CLOSE) {
+                give_up(now);
+            } else if (state.raised) {
+                state.raised = false;
+                set_normal_priority(false);
+            }
+        } else {
+            state.avg_busy_ns += (busy - state.avg_busy_ns) / 64;
+            state.avg_spare_ns += (spare - state.avg_spare_ns) / 64;
+            if (pace < MIN_PACE || pace > MAX_PACE || !spare ||
+                busy > MAX_BUSY * state.interval_ns) {
+                state.steady_since_ns = now;
+            } else if (now - state.steady_since_ns >= STEADY_NS &&
+                       (!state.failed_ns ||
+                        now - state.failed_ns >= state.wait_ns) &&
+                       state.avg_busy_ns < MAX_AVG_BUSY * state.interval_ns &&
+                       state.registered == (1 << XEMU_IOS_GAME_THREADS) - 1 &&
+                       !state.no_override) {
+                set_low(true, now);
+            }
+        }
+    }
+    pthread_mutex_unlock(&state.lock);
+}
+
+void xemu_ios_game_qos_vblank(int64_t next_ns, int64_t interval_ns)
+{
+    pthread_mutex_lock(&state.lock);
+    state.interval_ns = interval_ns;
+    if (state.low && !state.raised && !state.ready_ns &&
+        next_ns - state.flip_ns >= state.pace * interval_ns - interval_ns / 2) {
+        state.raised = true;
+        state.log_raised++;
+        set_normal_priority(true);
+    }
+    pthread_mutex_unlock(&state.lock);
+}
+
+static double avg_ms(int64_t sum_ns, unsigned int frames)
+{
+    return frames ? sum_ns / 1e6 / frames : 0.0;
+}
+
+void xemu_ios_game_qos_log(void)
+{
+    static const char *const names[] = { "normal", "low" };
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    g_autoptr(GString) line = g_string_new("xemu_ios: game qos: ");
+
+    pthread_mutex_lock(&state.lock);
+    if (state.low) {
+        state.log_low_ns += now - MAX(state.low_since_ns, state.log_since_ns);
+    }
+    g_string_append_printf(
+        line, "%s: low=%d%% raised=%u close=%u ended=%u wait=%ds pace=%u",
+        state.no_override ? "failed" :
+        enabled()         ? "on" :
+                            "off",
+        state.log_since_ns ?
+            (int)(state.log_low_ns * 100 / (now - state.log_since_ns)) :
+            0,
+        state.log_raised, state.log_close, state.log_ended,
+        (int)(state.wait_ns / NANOSECONDS_PER_SECOND), state.pace);
+    for (int i = 0; i < ARRAY_SIZE(state.stats); i++) {
+        const FrameStats *s = &state.stats[i];
+        g_string_append_printf(
+            line,
+            " | %s: frames=%u late=%u spare avg=%.1fms min=%.1fms "
+            "busy avg=%.1fms max=%.1fms",
+            names[i], s->frames, s->late, avg_ms(s->spare_ns, s->frames),
+            s->min_spare_ns / 1e6, avg_ms(s->busy_ns, s->frames),
+            s->max_busy_ns / 1e6);
+    }
+    memset(state.stats, 0, sizeof(state.stats));
+    state.log_raised = state.log_close = state.log_ended = 0;
+    state.log_low_ns = 0;
+    state.log_since_ns = now;
+    pthread_mutex_unlock(&state.lock);
+    fprintf(stderr, "%s\n", line->str);
+}

@@ -75,6 +75,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include "xemu-ios-cpu-stats.h"
 #include "xemu-ios-frame-lock.h"
+#include "xemu-ios-game-qos.h"
 #include "xemu-ios-tcg-profile.h"
 #endif
 #endif
@@ -1501,6 +1502,7 @@ static void *vblank_timer_thread(void *opaque)
         next_vblank += vblank_interval_ns;
 #ifdef CONFIG_IOS
         next_vblank += xemu_ios_frame_lock_slew_ns();
+        xemu_ios_game_qos_vblank(next_vblank, vblank_interval_ns);
 #endif
 
         // Wait until deadline

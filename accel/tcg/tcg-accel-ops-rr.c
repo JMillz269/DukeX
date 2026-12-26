@@ -41,6 +41,7 @@
 #ifdef CONFIG_IOS
 #include "exec/translation-block.h"
 #include "tcg/tcg.h"
+#include "ui/xemu-ios-game-qos.h"
 #include "ui/xemu-ios-tcg-profile.h"
 
 static void ios_rr_watchdog_log(const char *fmt, ...)
@@ -364,6 +365,7 @@ static void *rr_cpu_thread_fn(void *arg)
             cpu->cpu_index, (int64_t)cpu->thread_id);
     ios_rr_start_watchdog(cpu);
     ios_rr_start_profile(cpu);
+    xemu_ios_game_qos_register(XEMU_IOS_GAME_CPU);
 #endif
 
     /* wait for initial kick-off after machine start */

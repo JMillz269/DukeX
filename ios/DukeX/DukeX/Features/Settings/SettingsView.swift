@@ -402,6 +402,14 @@ struct SettingsView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 
+                Toggle(isOn: $store.gameEfficiencyCoresEnabled) {
+                    Label("CPU: Efficiency Cores for the Game (experimental)", systemImage: "leaf")
+                }
+
+                Text("Off (default): as before. On: in games that run steadily at 30 fps with time to spare, the emulated processor and graphics threads run at utility priority, which lets iOS use the efficiency cores. If a frame is not done halfway, they get normal priority until it is shown. After a late frame they stay at normal priority for a while. This should use less power, but can cause a late frame now and then. Changes apply on the next launch.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
                 Toggle(isOn: $store.spinYieldEnabled) {
                     Label("CPU: Yield In Idle Loops", systemImage: "thermometer.medium")
                 }

@@ -21,6 +21,7 @@
 
 #include "nv2a_int.h"
 #ifdef CONFIG_IOS
+#include "ui/xemu-ios-game-qos.h"
 #include "ui/xemu-ios-tcg-profile.h"
 #endif
 
@@ -524,6 +525,7 @@ void *pfifo_thread(void *arg)
     rcu_register_thread();
 #ifdef CONFIG_IOS
     xemu_ios_profile_register_thread("nv2a.pfifo_thread");
+    xemu_ios_game_qos_register(XEMU_IOS_GAME_GPU);
 #endif
 
     qemu_mutex_lock(&d->pfifo.lock);
@@ -554,6 +556,9 @@ void *pfifo_thread(void *arg)
     }
     qemu_mutex_unlock(&d->pfifo.lock);
 
+#ifdef CONFIG_IOS
+    xemu_ios_game_qos_unregister(XEMU_IOS_GAME_GPU);
+#endif
     rcu_unregister_thread();
 
     return NULL;

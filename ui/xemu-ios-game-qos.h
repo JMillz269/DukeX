@@ -1,0 +1,34 @@
+/*
+ * iOS: run the game's threads at low priority while frames have time to spare
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+#ifndef XEMU_IOS_GAME_QOS_H
+#define XEMU_IOS_GAME_QOS_H
+
+#include <stdint.h>
+
+/* The threads that a frame of the game depends on */
+typedef enum XemuIosGameThread {
+    XEMU_IOS_GAME_CPU,
+    XEMU_IOS_GAME_GPU,
+    XEMU_IOS_GAME_THREADS,
+} XemuIosGameThread;
+
+/* On the thread itself, as it starts and before it ends */
+void xemu_ios_game_qos_register(XemuIosGameThread which);
+void xemu_ios_game_qos_unregister(XemuIosGameThread which);
+
+/* The GPU thread is done with a frame and waits for the guest to show it */
+void xemu_ios_game_qos_ready(void);
+
+/* The guest shows another buffer. From its CPU thread, right after a vblank. */
+void xemu_ios_game_qos_flip(void);
+
+/* After each vblank, with the time of the next one and their distance */
+void xemu_ios_game_qos_vblank(int64_t next_ns, int64_t interval_ns);
+
+/* One log line for the time since the last call */
+void xemu_ios_game_qos_log(void);
+
+#endif

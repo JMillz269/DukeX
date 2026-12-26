@@ -340,6 +340,11 @@ final class EmulatorFileStore: ObservableObject {
             UserDefaults.standard.set(presentOnChangeEnabled, forKey: Self.presentOnChangeEnabledKey)
         }
     }
+    @Published var gameEfficiencyCoresEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(gameEfficiencyCoresEnabled, forKey: Self.gameEfficiencyCoresEnabledKey)
+        }
+    }
     @Published var spinYieldEnabled: Bool {
         didSet {
             UserDefaults.standard.set(spinYieldEnabled, forKey: Self.spinYieldEnabledKey)
@@ -473,6 +478,7 @@ final class EmulatorFileStore: ObservableObject {
     nonisolated static let touchSkinInGameImageEnabledKey = "DukeXTouchSkinInGameImageEnabled"
     static let audioDSPEnabledKey = "DukeXAudioDSPEnabled"
     static let audioDSPJITEnabledKey = "DukeXAudioDSPJITEnabled"
+    static let gameEfficiencyCoresEnabledKey = "DukeXGameEfficiencyCoresEnabled"
     static let spinYieldEnabledKey = "DukeXSpinYieldEnabled"
     static let spinQuickEnabledKey = "DukeXSpinQuickEnabled"
     static let presentOnChangeEnabledKey = "DukeXPresentOnChangeEnabled"
@@ -683,6 +689,7 @@ final class EmulatorFileStore: ObservableObject {
         touchSkinInGameImageEnabled = UserDefaults.standard.object(forKey: Self.touchSkinInGameImageEnabledKey) as? Bool ?? true
         audioDSPEnabled = UserDefaults.standard.bool(forKey: Self.audioDSPEnabledKey)
         audioDSPJITEnabled = UserDefaults.standard.object(forKey: Self.audioDSPJITEnabledKey) as? Bool ?? true
+        gameEfficiencyCoresEnabled = UserDefaults.standard.bool(forKey: Self.gameEfficiencyCoresEnabledKey)
         spinYieldEnabled = UserDefaults.standard.object(forKey: Self.spinYieldEnabledKey) as? Bool ?? true
         spinQuickEnabled = UserDefaults.standard.object(forKey: Self.spinQuickEnabledKey) as? Bool ?? true
         presentOnChangeEnabled = UserDefaults.standard.object(forKey: Self.presentOnChangeEnabledKey) as? Bool ?? true

@@ -788,6 +788,8 @@ final class EmulatorCoreRuntime: ObservableObject {
             UserDefaults.standard.object(forKey: EmulatorFileStore.frameLockEnabledKey) as? Bool ?? true
         let metalReuseReports =
             UserDefaults.standard.object(forKey: EmulatorFileStore.metalReuseReportsEnabledKey) as? Bool ?? true
+        let gameEfficiencyCores =
+            UserDefaults.standard.bool(forKey: EmulatorFileStore.gameEfficiencyCoresEnabledKey)
         let metalDirectShaders =
             UserDefaults.standard.bool(forKey: EmulatorFileStore.metalDirectShadersEnabledKey)
         let metalKeepDepth =
@@ -887,6 +889,7 @@ final class EmulatorCoreRuntime: ObservableObject {
             // Same value the presenter view uses (read once per app run)
             ("XEMU_IOS_PRESENT_SCALE_CAP", PresentScaleCap.launchValue.environmentValue),
             ("XEMU_IOS_LOW_QOS", EfficiencyThreadsMode.current.environmentValue),
+            ("XEMU_IOS_GAME_LOW_QOS", gameEfficiencyCores ? "1" : "0"),
             ("XEMU_IOS_METAL_API", MetalRendererMode.current.environmentValue),
             ("XEMU_IOS_METAL4_PRESENT_QUEUE", Metal4PresentPath.current.environmentValue),
             ("XEMU_IOS_METAL_FXAA",

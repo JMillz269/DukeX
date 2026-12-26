@@ -15,6 +15,7 @@
 #include "qapi/error.h"
 #include "qemu/xemu-ios-exec-stats.h"
 #include "ui/xemu-ios-frame-lock.h"
+#include "ui/xemu-ios-game-qos.h"
 #include "ui/xemu-settings.h"
 #include "ui/xemu-widescreen.h"
 #include <math.h>
@@ -158,6 +159,7 @@ static void pgraph_mtl_log_stats(PGRAPHMtlState *r)
             shown.gaps[1], shown.gaps[2], shown.gaps[3], shown.gaps[4],
             shown.gaps[5], shown.max_gap_ms);
     xemu_ios_frame_lock_log();
+    xemu_ios_game_qos_log();
     mtl_backend_gpu_profile_report(r->backend, seconds);
     fprintf(stderr,
             "xemu_ios: metal: present_block=%.1f%% (avg %.2fms) "
@@ -861,6 +863,7 @@ void pgraph_mtl_guest_flipped(NV2AState *d)
         return;
     }
     xemu_ios_frame_lock_flip();
+    xemu_ios_game_qos_flip();
     if (!r->frame_ahead || !xemu_ios_frame_lock_enabled()) {
         return;
     }
@@ -1171,6 +1174,9 @@ static void pgraph_mtl_flip_stall(NV2AState *d)
     qatomic_inc(&xemu_ios_guest_flips);
 #endif
     pgraph_mtl_trace_flip(d);
+#ifdef CONFIG_IOS
+    xemu_ios_game_qos_ready();
+#endif
 }
 
 static void pgraph_mtl_get_report(NV2AState *d, uint32_t parameter)
