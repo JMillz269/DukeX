@@ -79,6 +79,18 @@ MtlImageFormat mtl_image_format(const MtlImage *image);
 unsigned int mtl_image_half_scale(const MtlImage *image);
 
 /*
+ * The Xbox draws a screen-filling quad from the center of the first pixel on.
+ * Above 1x a pixel is split up, and the parts before that center are left out:
+ * at the left and the top a line stays uncovered. A game's glow, fade or black
+ * bars miss it, and what is under them shows. Its width in the frame's pixels;
+ * the frame is shown without it.
+ */
+static inline unsigned int mtl_uncovered_edge(unsigned int half_scale)
+{
+    return (half_scale + 1) / 4;
+}
+
+/*
  * Copy between video memory and an image. Both are queued, in order with all
  * other work. The caller must mtl_backend_wait() before the CPU reads what a
  * store writes, or writes what either one touches.

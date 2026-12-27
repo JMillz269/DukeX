@@ -34,6 +34,7 @@
 #if __has_include(<Metal/MTL4CommandQueue.h>)
 #import <QuartzCore/CAMetalLayer.h>
 
+#include <math.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -3578,6 +3579,31 @@ static MTLViewport fit_viewport(double target_width, double target_height,
 }
 
 /*
+ * Moves the first @edge pixels of @frame out of the @viewport that it is drawn
+ * into. Returns the part of @target to draw to, which cuts them off.
+ */
+static MTLScissorRect hide_edge(MTLViewport *viewport, id<MTLTexture> target,
+                                id<MTLTexture> frame, unsigned int edge)
+{
+    double left = MAX(viewport->originX, 0.0);
+    double top = MAX(viewport->originY, 0.0);
+    double right = MIN(viewport->originX + viewport->width, target.width);
+    double bottom = MIN(viewport->originY + viewport->height, target.height);
+    MTLScissorRect shown = {
+        lround(left), lround(top), lround(right) - lround(left),
+        lround(bottom) - lround(top),
+    };
+
+    viewport->originX += viewport->width;
+    viewport->originY += viewport->height;
+    viewport->width *= (double)frame.width / (frame.width - edge);
+    viewport->height *= (double)frame.height / (frame.height - edge);
+    viewport->originX -= viewport->width;
+    viewport->originY -= viewport->height;
+    return shown;
+}
+
+/*
  * Presents into a new layer from now on. Its residency set holds the
  * drawables' textures, so both queues must have it.
  */
@@ -3639,23 +3665,24 @@ void mtl_backend_set_fxaa(MtlBackend *backend, bool fxaa)
 }
 
 /*
- * A texture the size of the frame to present it from, reusing *texture if it
- * fits. Rendered into by FXAA, or copied into.
+ * A texture to present the frame from, without @edge pixels at its left and
+ * top, reusing *texture if it fits. Rendered into by FXAA, or copied into.
  */
 static id<MTLTexture> frame_texture(MtlBackend *backend,
                                     id<MTLTexture> *texture,
-                                    id<MTLTexture> source)
+                                    id<MTLTexture> source, unsigned int edge)
 {
+    NSUInteger width = source.width - edge, height = source.height - edge;
     MTLPixelFormat format = backend->fxaa_pipeline ? MTLPixelFormatBGRA8Unorm
                                                    : source.pixelFormat;
     id<MTLTexture> frame = *texture;
 
-    if (!frame || frame.width != source.width ||
-        frame.height != source.height || frame.pixelFormat != format) {
+    if (!frame || frame.width != width || frame.height != height ||
+        frame.pixelFormat != format) {
         MTLTextureDescriptor *desc = [MTLTextureDescriptor
             texture2DDescriptorWithPixelFormat:format
-                                         width:source.width
-                                        height:source.height
+                                         width:width
+                                        height:height
                                      mipmapped:NO];
         desc.usage = MTLTextureUsageShaderRead;
         if (backend->fxaa_pipeline) {
@@ -3761,6 +3788,11 @@ static void encode_fxaa(MtlBackend *backend, Lane *lane, id<MTLTexture> dst,
     pass.colorAttachments[0].storeAction = MTLStoreActionStore;
 
     id<MTL4RenderCommandEncoder> encoder = lane_render(lane, pass);
+    /* dst may lack an edge at the left and the top (frame_texture) */
+    [encoder setViewport:(MTLViewport){ (double)dst.width - source.width,
+                                        (double)dst.height - source.height,
+                                        source.width, source.height, 0.0,
+                                        1.0 }];
     [encoder setRenderPipelineState:backend->fxaa_pipeline];
     [lane->ftable setTexture:source.gpuResourceID atIndex:0];
     [encoder drawPrimitives:MTLPrimitiveTypeTriangle
@@ -3877,7 +3909,7 @@ static void direct_present_legacy(MtlBackend *backend,
                                   id<CAMetalDrawable> drawable,
                                   id<MTLTexture> frame, id<MTLTexture> video,
                                   const OverlayParams *params, float aspect,
-                                  const double *region)
+                                  const double *region, unsigned int edge)
 {
     mtl_backend_flush(backend);
     uint64_t ready = backend->main.submitted;
@@ -3889,8 +3921,13 @@ static void direct_present_legacy(MtlBackend *backend,
     id<MTLRenderCommandEncoder> encoder =
         begin_legacy_present(commands, target);
     if (frame) {
-        [encoder setViewport:fit_viewport(target.width, target.height, aspect,
-                                          region)];
+        MTLViewport viewport =
+            fit_viewport(target.width, target.height, aspect, region);
+        if (edge) {
+            [encoder
+                setScissorRect:hide_edge(&viewport, target, frame, edge)];
+        }
+        [encoder setViewport:viewport];
         [encoder setRenderPipelineState:video ? backend->overlay_pipeline :
                                                 backend->display_pipeline];
         [encoder setFragmentTexture:frame atIndex:0];
@@ -3901,6 +3938,10 @@ static void direct_present_legacy(MtlBackend *backend,
         [encoder drawPrimitives:MTLPrimitiveTypeTriangle
                     vertexStart:0
                     vertexCount:3];
+        if (edge) {
+            [encoder setScissorRect:(MTLScissorRect){ 0, 0, target.width,
+                                                      target.height }];
+        }
     }
     draw_skin_legacy(backend, encoder, target.width, target.height);
     [encoder endEncoding];
@@ -3941,8 +3982,9 @@ bool mtl_backend_present_drawable(MtlBackend *backend, void *handle,
         id<MTLTexture> smoothed = nil;
         if (image && backend->fxaa_pipeline &&
             !(overlay && overlay->video)) {
-            smoothed = frame_texture(backend, &backend->fxaa_texture,
-                                     image->texture);
+            smoothed =
+                frame_texture(backend, &backend->fxaa_texture, image->texture,
+                              mtl_uncovered_edge(image->half_scale));
             if (smoothed) {
                 encode_fxaa(backend, lane, smoothed, image->texture);
             }
@@ -3967,12 +4009,17 @@ bool mtl_backend_present_drawable(MtlBackend *backend, void *handle,
             };
         }
 
+        /* Still to be left out: not with video, placed in the frame */
+        unsigned int edge = image && !use_overlay && !smoothed ?
+                                mtl_uncovered_edge(image->half_scale) :
+                                0;
+
         if (backend->present_legacy) {
             direct_present_legacy(backend, drawable,
                                   smoothed ? smoothed :
                                   image    ? image->texture : nil,
                                   use_overlay ? overlay->video->texture : nil,
-                                  &params, aspect, region);
+                                  &params, aspect, region, edge);
             [drawable release]; /* The command buffer has it now */
             *wait_for_gpu = !backend->frame_ahead;
             return true;
@@ -3996,8 +4043,13 @@ bool mtl_backend_present_drawable(MtlBackend *backend, void *handle,
         }
 
         if (image) {
-            [encoder setViewport:fit_viewport(target.width, target.height,
-                                              aspect, region)];
+            MTLViewport viewport =
+                fit_viewport(target.width, target.height, aspect, region);
+            if (edge) {
+                [encoder setScissorRect:hide_edge(&viewport, target,
+                                                  image->texture, edge)];
+            }
+            [encoder setViewport:viewport];
             if (use_overlay) {
                 [encoder setRenderPipelineState:backend->overlay_pipeline];
                 [lane->ftable setTexture:overlay->video->texture.gpuResourceID
@@ -4012,6 +4064,10 @@ bool mtl_backend_present_drawable(MtlBackend *backend, void *handle,
             [encoder drawPrimitives:MTLPrimitiveTypeTriangle
                         vertexStart:0
                         vertexCount:3];
+            if (edge) {
+                [encoder setScissorRect:(MTLScissorRect){ 0, 0, target.width,
+                                                          target.height }];
+            }
         }
         draw_skin(backend, lane, encoder, target.width, target.height, arena);
 
@@ -4307,8 +4363,9 @@ bool mtl_backend_present_late(MtlBackend *backend, MtlImage *image,
             }
             backend->late_next = (slot + 1) % LATE_SLOTS;
             id<MTLTexture> source = image->texture;
+            unsigned int edge = mtl_uncovered_edge(image->half_scale);
             id<MTLTexture> copy = frame_texture(
-                backend, &backend->late_textures[slot], source);
+                backend, &backend->late_textures[slot], source, edge);
             if (!copy) {
                 return false;
             }
@@ -4320,9 +4377,8 @@ bool mtl_backend_present_late(MtlBackend *backend, MtlImage *image,
                 [blit copyFromTexture:source
                           sourceSlice:0
                           sourceLevel:0
-                         sourceOrigin:MTLOriginMake(0, 0, 0)
-                           sourceSize:MTLSizeMake(source.width, source.height,
-                                                  1)
+                         sourceOrigin:MTLOriginMake(edge, edge, 0)
+                           sourceSize:MTLSizeMake(copy.width, copy.height, 1)
                             toTexture:copy
                      destinationSlice:0
                      destinationLevel:0
