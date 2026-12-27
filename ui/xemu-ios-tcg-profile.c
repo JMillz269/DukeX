@@ -72,7 +72,15 @@ static int by_sym_addr(const void *a, const void *b)
     return x < y ? -1 : x > y;
 }
 
-static void load_symbols(void)
+typedef struct Symtab {
+    const struct nlist_64 *nl;
+    uint32_t nsyms;
+    const char *strtab;
+    intptr_t slide;
+    uintptr_t text_lo, text_hi;
+} Symtab;
+
+static bool find_symtab(Symtab *tab)
 {
     Dl_info self;
     const struct mach_header_64 *hdr;
@@ -80,14 +88,13 @@ static void load_symbols(void)
     const struct symtab_command *st = NULL;
     const struct segment_command_64 *linkedit = NULL;
     intptr_t slide = 0;
-    size_t cap, n = 0;
 
-    if (!dladdr((void *)load_symbols, &self) || !self.dli_fbase) {
-        return;
+    if (!dladdr((void *)find_symtab, &self) || !self.dli_fbase) {
+        return false;
     }
     hdr = self.dli_fbase;
     if (hdr->magic != MH_MAGIC_64) {
-        return;
+        return false;
     }
     lc = (const void *)(hdr + 1);
     for (uint32_t i = 0; i < hdr->ncmds; i++) {
@@ -96,6 +103,8 @@ static void load_symbols(void)
 
             if (!strcmp(seg->segname, "__TEXT")) {
                 slide = (intptr_t)hdr - (intptr_t)seg->vmaddr;
+                tab->text_lo = (uintptr_t)hdr;
+                tab->text_hi = (uintptr_t)hdr + seg->vmsize;
             } else if (!strcmp(seg->segname, "__LINKEDIT")) {
                 linkedit = seg;
             }
@@ -105,28 +114,89 @@ static void load_symbols(void)
         lc = (const void *)((const char *)lc + lc->cmdsize);
     }
     if (!st || !linkedit || st->nsyms > 8000000) {
-        return;
+        return false;
     }
 
-    const struct nlist_64 *nl = (const void *)((uintptr_t)linkedit->vmaddr +
-        slide + (st->symoff - linkedit->fileoff));
-    const char *strtab = (const char *)((uintptr_t)linkedit->vmaddr + slide +
-        (st->stroff - linkedit->fileoff));
+    tab->nl = (const void *)((uintptr_t)linkedit->vmaddr + slide +
+                             (st->symoff - linkedit->fileoff));
+    tab->strtab = (const char *)((uintptr_t)linkedit->vmaddr + slide +
+                                 (st->stroff - linkedit->fileoff));
+    tab->nsyms = st->nsyms;
+    tab->slide = slide;
+    return true;
+}
 
-    cap = st->nsyms;
-    syms = g_new(Sym, cap);
-    for (uint32_t i = 0; i < st->nsyms; i++) {
-        if ((nl[i].n_type & N_STAB) || (nl[i].n_type & N_TYPE) != N_SECT ||
-            !nl[i].n_value || !nl[i].n_un.n_strx) {
+/* Address of a symbol for code or data of our image, or 0 */
+static uintptr_t symbol_addr(const Symtab *tab, uint32_t i)
+{
+    const struct nlist_64 *nl = &tab->nl[i];
+
+    if ((nl->n_type & N_STAB) || (nl->n_type & N_TYPE) != N_SECT ||
+        !nl->n_value || !nl->n_un.n_strx) {
+        return 0;
+    }
+    return (uintptr_t)nl->n_value + tab->slide;
+}
+
+static void load_symbols(void)
+{
+    Symtab tab;
+    size_t n = 0;
+
+    if (!find_symtab(&tab)) {
+        return;
+    }
+    syms = g_new(Sym, tab.nsyms);
+    for (uint32_t i = 0; i < tab.nsyms; i++) {
+        uintptr_t addr = symbol_addr(&tab, i);
+
+        if (!addr) {
             continue;
         }
-        syms[n].addr = (uintptr_t)nl[i].n_value + slide;
-        syms[n].name = strtab + nl[i].n_un.n_strx;
+        syms[n].addr = addr;
+        syms[n].name = tab.strtab + tab.nl[i].n_un.n_strx;
         n++;
     }
     qsort(syms, n, sizeof(syms[0]), by_sym_addr);
     num_syms = n;
     fprintf(stderr, "xemu_ios: tcg-profile: %zu symbols in own image\n", n);
+}
+
+/* A symbol further away than this is not the one: the table has holes */
+#define MAX_SYM_DISTANCE 0x10000
+
+/* For a few addresses, without keeping a sorted copy of the table */
+void xemu_ios_profile_names(const uintptr_t *pcs, const char **names, int n)
+{
+    g_autofree uintptr_t *best = g_new0(uintptr_t, n);
+    Symtab tab;
+
+    memset(names, 0, n * sizeof(*names));
+    if (!find_symtab(&tab)) {
+        return;
+    }
+    for (uint32_t i = 0; i < tab.nsyms; i++) {
+        uintptr_t addr = symbol_addr(&tab, i);
+
+        for (int j = 0; addr && j < n; j++) {
+            if (addr <= pcs[j] && addr > best[j] &&
+                pcs[j] - addr < MAX_SYM_DISTANCE) {
+                best[j] = addr;
+                names[j] = tab.strtab + tab.nl[i].n_un.n_strx;
+            }
+        }
+    }
+}
+
+void xemu_ios_profile_own_code(uintptr_t *lo, uintptr_t *hi)
+{
+    Symtab tab = { 0 };
+
+    if (!find_symtab(&tab)) {
+        tab.text_lo = tab.text_hi = 0;
+    }
+    *lo = tab.text_lo;
+    *hi = tab.text_hi;
 }
 
 static const char *find_symbol(uintptr_t pc)
@@ -142,8 +212,7 @@ static const char *find_symbol(uintptr_t pc)
             hi = mid;
         }
     }
-    /* Reject a match far from any symbol start: the symbol table has holes. */
-    if (lo && pc - syms[lo - 1].addr < 0x10000) {
+    if (lo && pc - syms[lo - 1].addr < MAX_SYM_DISTANCE) {
         return syms[lo - 1].name;
     }
     return NULL;
@@ -165,7 +234,7 @@ static unsigned int num_dumped;
  * our own image (or JIT code) by walking frame pointers while the vCPU thread
  * is suspended.
  */
-#define MAX_FRAMES 16
+#define MAX_FRAMES XEMU_IOS_PROFILE_FRAMES
 static uintptr_t stack_lo, stack_hi;
 static GHashTable *image_names;   /* dli_fbase -> "<redacted>@lib" */
 static GHashTable *sys_callers;   /* "leaf <- caller" -> count */
@@ -982,9 +1051,9 @@ void xemu_ios_profile_register_thread(const char *label)
 }
 
 /* Suspend a thread, read pc and return addresses, resume. No calls between. */
-static bool sample_thread(mach_port_t port, uintptr_t lo, uintptr_t hi,
-                          uintptr_t *pc, uintptr_t *frames,
-                          unsigned int *nframes)
+bool xemu_ios_profile_sample(unsigned int port, uintptr_t lo, uintptr_t hi,
+                             uintptr_t *pc, uintptr_t *frames,
+                             unsigned int *nframes)
 {
     arm_thread_state64_t state;
     mach_msg_type_number_t count = ARM_THREAD_STATE64_COUNT;
@@ -1049,8 +1118,8 @@ static void sample_extra(ProfThread *t)
     char key[256];
     gpointer v;
 
-    if (!sample_thread(t->port, t->stack_lo, t->stack_hi, &pc, frames,
-                       &nframes)) {
+    if (!xemu_ios_profile_sample(t->port, t->stack_lo, t->stack_hi, &pc, frames,
+                                 &nframes)) {
         t->failed++;
         return;
     }

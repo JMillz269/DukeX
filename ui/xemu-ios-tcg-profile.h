@@ -44,4 +44,20 @@ void xemu_ios_profile_register_thread(const char *label);
 /* Call from the app's main thread, so that the profiler can name it */
 void xemu_ios_profile_main_thread(void);
 
+/*
+ * The rest works without the profiler too. Stops another thread for a moment
+ * and reads where it is, with the return addresses that its frame pointers lead
+ * to on its stack (lo to hi), XEMU_IOS_PROFILE_FRAMES at most.
+ */
+#define XEMU_IOS_PROFILE_FRAMES 16
+bool xemu_ios_profile_sample(unsigned int mach_port, uintptr_t lo, uintptr_t hi,
+                             uintptr_t *pc, uintptr_t *frames,
+                             unsigned int *nframes);
+
+/* The nearest symbols of our own library before n addresses, or NULL. Slow. */
+void xemu_ios_profile_names(const uintptr_t *pcs, const char **names, int n);
+
+/* Where our own library's code is */
+void xemu_ios_profile_own_code(uintptr_t *lo, uintptr_t *hi);
+
 #endif
