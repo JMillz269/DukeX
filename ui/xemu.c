@@ -1554,6 +1554,7 @@ static void *vblank_timer_thread(void *opaque)
         if (!qatomic_read(&qemu_exiting)) {
 #ifdef CONFIG_IOS
             int64_t woke = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+            xemu_ios_game_qos_before_vblank(next_vblank);
 #endif
             xemu_main_loop_lock();
 #ifdef CONFIG_IOS

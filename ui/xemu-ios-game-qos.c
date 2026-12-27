@@ -16,6 +16,9 @@
  *   time), if the GPU thread is not done with it. Not right at that vblank:
  *   Halo 2 waits for it before it hands over its frames, 0.6 ms later (log
  *   8212ad1b), so all looked late.
+ * And it raises them right before the vblank that a finished frame is due at.
+ * The guest has to show it then, and twice its thread wanted to run but got no
+ * core for 10 and 40 ms (log 5bb60d73).
  *
  * Games at 60 fps have no vblank to spare and are left out. A frame that is
  * late anyway, or many close calls, end it for a while, and for longer if that
@@ -357,16 +360,29 @@ void xemu_ios_game_qos_flip(void)
 }
 
 /* Whether a frame is due at the vblank at @next_ns, and not done yet */
-/*
- * Whether the frame is not ready, at low priority, and due at most this many
- * vblanks after the next one
- */
+/* Whether the frame is due at a vblank, or at most this many after it */
+static bool is_due(int64_t vblank_ns, int vblanks)
+{
+    return vblank_ns - state.flip_ns >=
+           (state.pace - vblanks) * state.interval_ns - state.interval_ns / 2;
+}
+
+/* The same if it is not ready, at low priority */
 static bool is_missing(int64_t next_ns, int vblanks)
 {
     return state.low && !state.raised && !state.ready_ns &&
-           next_ns - state.flip_ns >=
-               (state.pace - vblanks) * state.interval_ns -
-                   state.interval_ns / 2;
+           is_due(next_ns, vblanks);
+}
+
+void xemu_ios_game_qos_before_vblank(int64_t vblank_ns)
+{
+    pthread_mutex_lock(&state.lock);
+    if (state.low && !state.raised && state.ready_ns && is_due(vblank_ns, 0)) {
+        state.raised = true;
+        memset(state.was_busy, 0, sizeof(state.was_busy));
+        set_normal_priority(true);
+    }
+    pthread_mutex_unlock(&state.lock);
 }
 
 int64_t xemu_ios_game_qos_vblank(int64_t next_ns, int64_t interval_ns)

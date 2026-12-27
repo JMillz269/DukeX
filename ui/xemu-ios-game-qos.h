@@ -26,6 +26,9 @@ void xemu_ios_game_qos_ready(void);
 /* The guest shows another buffer. From its CPU thread, right after a vblank. */
 void xemu_ios_game_qos_flip(void);
 
+/* Before each vblank, with its time. Times of QEMU_CLOCK_REALTIME. */
+void xemu_ios_game_qos_before_vblank(int64_t vblank_ns);
+
 /*
  * After each vblank, with the time of the next one and their distance: when to
  * call xemu_ios_game_qos_check(), or 0. Times of QEMU_CLOCK_REALTIME.
