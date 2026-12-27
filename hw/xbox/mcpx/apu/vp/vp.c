@@ -439,6 +439,24 @@ static bool is_voice_locked(MCPXAPUState *d, uint16_t v)
     return (qatomic_read(&d->vp.voice_locked[v / 64]) & mask) != 0;
 }
 
+static bool voice_is_active(MCPXAPUState *d, uint16_t v)
+{
+    return voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE,
+                          NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE);
+}
+
+/*
+ * A voice in a list was not active. VOICE_ON, on the emulated CPU's thread,
+ * puts it there first and makes it active a moment later. It has not stopped
+ * then: the game would take it out again, and the sound would not play.
+ */
+static bool voice_is_starting(MCPXAPUState *d, uint16_t v)
+{
+    smp_rmb(); /* It was seen in the list, so starting_voice was set before */
+    return qatomic_load_acquire(&d->vp.starting_voice) == v + 1 ||
+           voice_is_active(d, v);
+}
+
 static void set_hrir_coeff_tar(MCPXAPUState *d, int channel, int coeff_idx,
                                int8_t value)
 {
@@ -478,6 +496,9 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
         if (!locked) {
             voice_lock(d, selected_handle, true);
         }
+
+        qatomic_set(&d->vp.starting_voice, selected_handle + 1);
+        smp_wmb();
 
         list = GET_MASK(d->regs[NV_PAPU_FEAV], NV_PAPU_FEAV_LST);
         if (list != NV1BA0_PIO_SET_ANTECEDENT_VOICE_LIST_INHERIT) {
@@ -555,6 +576,7 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
         voice_reset_filters(d, selected_handle);
         voice_set_mask(d, selected_handle, NV_PAVS_VOICE_PAR_STATE,
                        NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE, 1);
+        qatomic_store_release(&d->vp.starting_voice, 0);
 #ifdef CONFIG_IOS
         vtrace_start(d, selected_handle);
         if (selected_handle < MCPX_HW_MAX_VOICES) {
@@ -857,7 +879,15 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
             argument & NV1BA0_PIO_SET_SUBMIX_HEADROOM_AMOUNT;
         break;
     case SE2FE_IDLE_VOICE:
+        if ((d->regs[NV_PAPU_FECTL] & NV_PAPU_FECTL_FEMETHMODE) ==
+            NV_PAPU_FECTL_FEMETHMODE_TRAPPED) {
+            /* For another voice: this one's turn comes in a later frame */
+            break;
+        }
         if (d->regs[NV_PAPU_FETFORCE1] & NV_PAPU_FETFORCE1_SE2FE_IDLE_VOICE) {
+            d->vp.trap_method = method;
+            d->vp.trap_argument = argument;
+            smp_wmb();
             d->regs[NV_PAPU_FECTL] &= ~NV_PAPU_FECTL_FEMETHMODE;
             d->regs[NV_PAPU_FECTL] |= NV_PAPU_FECTL_FEMETHMODE_TRAPPED;
             d->regs[NV_PAPU_FECTL] &= ~NV_PAPU_FECTL_FETRAPREASON;
@@ -2367,11 +2397,10 @@ void mcpx_apu_vp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_P
             uint16_t v = d->regs[current];
             d->regs[next] = voice_get_mask(d, v, NV_PAVS_VOICE_TAR_PITCH_LINK,
                                NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE);
-            if (!voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE,
-                                NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE)) {
-                fe_method(d, SE2FE_IDLE_VOICE, v);
-            } else {
+            if (voice_is_active(d, v)) {
                 voice_work_enqueue(d, v, list);
+            } else if (!voice_is_starting(d, v)) {
+                fe_method(d, SE2FE_IDLE_VOICE, v);
             }
             d->regs[current] = d->regs[next];
         }
@@ -2424,6 +2453,7 @@ void mcpx_apu_vp_reset(MCPXAPUState *d)
     memset(d->vp.hrtf_submix, 0, sizeof(d->vp.hrtf_submix));
     memset(d->vp.submix_headroom, 0, sizeof(d->vp.submix_headroom));
     memset(d->vp.voice_locked, 0, sizeof(d->vp.voice_locked));
+    d->vp.trap_method = 0;
     for (int v = 0; v < ARRAY_SIZE(d->vp.filters); v++) {
         hrtf_filter_init(&d->vp.filters[v].hrtf);
     }

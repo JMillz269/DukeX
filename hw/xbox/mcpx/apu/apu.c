@@ -77,6 +77,21 @@ static uint64_t mcpx_apu_read(void *opaque, hwaddr addr, unsigned int size)
             r = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 100;
         }
         break;
+    case NV_PAPU_FEDECMETH:
+    case NV_PAPU_FEDECPARAM:
+        /*
+         * The Xbox holds back the methods that come after a trap. They are
+         * done at once here, and must not change what the game reads about it.
+         */
+        r = qatomic_read(&d->regs[addr]);
+        if ((qatomic_read(&d->regs[NV_PAPU_FECTL]) &
+             NV_PAPU_FECTL_FEMETHMODE) == NV_PAPU_FECTL_FEMETHMODE_TRAPPED &&
+            d->vp.trap_method) {
+            smp_rmb();
+            r = addr == NV_PAPU_FEDECMETH ? d->vp.trap_method :
+                                            d->vp.trap_argument;
+        }
+        break;
     default:
         if (addr < 0x20000) {
             r = qatomic_read(&d->regs[addr]);
@@ -518,12 +533,12 @@ static void *mcpx_apu_frame_thread(void *arg)
         }
 
         if (d->set_irq) {
+            d->set_irq = false;
             qemu_mutex_unlock(&d->lock);
             bql_lock();
             update_irq(d);
             bql_unlock();
             qemu_mutex_lock(&d->lock);
-            d->set_irq = false;
         }
 
         xcntmode = GET_MASK(qatomic_read(&d->regs[NV_PAPU_SECTL]),

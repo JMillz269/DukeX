@@ -95,6 +95,11 @@ typedef struct {
     float sample_buf[NUM_SAMPLES_PER_FRAME][2];
     uint64_t voice_locked[4];
 
+    uint32_t starting_voice; /* 1 + the voice that VOICE_ON works on, or 0 */
+
+    /* What the FE trapped for: read as FEDECMETH/PARAM while it is trapped */
+    uint32_t trap_method, trap_argument;
+
     struct {
         int current_entry;
         // FIXME: Stored in RAM
