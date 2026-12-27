@@ -103,6 +103,8 @@ void xemu_ios_spin_wake_gpu_idle(void); /* hw/xbox/nv2a/pfifo.c */
 extern int xemu_ios_guest_wait_state; /* hw/xbox/nv2a/pfifo.c */
 extern unsigned int xemu_ios_guest_wait_answers;
 void xemu_ios_guest_is_waiting(void);
+extern bool xemu_ios_voice_stopped; /* hw/xbox/mcpx/apu/vp/vp.c */
+void xemu_ios_report_stopped_voice(void); /* hw/xbox/mcpx/apu/apu.c */
 
 #ifdef CONFIG_IOS
 /*
@@ -599,6 +601,11 @@ void helper_ios_spin_check(CPUX86State *env, target_ulong loop_pc)
         if (++l->unslept % every) {
             wait_us = 0;
         }
+    }
+
+    /* If the game waits for that, this raises an interrupt to end the wait */
+    if (wait_us && unlikely(qatomic_read(&xemu_ios_voice_stopped))) {
+        xemu_ios_report_stopped_voice();
     }
 
     if (wait_us && !qatomic_read(&cs->exit_request) &&

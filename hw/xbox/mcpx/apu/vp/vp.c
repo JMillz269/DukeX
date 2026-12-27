@@ -241,13 +241,46 @@ static void vtrace_start(MCPXAPUState *d, uint16_t v);
 static void vtrace_end(MCPXAPUState *d, uint16_t v, int reason);
 #endif
 
+#ifdef CONFIG_IOS
+/* A voice stopped, and the game may not know yet (misc_helper.c looks) */
+bool xemu_ios_voice_stopped;
+
+/* For the log: how long the game waited to be told, in the last 5 s */
+static struct {
+    int64_t at_ns[MCPX_HW_MAX_VOICES]; /* 0 once told */
+    int64_t total_ns, max_ns;
+    int count, while_waiting;
+} stopped_voices;
+
+static void stopped_voice_told(uint16_t v)
+{
+    int64_t at =
+        v < MCPX_HW_MAX_VOICES ? qatomic_xchg(&stopped_voices.at_ns[v], 0) : 0;
+
+    if (at) {
+        int64_t ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - at;
+
+        stopped_voices.total_ns += ns;
+        stopped_voices.max_ns = MAX(stopped_voices.max_ns, ns);
+        stopped_voices.count++;
+    }
+}
+#endif
+
 static void voice_off_reason(MCPXAPUState *d, uint16_t v, int reason)
 {
 #ifdef CONFIG_IOS
     vtrace_end(d, v, reason);
+    if (v < MCPX_HW_MAX_VOICES) {
+        qatomic_set(&stopped_voices.at_ns[v],
+                    qemu_clock_get_ns(QEMU_CLOCK_REALTIME));
+    }
 #endif
     voice_set_mask(d, v, NV_PAVS_VOICE_PAR_STATE,
                    NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE, 0);
+#ifdef CONFIG_IOS
+    qatomic_store_release(&xemu_ios_voice_stopped, true);
+#endif
 
     bool stream = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT,
                                  NV_PAVS_VOICE_CFG_FMT_DATA_TYPE);
@@ -894,6 +927,9 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
             d->regs[NV_PAPU_FECTL] |= NV_PAPU_FECTL_FETRAPREASON_REQUESTED;
             DPRINTF("idle voice %d\n", argument);
             d->set_irq = true;
+#ifdef CONFIG_IOS
+            stopped_voice_told(argument);
+#endif
         } else {
             assert(!"SE2FE_IDLE_VOICE called but NV_PAPU_FETFORCE1_SE2FE_IDLE_VOICE not enabled");
         }
@@ -2355,14 +2391,23 @@ static void vp_stats_frame(MCPXAPUState *d, int voices, int64_t dispatch_ns)
     fprintf(stderr,
             "xemu_ios: audio: frames=%" PRIu64 " voices_avg=%.1f voices_max=%d "
             "voice_ms=%.0f resample_ms=%.0f (of which input_ms=%.0f) "
-            "unity_rate=%.0f%% lpf=%.0f%% dispatch_avg_us=%.0f fast_ram=%d\n",
+            "unity_rate=%.0f%% lpf=%.0f%% dispatch_avg_us=%.0f fast_ram=%d "
+            "| stopped=%d told after avg=%.1fms max=%.1fms (%d while the game "
+            "waited)\n",
             frames, frames ? (double)voices_total / frames : 0.0, voices_max,
             (sum.voice_ns - last.voice_ns) / 1e6,
             (sum.resample_ns - last.resample_ns) / 1e6,
             (sum.input_ns - last.input_ns) / 1e6,
             calls ? 100.0 * (sum.unity - last.unity) / calls : 0.0,
             calls ? 100.0 * (sum.lpf - last.lpf) / calls : 0.0,
-            frames ? dispatch_total / 1e3 / frames : 0.0, vp_fast_ram);
+            frames ? dispatch_total / 1e3 / frames : 0.0, vp_fast_ram,
+            stopped_voices.count,
+            stopped_voices.count ?
+                stopped_voices.total_ns / 1e6 / stopped_voices.count :
+                0.0,
+            stopped_voices.max_ns / 1e6, stopped_voices.while_waiting);
+    stopped_voices.total_ns = stopped_voices.max_ns = 0;
+    stopped_voices.count = stopped_voices.while_waiting = 0;
 
     vtrace_log();
     last = sum;
@@ -2370,6 +2415,48 @@ static void vp_stats_frame(MCPXAPUState *d, int voices, int64_t dispatch_ns)
     frames = voices_total = 0;
     voices_max = 0;
     dispatch_total = 0;
+}
+#endif
+
+#ifdef CONFIG_IOS
+/*
+ * Traps for a voice that has stopped and is still in a list, as the next frame
+ * would. From the emulated CPU's thread, so no voice is about to start.
+ */
+void mcpx_apu_vp_report_idle_voice(MCPXAPUState *d)
+{
+    static uint16_t last_v;
+    static int64_t last_ns;
+
+    if (!(d->regs[NV_PAPU_FETFORCE1] & NV_PAPU_FETFORCE1_SE2FE_IDLE_VOICE)) {
+        return;
+    }
+    /* Cleared first: another one may stop during the search */
+    qatomic_set(&xemu_ios_voice_stopped, false);
+    smp_mb();
+    for (int list = 0; list < 3; list++) {
+        uint32_t v = d->regs[voice_list_regs[list].top];
+
+        for (int i = 0; i < MCPX_HW_MAX_VOICES && v < MCPX_HW_MAX_VOICES; i++) {
+            if (!voice_is_active(d, v)) {
+                int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+
+                /* There may be more, look again next time */
+                qatomic_set(&xemu_ios_voice_stopped, true);
+                /* The game leaves it in the list: not more often than frames */
+                if (v == last_v && now - last_ns < SCALE_MS) {
+                    return;
+                }
+                last_v = v;
+                last_ns = now;
+                stopped_voices.while_waiting++;
+                fe_method(d, SE2FE_IDLE_VOICE, v);
+                return;
+            }
+            v = voice_get_mask(d, v, NV_PAVS_VOICE_TAR_PITCH_LINK,
+                               NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE);
+        }
+    }
 }
 #endif
 

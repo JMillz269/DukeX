@@ -86,6 +86,7 @@ typedef struct MCPXAPUState {
     bool is_idle;
     int lock_waiters; /* the emulated CPU waits for lock */
     bool waits_for_cpu; /* the APU thread waits on cond for voice_lock() */
+    bool in_throttle; /* the APU thread waits until the next frames are due */
 
     MemoryRegion *ram;
     uint8_t *ram_ptr;

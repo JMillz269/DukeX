@@ -280,15 +280,18 @@ static void apu_qos_update(void)
 /* Waits @ms or less with d->lock released */
 static void throttle_wait(MCPXAPUState *d, int ms)
 {
+    d->in_throttle = true;
 #ifdef CONFIG_IOS
     if (apu_qos.timer_kq >= 0) {
         qemu_mutex_unlock(&d->lock);
         xemu_ios_sleep_on_time(apu_qos.timer_kq, ms * 1000);
         qemu_mutex_lock(&d->lock);
+        d->in_throttle = false;
         return;
     }
 #endif
     qemu_cond_timedwait(&d->cond, &d->lock, ms);
+    d->in_throttle = false;
 }
 
 static void throttle(MCPXAPUState *d)
@@ -506,9 +509,56 @@ static void se_frame(MCPXAPUState *d)
 #endif
 }
 
+/* No frames now: off, or the game has to deal with a trap first */
+static bool fe_is_stopped(MCPXAPUState *d)
+{
+    int xcntmode =
+        GET_MASK(qatomic_read(&d->regs[NV_PAPU_SECTL]), NV_PAPU_SECTL_XCNTMODE);
+    uint32_t fectl = qatomic_read(&d->regs[NV_PAPU_FECTL]);
+
+    return xcntmode == NV_PAPU_SECTL_XCNTMODE_OFF ||
+           (fectl & NV_PAPU_FECTL_FEMETHMODE_TRAPPED) ||
+           (fectl & NV_PAPU_FECTL_FEMETHMODE_HALTED);
+}
+
+#ifdef CONFIG_IOS
+/* For target/i386/tcg/misc_helper.c */
+void xemu_ios_report_stopped_voice(void);
+
+/*
+ * The emulated CPU sleeps in a waiting loop, and a voice has stopped since the
+ * last time. From its thread, without the BQL.
+ *
+ * The next frame finds such a voice and traps, and the game takes it out of the
+ * list. A game that stops a voice may wait for that. On the Xbox a frame comes
+ * every 0.67 ms, but the APU thread computes eight at once and then waits for
+ * up to 5.3 ms. Halo 2 stops many voices in a row when it loads the next part
+ * of a level, and waited up to 74 ms for them (log 77ca3042). So tell it now,
+ * unless the APU thread is computing frames and will do so itself.
+ */
+void xemu_ios_report_stopped_voice(void)
+{
+    MCPXAPUState *d = g_state;
+
+    bql_lock();
+    if (!qemu_mutex_trylock(&d->lock)) {
+        if (d->in_throttle && !fe_is_stopped(d)) {
+            mcpx_apu_vp_report_idle_voice(d);
+            if (d->set_irq) {
+                d->set_irq = false;
+                update_irq(d);
+            }
+        }
+        qemu_mutex_unlock(&d->lock);
+    }
+    bql_unlock();
+}
+#endif
+
 static void *mcpx_apu_frame_thread(void *arg)
 {
     MCPXAPUState *d = MCPX_APU_DEVICE(arg);
+    bool throttled = false;
 #ifdef CONFIG_IOS
     xemu_ios_profile_register_thread("mcpx.apu_thread");
     apu_qos_init();
@@ -523,12 +573,7 @@ static void *mcpx_apu_frame_thread(void *arg)
             continue;
         }
 
-        int xcntmode = GET_MASK(qatomic_read(&d->regs[NV_PAPU_SECTL]),
-                                NV_PAPU_SECTL_XCNTMODE);
-        uint32_t fectl = qatomic_read(&d->regs[NV_PAPU_FECTL]);
-        if (xcntmode == NV_PAPU_SECTL_XCNTMODE_OFF ||
-            (fectl & NV_PAPU_FECTL_FEMETHMODE_TRAPPED) ||
-            (fectl & NV_PAPU_FECTL_FEMETHMODE_HALTED)) {
+        if (fe_is_stopped(d)) {
             d->set_irq = true;
         }
 
@@ -541,17 +586,18 @@ static void *mcpx_apu_frame_thread(void *arg)
             qemu_mutex_lock(&d->lock);
         }
 
-        xcntmode = GET_MASK(qatomic_read(&d->regs[NV_PAPU_SECTL]),
-                            NV_PAPU_SECTL_XCNTMODE);
-        fectl = qatomic_read(&d->regs[NV_PAPU_FECTL]);
-        if (xcntmode == NV_PAPU_SECTL_XCNTMODE_OFF ||
-            (fectl & NV_PAPU_FECTL_FEMETHMODE_TRAPPED) ||
-            (fectl & NV_PAPU_FECTL_FEMETHMODE_HALTED)) {
+        if (fe_is_stopped(d)) {
             qemu_cond_timedwait(&d->cond, &d->lock, 5);
             continue;
         }
 
-        throttle(d);
+        if (!throttled) {
+            throttle(d);
+            throttled = true;
+            /* It may have trapped meanwhile (xemu_ios_report_stopped_voice) */
+            continue;
+        }
+        throttled = false;
         se_frame(d);
 #ifdef CONFIG_IOS
         offer_lock(d);
