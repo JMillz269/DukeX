@@ -311,7 +311,11 @@ void xemu_ios_game_qos_flip(void)
             if (late) {
                 note_late(gap, spare);
             }
-            if (state.low) {
+            /*
+             * By more than a frame's time: that is the game itself, loading.
+             * The threads were raised long before.
+             */
+            if (state.low && pace <= 2 * state.pace) {
                 give_up(now);
             }
         }
