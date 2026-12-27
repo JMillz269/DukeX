@@ -12,6 +12,9 @@
 /* Frames the guest has finished and draws it has made (always counted) */
 extern unsigned int xemu_ios_guest_flips, xemu_ios_guest_draws;
 
+/* Logs the emulated CPU's state, for a game that does not start */
+void xemu_ios_log_cpu(void);
+
 typedef struct XemuIosExecStats {
     uint64_t tb_exec;          /* TBs entered from cpu_exec_loop */
     uint64_t lookup_helper;    /* helper_lookup_tb_ptr calls */

@@ -76,6 +76,7 @@
 #include <SDL3/SDL_metal.h>
 #ifdef CONFIG_IOS
 #include <CoreFoundation/CoreFoundation.h>
+#include "qemu/xemu-ios-exec-stats.h"
 #include "xemu-ios-cpu-stats.h"
 #include "xemu-ios-frame-lock.h"
 #include "xemu-ios-game-qos.h"
@@ -2621,8 +2622,24 @@ static void ios_clear_memory(void)
     }
 }
 
+/* No picture for this long after a switch: log what the emulated CPU does */
+#define IOS_START_CHECK_MS 4000
+static QEMUTimer *ios_start_timer;
+static unsigned int ios_start_flips;
+
+static void ios_check_start(void *opaque)
+{
+    if (qatomic_read(&xemu_ios_guest_flips) == ios_start_flips) {
+        IOS_LOG("switch: no picture after %d s", IOS_START_CHECK_MS / 1000);
+        xemu_ios_log_cpu();
+    }
+}
+
 static void ios_park_bh(void *opaque)
 {
+    if (ios_start_timer) {
+        timer_del(ios_start_timer);
+    }
     if (runstate_is_running()) {
         /* Also drains and flushes all block devices (the HDD image). */
         vm_stop(RUN_STATE_PAUSED);
@@ -2678,6 +2695,13 @@ static void ios_switch_disc_bh(void *opaque)
     ios_clear_memory();
     vm_start();
     IOS_LOG("switch: machine reset with %s", path[0] ? path : "no disc");
+    if (!ios_start_timer) {
+        ios_start_timer =
+            timer_new_ms(QEMU_CLOCK_REALTIME, ios_check_start, NULL);
+    }
+    ios_start_flips = qatomic_read(&xemu_ios_guest_flips);
+    timer_mod(ios_start_timer,
+              qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + IOS_START_CHECK_MS);
     g_free(path);
     qatomic_set(&ios_park_done, false);
     qatomic_set(&ios_parked, false);

@@ -30,6 +30,7 @@
 #include "access.h"
 #include "tcg-cpu.h"
 #include "qemu/plugin.h"
+#include "qemu/xemu-ios-exec-stats.h"
 
 #ifdef TARGET_X86_64
 #define SET_ESP(val, sp_mask)                                   \
@@ -1189,12 +1190,65 @@ static void do_interrupt_real(CPUX86State *env, int intno, int is_int,
  * the int instruction. next_eip is the env->eip value AFTER the interrupt
  * instruction. It is only relevant if is_int is TRUE.
  */
+#ifdef CONFIG_IOS
+/* The last CPU exceptions, for xemu_ios_log_cpu() */
+static struct {
+    uint32_t vector, error, eip, cr2;
+} ios_exceptions[8];
+static unsigned int ios_exception_count;
+
+static void ios_log_cpu(CPUState *cs, run_on_cpu_data data)
+{
+    CPUX86State *env = cpu_env(cs);
+    uint32_t esp = env->regs[R_ESP] + env->segs[R_SS].base;
+
+    fprintf(stderr, "xemu_ios: cpu: halted=%d interrupts=%x\n", cs->halted,
+            cs->interrupt_request);
+    cpu_dump_state(cs, stderr, CPU_DUMP_CODE);
+    fprintf(stderr, "Stack=");
+    for (int i = 0; i < 32; i++) {
+        uint32_t word;
+
+        if (cpu_memory_rw_debug(cs, esp + i * 4, &word, 4, false)) {
+            break;
+        }
+        fprintf(stderr, " %08x", le32_to_cpu(word));
+    }
+    fprintf(stderr, "\nExceptions=");
+    for (unsigned int i = MIN(ios_exception_count, ARRAY_SIZE(ios_exceptions));
+         i; i--) {
+        unsigned int n = (ios_exception_count - i) % ARRAY_SIZE(ios_exceptions);
+
+        fprintf(stderr, " %x(%x) at %08x cr2=%08x", ios_exceptions[n].vector,
+                ios_exceptions[n].error, ios_exceptions[n].eip,
+                ios_exceptions[n].cr2);
+    }
+    fprintf(stderr, "\n");
+}
+
+void xemu_ios_log_cpu(void)
+{
+    async_run_on_cpu(first_cpu, ios_log_cpu, RUN_ON_CPU_NULL);
+}
+#endif
+
 void do_interrupt_all(X86CPU *cpu, int intno, int is_int,
                       int error_code, target_ulong next_eip, int is_hw)
 {
     CPUX86State *env = &cpu->env;
     uint64_t last_pc = env->eip + env->segs[R_CS].base;
 
+#ifdef CONFIG_IOS
+    /* The FPU's #NM comes all the time */
+    if (intno < 0x20 && intno != EXCP07_PREX && !is_hw) {
+        unsigned int n = ios_exception_count++ % ARRAY_SIZE(ios_exceptions);
+
+        ios_exceptions[n].vector = intno;
+        ios_exceptions[n].error = error_code;
+        ios_exceptions[n].eip = env->eip;
+        ios_exceptions[n].cr2 = env->cr[2];
+    }
+#endif
     if (qemu_loglevel_mask(CPU_LOG_INT)) {
         if ((env->cr[0] & CR0_PE_MASK)) {
             static int count;
