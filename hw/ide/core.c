@@ -43,6 +43,9 @@
 #include "system/runstate.h"
 #include "ide-internal.h"
 #include "trace.h"
+#ifdef CONFIG_IOS
+#include "ui/xemu-ios-hitch.h"
+#endif
 
 /* These values were based on a Seagate ST3500418AS but have been modified
    to make more sense in QEMU */
@@ -2706,6 +2709,9 @@ int ide_init_drive(IDEState *s, IDEDevice *dev, IDEDriveKind kind, Error **errp)
 
     s->blk = dev->conf.blk;
     s->drive_kind = kind;
+#ifdef CONFIG_IOS
+    xemu_ios_hitch_add_disk(blk_get_stats(s->blk), kind == IDE_CD);
+#endif
 
     blk_get_geometry(s->blk, &nb_sectors);
     s->win2k_install_hack = dev->win2k_install_hack;

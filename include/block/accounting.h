@@ -100,6 +100,12 @@ typedef struct BlockAcctCookie {
     enum BlockAcctType type;
 } BlockAcctCookie;
 
+#ifdef CONFIG_IOS
+/* Told when an access starts, and with BLOCK_ACCT_NONE when it ends */
+extern void (*xemu_ios_block_acct_hook)(BlockAcctStats *stats,
+                                        enum BlockAcctType type, int64_t bytes);
+#endif
+
 void block_acct_init(BlockAcctStats *stats);
 bool block_acct_setup(BlockAcctStats *stats, enum OnOffAuto account_invalid,
                       enum OnOffAuto account_failed, uint32_t *stats_intervals,

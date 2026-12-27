@@ -54,6 +54,7 @@ elif host_os == 'windows'
 elif host_os == 'darwin' and host_is_ios
   xemu_ss.add(files('xemu-os-utils-ios.m', 'xemu-ios-cpu-stats.c',
                      'xemu-ios-frame-lock.c', 'xemu-ios-game-qos.c',
+                     'xemu-ios-hitch.c',
                      'xemu-ios-tcg-profile.c'))
 elif host_os == 'darwin'
   xemu_ss.add(files('xemu-os-utils-macos.m'))

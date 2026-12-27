@@ -76,6 +76,7 @@
 #include "xemu-ios-cpu-stats.h"
 #include "xemu-ios-frame-lock.h"
 #include "xemu-ios-game-qos.h"
+#include "xemu-ios-hitch.h"
 #include "xemu-ios-tcg-profile.h"
 #endif
 #endif
@@ -1484,6 +1485,25 @@ static void ios_log_freeze(int64_t late_ns, int64_t waited_ns)
 }
 #endif
 
+#ifdef CONFIG_IOS
+/* Look for a late frame this long after the vblank that it was due at */
+#define LATE_FRAME_NS (3 * SCALE_MS)
+#define LATE_FRAME_LOOK_NS (2 * SCALE_MS)
+
+/* While a frame of the game is late, note what its threads do, for the log */
+static void ios_watch_late_frame(int64_t until_ns)
+{
+    for (;;) {
+        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+        if (now + LATE_FRAME_LOOK_NS > until_ns ||
+            !xemu_ios_game_qos_is_late() || !xemu_ios_hitch_sample()) {
+            return;
+        }
+        ios_sleep_until(now + LATE_FRAME_LOOK_NS);
+    }
+}
+#endif
+
 static void *vblank_timer_thread(void *opaque)
 {
     struct xemu_console *scon = (struct xemu_console *)opaque;
@@ -1504,9 +1524,16 @@ static void *vblank_timer_thread(void *opaque)
         next_vblank += xemu_ios_frame_lock_slew_ns();
         int64_t check =
             xemu_ios_game_qos_vblank(next_vblank, vblank_interval_ns);
+        int64_t last_vblank = next_vblank - vblank_interval_ns;
+        int64_t until = next_vblank - SCALE_MS;
+        if (xemu_ios_game_qos_is_due(last_vblank)) {
+            ios_sleep_until(last_vblank + LATE_FRAME_NS);
+            ios_watch_late_frame(check ? check : until);
+        }
         if (check) {
             ios_sleep_until(check);
             xemu_ios_game_qos_check(next_vblank);
+            ios_watch_late_frame(until);
         }
 #endif
 

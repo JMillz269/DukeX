@@ -6,6 +6,7 @@
 #ifndef XEMU_IOS_GAME_QOS_H
 #define XEMU_IOS_GAME_QOS_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
 /* The threads that a frame of the game depends on */
@@ -31,6 +32,13 @@ void xemu_ios_game_qos_flip(void);
  */
 int64_t xemu_ios_game_qos_vblank(int64_t next_ns, int64_t interval_ns);
 void xemu_ios_game_qos_check(int64_t next_ns);
+
+/*
+ * For games at 30 fps or less: whether a frame was due at a vblank, and whether
+ * it has still not come by now.
+ */
+bool xemu_ios_game_qos_is_due(int64_t vblank_ns);
+bool xemu_ios_game_qos_is_late(void);
 
 /* One log line for the time since the last call */
 void xemu_ios_game_qos_log(void);

@@ -92,6 +92,7 @@ G_NORETURN void helper_rdpmc(CPUX86State *env)
 #ifdef CONFIG_IOS
 #include <unistd.h>
 #include <pthread.h>
+#include "ui/xemu-ios-hitch.h"
 
 static pthread_mutex_t ios_spin_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t ios_spin_cv = PTHREAD_COND_INITIALIZER;
@@ -631,6 +632,7 @@ void helper_ios_spin_check(CPUX86State *env, target_ulong loop_pc)
         slept_us += t0;
         l->sleeps++;
         l->slept_us += t0;
+        xemu_ios_hitch_slept(l->pc, l->idle, t0);
         early_left = SPIN_EARLY_MAX;
         l->irq_end = qatomic_read(&cs->interrupt_request) ||
                      qatomic_read(&cs->exit_request);

@@ -115,6 +115,11 @@ BlockAcctTimedStats *block_acct_interval_next(BlockAcctStats *stats,
     }
 }
 
+#ifdef CONFIG_IOS
+void (*xemu_ios_block_acct_hook)(BlockAcctStats *stats, enum BlockAcctType type,
+                                 int64_t bytes);
+#endif
+
 void block_acct_start(BlockAcctStats *stats, BlockAcctCookie *cookie,
                       int64_t bytes, enum BlockAcctType type)
 {
@@ -123,6 +128,11 @@ void block_acct_start(BlockAcctStats *stats, BlockAcctCookie *cookie,
     cookie->bytes = bytes;
     cookie->start_time_ns = qemu_clock_get_ns(clock_type);
     cookie->type = type;
+#ifdef CONFIG_IOS
+    if (xemu_ios_block_acct_hook) {
+        xemu_ios_block_acct_hook(stats, type, bytes);
+    }
+#endif
 }
 
 /* block_latency_histogram_compare_func:
@@ -252,6 +262,11 @@ static void block_account_one_io(BlockAcctStats *stats, BlockAcctCookie *cookie,
     }
 
     cookie->type = BLOCK_ACCT_NONE;
+#ifdef CONFIG_IOS
+    if (xemu_ios_block_acct_hook) {
+        xemu_ios_block_acct_hook(stats, BLOCK_ACCT_NONE, 0);
+    }
+#endif
 }
 
 void block_acct_done(BlockAcctStats *stats, BlockAcctCookie *cookie)

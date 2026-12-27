@@ -42,6 +42,7 @@
 #include "exec/translation-block.h"
 #include "tcg/tcg.h"
 #include "ui/xemu-ios-game-qos.h"
+#include "ui/xemu-ios-hitch.h"
 #include "ui/xemu-ios-tcg-profile.h"
 
 static void ios_rr_watchdog_log(const char *fmt, ...)
@@ -105,10 +106,12 @@ static void ios_rr_start_profile(CPUState *cpu)
     const char *env = getenv("XEMU_IOS_TCG_PROFILE");
     uintptr_t lo, hi;
 
+    tcg_ios_code_range(&lo, &hi);
+    xemu_ios_hitch_set_cpu(lo, hi, ios_rr_profile_guest_read,
+                           ios_rr_profile_block_at, cpu);
     if (!env || strcmp(env, "1") != 0) {
         return;
     }
-    tcg_ios_code_range(&lo, &hi);
     xemu_ios_tcg_profile_start(lo, hi, ios_rr_profile_guest_pc,
                                ios_rr_profile_guest_read,
                                ios_rr_profile_block_at, cpu);

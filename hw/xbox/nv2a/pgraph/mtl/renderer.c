@@ -16,6 +16,7 @@
 #include "qemu/xemu-ios-exec-stats.h"
 #include "ui/xemu-ios-frame-lock.h"
 #include "ui/xemu-ios-game-qos.h"
+#include "ui/xemu-ios-hitch.h"
 #include "ui/xemu-settings.h"
 #include "ui/xemu-widescreen.h"
 #include <math.h>
@@ -160,6 +161,7 @@ static void pgraph_mtl_log_stats(PGRAPHMtlState *r)
             shown.gaps[5], shown.max_gap_ms);
     xemu_ios_frame_lock_log();
     xemu_ios_game_qos_log();
+    xemu_ios_hitch_log();
     mtl_backend_gpu_profile_report(r->backend, seconds);
     fprintf(stderr,
             "xemu_ios: metal: present_block=%.1f%% (avg %.2fms) "

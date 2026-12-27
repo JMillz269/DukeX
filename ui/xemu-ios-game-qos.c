@@ -31,6 +31,7 @@
 #include <pthread.h>
 #include <pthread/qos.h>
 #include "xemu-ios-game-qos.h"
+#include "xemu-ios-hitch.h"
 
 /* When to look at a frame, after the last vblank before it is due */
 #define LOOK_AFTER_NS (3 * SCALE_MS)
@@ -101,6 +102,7 @@ static struct {
     double avg_busy_ns[2]; /* at normal and at low priority */
     double avg_spare_ns; /* at normal priority */
     unsigned int pace; /* Vblanks from flip to flip */
+    unsigned int usual_pace; /* The last one that two frames in a row had */
     int64_t steady_since_ns, low_since_ns, failed_ns, wait_ns;
     bool low; /* Low priority but for frames that need more */
     bool raised; /* This frame does */
@@ -165,6 +167,7 @@ static void raise_self_if_failed(void)
 
 void xemu_ios_game_qos_register(XemuIosGameThread which)
 {
+    xemu_ios_hitch_register(which);
     pthread_mutex_lock(&state.lock);
     if (!enabled()) {
         pthread_mutex_unlock(&state.lock);
@@ -275,10 +278,13 @@ void xemu_ios_game_qos_ready(void)
 void xemu_ios_game_qos_flip(void)
 {
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    int64_t busy_ns[XEMU_IOS_GAME_THREADS];
+    bool late = false;
 
     pthread_mutex_lock(&state.lock);
     raise_self_if_failed();
     note_cpu_time(XEMU_IOS_GAME_CPU);
+    memcpy(busy_ns, state.busy_ns, sizeof(busy_ns));
 
     int64_t gap = now - state.flip_ns;
     int64_t spare = state.ready_ns ? now - state.ready_ns : 0;
@@ -298,7 +304,8 @@ void xemu_ios_game_qos_flip(void)
     } else if (pace != state.pace) {
         if (pace > state.pace && state.pace) {
             state.stats[state.low].late++;
-            if (state.pace >= MIN_PACE) {
+            late = state.pace >= MIN_PACE;
+            if (late) {
                 note_late(gap, spare);
             }
             if (state.low) {
@@ -309,8 +316,8 @@ void xemu_ios_game_qos_flip(void)
         state.pace = pace;
         state.steady_since_ns = now;
     } else {
-        int64_t busy =
-            state.busy_ns[XEMU_IOS_GAME_CPU] + state.busy_ns[XEMU_IOS_GAME_GPU];
+        int64_t busy = busy_ns[XEMU_IOS_GAME_CPU] + busy_ns[XEMU_IOS_GAME_GPU];
+        state.usual_pace = pace;
         FrameStats *s = &state.stats[state.low];
         s->min_spare_ns = s->frames ? MIN(s->min_spare_ns, spare) : spare;
         s->spare_ns += spare;
@@ -346,6 +353,7 @@ void xemu_ios_game_qos_flip(void)
         }
     }
     pthread_mutex_unlock(&state.lock);
+    xemu_ios_hitch_flip(late, gap, busy_ns);
 }
 
 /* Whether a frame is due at the vblank at @next_ns, and not done yet */
@@ -411,6 +419,26 @@ void xemu_ios_game_qos_check(int64_t next_ns)
 static double avg_ms(int64_t sum_ns, unsigned int frames)
 {
     return frames ? sum_ns / 1e6 / frames : 0.0;
+}
+
+bool xemu_ios_game_qos_is_due(int64_t vblank_ns)
+{
+    pthread_mutex_lock(&state.lock);
+    bool due = state.usual_pace >= MIN_PACE && state.usual_pace <= MAX_PACE &&
+               vblank_ns - state.flip_ns >=
+                   state.usual_pace * state.interval_ns - state.interval_ns / 2;
+    pthread_mutex_unlock(&state.lock);
+    return due;
+}
+
+bool xemu_ios_game_qos_is_late(void)
+{
+    pthread_mutex_lock(&state.lock);
+    int64_t gap = qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - state.flip_ns;
+    bool late = gap > state.usual_pace * state.interval_ns + 2 * SCALE_MS &&
+                gap < PAUSE_NS;
+    pthread_mutex_unlock(&state.lock);
+    return late;
 }
 
 void xemu_ios_game_qos_log(void)
