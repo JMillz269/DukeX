@@ -31,6 +31,7 @@
 #include "kvm/kvm_i386.h"
 #endif
 #include "qemu/log.h"
+#include "qemu/units.h"
 #ifdef CONFIG_TCG
 #include "tcg/insn-start-words.h"
 #endif
@@ -392,6 +393,92 @@ out:
     page_offset = (addr & TARGET_PAGE_MASK) & (page_size - 1);
     return pte | page_offset;
 }
+
+#ifdef CONFIG_IOS
+/* Guest memory in one piece, to look its address up once for many pages */
+typedef struct IosRam {
+    hwaddr start, end;
+    ram_addr_t ram;
+    const uint8_t *host;
+} IosRam;
+
+static bool ios_ram_find(CPUState *cs, IosRam *r, hwaddr addr)
+{
+    if (likely(addr >= r->start && addr < r->end)) {
+        return true;
+    }
+
+    MemTxAttrs attrs = cpu_get_mem_attrs(cpu_env(cs));
+    hwaddr page = addr & TARGET_PAGE_MASK, xlat, len = 4 * GiB;
+    MemoryRegion *mr = address_space_translate(
+        cpu_get_address_space(cs, cpu_asidx_from_attrs(cs, attrs)), page, &xlat,
+        &len, false, attrs);
+    if (!memory_region_is_ram(mr) && !memory_region_is_romd(mr)) {
+        return false;
+    }
+    r->start = page;
+    /* The length is only cut to the region's end for RAM */
+    r->end = page + (memory_region_is_ram(mr) ? len : TARGET_PAGE_SIZE);
+    r->ram = memory_region_get_ram_addr(mr) + xlat;
+    r->host = (const uint8_t *)memory_region_get_ram_ptr(mr) + xlat;
+    return true;
+}
+
+static uint32_t ios_ram_ldl(CPUState *cs, IosRam *r, hwaddr addr)
+{
+    if (!ios_ram_find(cs, r, addr)) {
+        return x86_ldl_phys(cs, addr);
+    }
+    return ldl_le_p(r->host + (addr - r->start));
+}
+
+void tb_ios_walk_pages(CPUState *cs, TbIosPage *pages, size_t n)
+{
+    CPUX86State *env = cpu_env(cs);
+    int32_t a20_mask = x86_get_a20_mask(env);
+    /* The Xbox's two levels of 32-bit entries; others take the usual walk */
+    bool usual = !(env->cr[0] & CR0_PG_MASK) || (env->cr[4] & CR4_PAE_MASK);
+    IosRam tables = { 0 }, ram = { 0 };
+
+    RCU_READ_LOCK_GUARD();
+    for (size_t i = 0; i < n; i++) {
+        uint32_t addr = pages[i].page;
+        hwaddr phys;
+
+        pages[i].now = -1;
+        if (usual) {
+            MemTxAttrs attrs;
+            phys = x86_cpu_get_phys_page_attrs_debug(cs, addr, &attrs);
+            if (phys == -1) {
+                continue;
+            }
+        } else {
+            uint32_t pde = ios_ram_ldl(
+                cs, &tables,
+                ((env->cr[3] & ~0xfff) + ((addr >> 20) & 0xffc)) & a20_mask);
+            if (!(pde & PG_PRESENT_MASK)) {
+                continue;
+            }
+            if ((pde & PG_PSE_MASK) && (env->cr[4] & CR4_PSE_MASK)) {
+                phys = (pde & 0xffc00000) | ((pde & 0x1fe000LL) << (32 - 13)) |
+                       (addr & 0x3ff000);
+            } else {
+                uint32_t pte = ios_ram_ldl(
+                    cs, &tables,
+                    ((pde & ~0xfff) + ((addr >> 10) & 0xffc)) & a20_mask);
+                if (!(pte & PG_PRESENT_MASK)) {
+                    continue;
+                }
+                phys = pte;
+            }
+            phys &= a20_mask & TARGET_PAGE_MASK;
+        }
+        if (ios_ram_find(cs, &ram, phys)) {
+            pages[i].now = ram.ram + (phys - ram.start);
+        }
+    }
+}
+#endif
 
 typedef struct MCEInjectionParams {
     Monitor *mon;

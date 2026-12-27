@@ -158,9 +158,7 @@ void tb_ios_direct_init(void);
  * back to its stub if that is NULL or not such a block.
  */
 void tb_ios_set_fast_jump(TranslationBlock *tb, int n, TranslationBlock *next);
-/* Before linking a cross-page jump into the block at @pc */
-void tb_ios_xpage_mark(vaddr pc);
-/* After linking jump @n of @tb across pages */
+/* After linking jump @n of @tb across pages, into the block at @pc */
 void tb_ios_xpage_record(TranslationBlock *tb, int n, vaddr pc,
                          const TranslationBlock *dest);
 /* The mapping of @npages pages from @addr (or of everything) may change */

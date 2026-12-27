@@ -1346,7 +1346,6 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
             if (last_tb) {
 #ifdef CONFIG_IOS
                 if (unlikely(last_tb->ios_xpage_jmp & (1 << tb_exit))) {
-                    tb_ios_xpage_mark(s.pc);
                     tb_add_jump(last_tb, tb_exit, tb);
                     if (qatomic_read(&last_tb->jmp_dest[tb_exit]) ==
                         (uintptr_t)tb) {

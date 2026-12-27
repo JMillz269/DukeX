@@ -194,6 +194,20 @@ enum {
 };
 extern int tb_ios_flush_source;
 
+/* A virtual page that jumps from other pages are linked into */
+typedef struct TbIosPage {
+    vaddr page;
+    tb_page_addr_t phys; /* the memory it mapped to (as tb_page_addr0) */
+    tb_page_addr_t now; /* ... at the last walk */
+    bool changed;
+} TbIosPage;
+
+/*
+ * Sets @now of @n pages: the memory that each maps to by the guest's page
+ * tables, or -1 if none. Runs at every full TLB flush, with ~1000 pages.
+ */
+void tb_ios_walk_pages(CPUState *cpu, TbIosPage *pages, size_t n);
+
 /*
  * helper_lookup_tb_ptr for a target that already computed its block state:
  * the code pointer of the block at @pc, or the epilogue. @kind only counts.
