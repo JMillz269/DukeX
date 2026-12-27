@@ -113,6 +113,7 @@ DSPState *dsp_init(void *rw_opaque, dsp_scratch_rw_func scratch_rw,
                    dsp_fifo_rw_func fifo_rw, bool is_gp);
 void dsp_destroy(DSPState *dsp);
 void dsp_reset(DSPState *dsp);
+void dsp_power_on(DSPState *dsp); /* Back to how dsp_init() leaves it */
 
 void dsp_step(DSPState *dsp);
 void dsp_run(DSPState *dsp, int cycles);

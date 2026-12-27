@@ -145,6 +145,29 @@ void dsp_reset(DSPState *dsp)
     dsp->ops->reset(dsp);
 }
 
+void dsp_power_on(DSPState *dsp)
+{
+    DspCoreState *core = &dsp->core;
+
+    dsp_reset(dsp);
+    dsp_sync_to_vm(dsp);
+    memset(core->xram, 0, sizeof(core->xram));
+    memset(core->yram, 0, sizeof(core->yram));
+    memset(core->pram, 0, sizeof(core->pram));
+    memset(core->mixbuffer, 0, sizeof(core->mixbuffer));
+    memset(core->periph, 0, sizeof(core->periph));
+    dsp_sync_from_vm(dsp);
+
+    dsp->dma.configuration = 0;
+    dsp->dma.control = 0;
+    dsp->dma.start_block = 0;
+    dsp->dma.next_block = 0;
+    dsp->dma.error = false;
+    dsp->dma.eol = false;
+    dsp->dma.dma_read_count = 0;
+    dsp->interrupts = 0;
+}
+
 void dsp_step(DSPState *dsp)
 {
     dsp->ops->step(dsp);

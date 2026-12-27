@@ -2540,7 +2540,12 @@ void mcpx_apu_vp_reset(MCPXAPUState *d)
     memset(d->vp.hrtf_submix, 0, sizeof(d->vp.hrtf_submix));
     memset(d->vp.submix_headroom, 0, sizeof(d->vp.submix_headroom));
     memset(d->vp.voice_locked, 0, sizeof(d->vp.voice_locked));
+    d->vp.starting_voice = 0;
     d->vp.trap_method = 0;
+#ifdef CONFIG_IOS
+    xemu_ios_voice_stopped = false;
+    memset(stopped_voices.at_ns, 0, sizeof(stopped_voices.at_ns));
+#endif
     for (int v = 0; v < ARRAY_SIZE(d->vp.filters); v++) {
         hrtf_filter_init(&d->vp.filters[v].hrtf);
     }

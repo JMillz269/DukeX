@@ -566,6 +566,7 @@ static void *mcpx_apu_frame_thread(void *arg)
     qemu_mutex_lock(&d->lock);
     while (!qatomic_read(&d->exiting)) {
         if (d->pause_requested) {
+            throttled = false;
             d->is_idle = true;
             qemu_cond_signal(&d->idle_cond);
             qemu_cond_wait(&d->cond, &d->lock);
@@ -631,9 +632,16 @@ static void mcpx_apu_reset_locked(MCPXAPUState *d)
 
     mcpx_apu_vp_reset(d);
 
-    // FIXME: Reset DSP state
-    dsp_invalidate_opcache(d->gp.dsp);
-    dsp_invalidate_opcache(d->ep.dsp);
+    /*
+     * The DSPs are held in reset (GPRST, EPRST) until the guest starts them.
+     * Otherwise they would go on with the last program, whose page tables in
+     * RAM they can no longer find.
+     */
+    memset(d->gp.regs, 0, sizeof(d->gp.regs));
+    memset(d->ep.regs, 0, sizeof(d->ep.regs));
+    dsp_power_on(d->gp.dsp);
+    dsp_power_on(d->ep.dsp);
+    d->ep_frame_div = 0;
     d->set_irq = false;
 }
 
