@@ -250,16 +250,10 @@ void xbox_smc_append_smc_version_hint(Error **errp)
     error_append_hint(errp, "Valid versions must have 3 characters total\n");
 }
 
-static void smbus_smc_realize(DeviceState *dev, Error **errp)
+static void smc_power_on(SMBusSMCDevice *smc)
 {
-    SMBusSMCDevice *smc = XBOX_SMC(dev);
-    char *avpack;
-    char *smc_version;
-
-    smc->version_string = NULL;
     smc->version_string_index = 0;
     smc->traystate_reg = 0;
-    smc->avpack_reg = 0; /* Default value for Chihiro machine */
     smc->intstatus_reg = 0;
     smc->scratch_reg = 0;
     smc->cmd = 0;
@@ -268,6 +262,17 @@ static void smbus_smc_realize(DeviceState *dev, Error **errp)
     if (object_property_get_bool(qdev_get_machine(), "short-animation", NULL)) {
         smc->scratch_reg = SMC_REG_SCRATCH_SHORT_ANIMATION;
     }
+}
+
+static void smbus_smc_realize(DeviceState *dev, Error **errp)
+{
+    SMBusSMCDevice *smc = XBOX_SMC(dev);
+    char *avpack;
+    char *smc_version;
+
+    smc->version_string = NULL;
+    smc->avpack_reg = 0; /* Default value for Chihiro machine */
+    smc_power_on(smc);
 
     avpack = object_property_get_str(qdev_get_machine(), "avpack", NULL);
     if (avpack) {
@@ -345,6 +350,15 @@ void xbox_smc_eject_button(void)
     SMBusSMCDevice *smc = XBOX_SMC(obj);
     smc->intstatus_reg |= SMC_REG_INTSTATUS_EJECT_BUTTON;
     xbox_assert_extsmi();
+}
+
+/* A reset leaves the SMC alone, as titles hand over a byte in it to the next */
+void xbox_smc_power_on(void)
+{
+    Object *obj = object_resolve_path_type("", TYPE_XBOX_SMC, NULL);
+
+    smc_power_on(XBOX_SMC(obj));
+    xbox_smc_update_tray_state();
 }
 
 // FIXME: Ideally this would be called on a tray state change callback (see

@@ -29,6 +29,7 @@
 
 #include "qemu/osdep.h"
 #include "qemu/module.h"
+#include "qemu/units.h"
 #include "qemu/thread.h"
 #include "qemu/main-loop.h"
 #include "qemu/rcu.h"
@@ -40,6 +41,8 @@
 #include "ui/console.h"
 #include "ui/input.h"
 #include "ui/kbd-state.h"
+#include "hw/boards.h"
+#include "system/address-spaces.h"
 #include "system/runstate.h"
 #include "system/runstate-action.h"
 #include "system/system.h"
@@ -2602,7 +2605,22 @@ void xemu_load_disc(const char *path, Error **errp)
  * once per process, so instead of shutting it down when the player leaves a
  * game, the app parks it (machine paused, nothing presented) and later
  * changes the disc and resets the machine. Both run on the QEMU main loop.
+ *
+ * The reset has to be like turning the console on, not like the reboot that a
+ * title can ask for: that one keeps the RAM and a byte in the SMC, to hand
+ * something over to the next title.
  */
+static void ios_clear_memory(void)
+{
+    const size_t size = 64 * KiB;
+    g_autofree uint8_t *zeros = g_malloc0(size);
+
+    for (hwaddr addr = 0; addr < current_machine->ram_size; addr += size) {
+        address_space_write(&address_space_memory, addr, MEMTXATTRS_UNSPECIFIED,
+                            zeros, size);
+    }
+}
+
 static void ios_park_bh(void *opaque)
 {
     if (runstate_is_running()) {
@@ -2653,7 +2671,11 @@ static void ios_switch_disc_bh(void *opaque)
         IOS_LOG("switch: disc change failed: %s", error_get_pretty(err));
         error_free(err);
     }
+    xbox_smc_power_on();
     qemu_system_reset(SHUTDOWN_CAUSE_GUEST_RESET);
+    nv2a_power_on();
+    /* After the reset, as the GPU writes its surfaces back first */
+    ios_clear_memory();
     vm_start();
     IOS_LOG("switch: machine reset with %s", path[0] ? path : "no disc");
     g_free(path);

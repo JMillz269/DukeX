@@ -22,6 +22,7 @@
 #define HW_NV2A_H
 
 void nv2a_init(PCIBus *bus, int devfn, MemoryRegion *ram);
+void nv2a_power_on(void);
 void nv2a_context_init(void);
 int nv2a_get_framebuffer_surface(void);
 void nv2a_release_framebuffer_surface(void);

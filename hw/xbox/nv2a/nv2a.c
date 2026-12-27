@@ -769,6 +769,24 @@ static void nv2a_register(void)
 }
 type_init(nv2a_register);
 
+/*
+ * A reset leaves the interrupts of the last title enabled, as when a title
+ * reboots the console for the next one. A console that was off has none.
+ */
+void nv2a_power_on(void)
+{
+    NV2AState *d = g_nv2a;
+
+    nv2a_lock_fifo(d);
+    d->pmc.enabled_interrupts = 0;
+    d->pfifo.enabled_interrupts = 0;
+    d->pgraph.enabled_interrupts = 0;
+    d->pgraph.pending_interrupts = 0;
+    d->ptimer.enabled_interrupts = 0;
+    d->pcrtc.enabled_interrupts = 0;
+    nv2a_unlock_fifo(d);
+}
+
 void nv2a_init(PCIBus *bus, int devfn, MemoryRegion *ram)
 {
     PCIDevice *dev = pci_create_simple(bus, devfn, "nv2a");
