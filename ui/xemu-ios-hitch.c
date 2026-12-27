@@ -4,7 +4,8 @@
  * Halo 2 stops for ~0.1 s about once in 90 s, and all that the log said was
  * that neither shaders nor the GPU nor a lock had a part in it (a67bd27a). So
  * for each late frame of a game at 30 fps or less, tell:
- * - in which loops the emulated CPU slept, waiting for something,
+ * - in which loops the emulated CPU slept, waiting for something, and with
+ *   which registers the first and the last time,
  * - how long the hard disk and the DVD drive had something to do,
  * - from when the frame is overdue on, where the threads of the emulated CPU
  *   and GPU are, every 2 ms.
@@ -62,6 +63,7 @@ typedef struct Loop {
     uint32_t pc;
     bool kernel_idle;
     int64_t us;
+    uint32_t first[XEMU_IOS_HITCH_REGS], last[XEMU_IOS_HITCH_REGS];
 } Loop;
 
 typedef struct Hitch {
@@ -267,15 +269,22 @@ bool xemu_ios_hitch_sample(void)
     return room;
 }
 
-void xemu_ios_hitch_slept(uint32_t pc, bool kernel_idle, int64_t us)
+void xemu_ios_hitch_slept(uint32_t pc, bool kernel_idle, int64_t us,
+                          const uint32_t *regs)
 {
     state.slept_us += us;
     for (int i = 0; i < MAX_LOOPS; i++) {
         Loop *l = &state.loops[i];
-        if (!l->us || l->pc == pc) {
-            *l = (Loop){ pc, kernel_idle, l->us + us };
-            break;
+        if (!l->us) {
+            l->pc = pc;
+            l->kernel_idle = kernel_idle;
+            memcpy(l->first, regs, sizeof(l->first));
+        } else if (l->pc != pc) {
+            continue;
         }
+        l->us += us;
+        memcpy(l->last, regs, sizeof(l->last));
+        break;
     }
 }
 
@@ -420,6 +429,27 @@ static void log_code(uint32_t pc)
     fprintf(stderr, "xemu_ios: hitch: code at 0x%08x:%s\n", pc, line->str);
 }
 
+/* What it compares is mostly in the first three, or changes */
+static void append_loop(GString *line, const Loop *l)
+{
+    static const char *const names[XEMU_IOS_HITCH_REGS] = {
+        "eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi",
+    };
+
+    g_string_append_printf(line, " 0x%08x%s %.1fms (", l->pc,
+                           l->kernel_idle ? " (idle)" : "", l->us / 1e3);
+    for (int i = 0; i < XEMU_IOS_HITCH_REGS; i++) {
+        if (i < 3 || l->first[i] != l->last[i]) {
+            g_string_append_printf(line, "%s%s=%x", i ? " " : "", names[i],
+                                   l->first[i]);
+        }
+        if (l->first[i] != l->last[i]) {
+            g_string_append_printf(line, "..%x", l->last[i]);
+        }
+    }
+    g_string_append_c(line, ')');
+}
+
 static void log_hitch(const Hitch *h, const Disk *disks, int num_disks)
 {
     static const char *const names[] = { "cpu", "gpu" };
@@ -430,9 +460,8 @@ static void log_hitch(const Hitch *h, const Disk *disks, int num_disks)
         h->when, h->gap_ns / 1e6, h->busy_ns[XEMU_IOS_GAME_CPU] / 1e6,
         h->busy_ns[XEMU_IOS_GAME_GPU] / 1e6, h->slept_us / 1e3);
     for (int i = 0; i < MAX_LOOPS && h->loops[i].us; i++) {
-        g_string_append_printf(
-            line, "%s 0x%08x%s %.1fms", i ? "," : " in", h->loops[i].pc,
-            h->loops[i].kernel_idle ? " (idle)" : "", h->loops[i].us / 1e3);
+        g_string_append(line, i ? "," : " in");
+        append_loop(line, &h->loops[i]);
     }
     for (int i = 0; i < num_disks; i++) {
         const DiskUse *u = &h->disks[i];

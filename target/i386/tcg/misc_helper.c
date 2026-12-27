@@ -632,7 +632,9 @@ void helper_ios_spin_check(CPUX86State *env, target_ulong loop_pc)
         slept_us += t0;
         l->sleeps++;
         l->slept_us += t0;
-        xemu_ios_hitch_slept(l->pc, l->idle, t0);
+        QEMU_BUILD_BUG_ON(sizeof(env->regs) !=
+                          XEMU_IOS_HITCH_REGS * sizeof(uint32_t));
+        xemu_ios_hitch_slept(l->pc, l->idle, t0, (const uint32_t *)env->regs);
         early_left = SPIN_EARLY_MAX;
         l->irq_end = qatomic_read(&cs->interrupt_request) ||
                      qatomic_read(&cs->exit_request);

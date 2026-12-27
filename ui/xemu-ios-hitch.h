@@ -31,8 +31,13 @@ void xemu_ios_hitch_set_cpu(uintptr_t jit_lo, uintptr_t jit_hi,
 /* The hard disk or the DVD drive, by the counters of its accesses */
 void xemu_ios_hitch_add_disk(struct BlockAcctStats *stats, bool is_dvd);
 
-/* The emulated CPU slept in the waiting loop at pc. From its thread. */
-void xemu_ios_hitch_slept(uint32_t pc, bool kernel_idle, int64_t us);
+/*
+ * The emulated CPU slept in the waiting loop at pc. From its thread. regs: eax,
+ * ecx, edx, ebx, esp, ebp, esi and edi there.
+ */
+#define XEMU_IOS_HITCH_REGS 8
+void xemu_ios_hitch_slept(uint32_t pc, bool kernel_idle, int64_t us,
+                          const uint32_t *regs);
 
 /*
  * Have a look at the threads, while a frame is late. From any other thread.
