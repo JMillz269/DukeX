@@ -454,6 +454,9 @@ static MtlPipeline *get_pipeline(PGRAPHState *pg, const MtlProgram *program,
         pgraph_mtl_build_pipeline(r, slot, &desc,
                                   program->vsh->fresh || program->psh->fresh);
     }
+    if (r->build_now) {
+        pgraph_mtl_wait_for_build(r, &slot->ready);
+    }
     *pending = !qatomic_load_acquire(&slot->ready);
     return *pending ? NULL : slot->pipeline;
 }
@@ -683,6 +686,24 @@ static bool fold_window_clip(PGRAPHState *pg, MtlDraw *out)
     return true;
 }
 
+/*
+ * Whether a draw puts together a picture that the game uses later, as opposed
+ * to the frame or a scene: no depth or stencil test, into a texture. In a frame
+ * a draw that is left out until its shader is built is there again a moment
+ * later. Such a picture may be made only once and kept, with the draw missing.
+ * Fable seems to do that for the hero's skin when he grows up: 160 draws were
+ * left out in the seconds in which it read 37 drawn pictures back, and his face
+ * stayed green.
+ */
+#define MAX_LINEAR_TEXTURE_SIZE 512
+
+static bool makes_picture(const MtlSurface *color, bool tests)
+{
+    return color && !tests &&
+           (color->swizzled || (color->width <= MAX_LINEAR_TEXTURE_SIZE &&
+                                color->height <= MAX_LINEAR_TEXTURE_SIZE));
+}
+
 typedef enum DrawResult {
     DRAW_DONE,
     DRAW_NOTHING,   /* Legitimately nothing to rasterize */
@@ -829,7 +850,12 @@ static DrawResult draw_current(NV2AState *d)
 
     pgraph_mtl_find_signed_textures(pg);
     pgraph_mtl_find_border_colors(pg);
+    r->build_now = makes_picture(color, depth_test || stencil_test);
     MtlProgram *program = pgraph_mtl_get_program(pg);
+    if (r->build_now) {
+        pgraph_mtl_wait_for_build(r, &program->vsh->ready);
+        pgraph_mtl_wait_for_build(r, &program->psh->ready);
+    }
     if (!pgraph_mtl_program_ready(program)) {
         return DRAW_WAITING;
     }

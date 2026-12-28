@@ -185,8 +185,8 @@ void pgraph_mtl_init_shaders(PGRAPHState *pg)
 
 static bool build_in_background(const PGRAPHMtlState *r)
 {
-    return r->compiler && qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) >=
-                              r->boot_builds_until_ns;
+    return r->compiler && !r->build_now &&
+           qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) >= r->boot_builds_until_ns;
 }
 
 static bool build_cached_in_background(const PGRAPHMtlState *r)
@@ -600,6 +600,17 @@ bool pgraph_mtl_program_ready(const MtlProgram *program)
            qatomic_load_acquire(&program->psh->ready);
 }
 
+void pgraph_mtl_wait_for_build(PGRAPHMtlState *r, const int *ready)
+{
+    if (qatomic_load_acquire(ready)) {
+        return;
+    }
+    r->stats.waited_builds++;
+    while (!qatomic_load_acquire(ready)) {
+        g_usleep(100);
+    }
+}
+
 void pgraph_mtl_build_pipeline(PGRAPHMtlState *r, MtlPipelineSlot *slot,
                                const MtlPipelineDesc *desc, bool async)
 {
@@ -620,6 +631,7 @@ void pgraph_mtl_build_pipeline(PGRAPHMtlState *r, MtlPipelineSlot *slot,
         queue_cached_job(r, job, &slot->ready);
         return;
     }
+    r->stats.waited_builds += r->build_now;
     run_pipeline_job(job);
     finish_job(r, job);
 }
@@ -723,6 +735,7 @@ static MtlGuestShader *get_shader(PGRAPHMtlState *r, bool fragment,
         r->stats.async_shaders++;
         g_async_queue_push(r->compiler->jobs, job);
     } else {
+        r->stats.waited_builds += r->build_now;
         run_shader_job(job);
         finish_job(r, job);
     }

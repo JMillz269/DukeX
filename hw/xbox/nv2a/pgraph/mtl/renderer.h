@@ -210,6 +210,7 @@ typedef struct MtlStats {
      * how many of those were not done within the short wait for them.
      */
     unsigned int cached_jobs, cached_late;
+    unsigned int waited_builds; /* For a draw that must not be left out */
     int64_t cached_wait_us;
     unsigned int drawn, no_target, no_shader, bad_vertices;
     unsigned int counted_draws, reports, report_clears, report_waits;
@@ -333,6 +334,7 @@ struct PGRAPHMtlState {
     MtlCompiler *compiler; /* NULL: everything is built on this thread */
     /* Virtual time before which draws wait for builds instead of skipping */
     int64_t boot_builds_until_ns;
+    bool build_now; /* The current draw must not be left out */
     /*
      * How long a disk cache hit (or its pipeline) is waited for on this
      * thread before its draws are skipped; 0: built here (the old way)
@@ -441,6 +443,8 @@ void pgraph_mtl_log_shader_failure(PGRAPHMtlState *r, const char *what,
                                    const char *msl);
 /* Whether both shaders of a program have been built (or failed) */
 bool pgraph_mtl_program_ready(const MtlProgram *program);
+/* Wait until a compiler thread has built a shader or pipeline (its ready) */
+void pgraph_mtl_wait_for_build(PGRAPHMtlState *r, const int *ready);
 /*
  * Build a pipeline into a new slot, on the compiler thread if async and there
  * is one, otherwise now.
