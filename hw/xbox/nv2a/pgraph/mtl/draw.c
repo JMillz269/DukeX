@@ -713,6 +713,14 @@ typedef enum DrawResult {
     DRAW_BAD_VERTICES,
 } DrawResult;
 
+static DrawResult left_out(MtlSurface *color)
+{
+    if (color) {
+        color->incomplete = true;
+    }
+    return DRAW_WAITING;
+}
+
 static DrawResult draw_current(NV2AState *d)
 {
     PGRAPHState *pg = &d->pgraph;
@@ -857,7 +865,7 @@ static DrawResult draw_current(NV2AState *d)
         pgraph_mtl_wait_for_build(r, &program->psh->ready);
     }
     if (!pgraph_mtl_program_ready(program)) {
-        return DRAW_WAITING;
+        return left_out(color);
     }
     if (!program->vsh->shader || !program->psh->shader) {
         return DRAW_NO_SHADER;
@@ -867,7 +875,7 @@ static DrawResult draw_current(NV2AState *d)
     out.pipeline =
         get_pipeline(pg, program, &draw, color, depth != NULL, &pending);
     if (pending) {
-        return DRAW_WAITING;
+        return left_out(color);
     }
     if (!out.pipeline) {
         return DRAW_NO_SHADER;

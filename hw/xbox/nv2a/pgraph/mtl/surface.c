@@ -437,6 +437,9 @@ static void surface_access_callback(void *opaque, MemoryRegion *mr,
         }
         if (write) {
             surface->upload_pending = true;
+        } else if (surface->incomplete) {
+            surface->incomplete = false;
+            r->stats.incomplete_reads++;
         }
     }
     MtlDepthSurface *depth;
@@ -1232,6 +1235,7 @@ static bool clear_color(NV2AState *d, uint32_t parameter, MtlSurface *surface)
 
     surface->draw_dirty = true;
     surface->uniform = whole;
+    surface->incomplete &= !whole;
     memcpy(surface->clear_color, rgba, sizeof(rgba));
     surface->write_seq = ++r->write_seq;
     surface->frame_time = pg->frame_time;

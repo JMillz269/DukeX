@@ -38,6 +38,7 @@ typedef struct MtlSurface {
     bool draw_dirty;       /* The GPU copy is newer than video memory */
     bool upload_pending;   /* Video memory is newer than the GPU copy */
     bool download_pending; /* The CPU is waiting for video memory */
+    bool incomplete; /* A draw into it was left out: its shader is not built */
     int frame_time;
 
     MtlImage *image;
@@ -177,6 +178,7 @@ typedef struct MtlStats {
     unsigned int draws, clears, skipped_clears, blits;
     unsigned int uploads, downloads;
     unsigned int evict_downloads, cpu_downloads, read_downloads;
+    unsigned int incomplete_reads; /* By the CPU, with a draw left out */
     unsigned int queued_stores, store_waits, layout_changes;
     unsigned int rescaled_changes; /* Of those, to another resolution scale */
     unsigned int cpu_store_waits, texture_store_waits; /* Of those */
