@@ -82,12 +82,14 @@ unsigned int mtl_image_half_scale(const MtlImage *image);
  * The Xbox draws a screen-filling quad from the center of the first pixel on.
  * Above 1x a pixel is split up, and the parts before that center are left out:
  * at the left and the top a line stays uncovered. A game's glow, fade or black
- * bars miss it, and what is under them shows. Its width in the frame's pixels;
- * the frame is shown without it.
+ * bars miss it, and what is under them shows. Some quads start half a pixel
+ * later (Fable's loading screens) and miss all of the first pixel, on an Xbox
+ * too, where the edge of the TV hid it. So the frame is shown without its first
+ * pixel, which is this many of the frame's pixels.
  */
 static inline unsigned int mtl_uncovered_edge(unsigned int half_scale)
 {
-    return (half_scale + 1) / 4;
+    return half_scale / 2;
 }
 
 /*
